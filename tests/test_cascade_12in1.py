@@ -1802,5 +1802,115 @@ def test_clean_full_line_teacher_and_quality_mode(
     assert eng_tea.last_cascade_stats["mode"] == "quality"
 
 
+def test_cascade_scriptio_continua_titlo_penalty() -> None:
+    from typolith.engines.cascade_12in1 import word_structural_penalty
+
+    # Spaced titlos (>= 2 base letters apart) on a long scriptio-continua word stay clean.
+    assert word_structural_penalty("г\u0483ивъсѣхьст\u0483ы\u2defі\u0486бцѫ") == 0.0
+    # Adjacent titlos are still flagged as a structural anomaly.
+    assert word_structural_penalty("Б\u0483г\u0483омыслности") > 0.0
+
+
+def test_cascade_helpers_preserve_nfd_when_requested() -> None:
+    import unicodedata
+
+    from typolith.engines.cascade_12in1 import (
+        collect_review_candidates,
+        extract_center_char_metrics,
+    )
+
+    nfd_word = unicodedata.normalize("NFD", "й")  # "и\u0306" — two code points
+    assert len(nfd_word) == 2
+
+    # align_tier1_words keeps decomposed strings and marks identical NFD inputs as agreed.
+    stu_dec = {
+        "text": nfd_word,
+        "char_confs": [0.95, 0.95],
+        "char_margins": [3.0, 3.0],
+        "char_frame_ranges": [(0, 1), (2, 3)],
+        "blank_amb_frames": [0.01] * 8,
+        "max_blank_ambiguity": 0.01,
+    }
+    skep_dec = {
+        "text": nfd_word,
+        "char_confs": [0.95, 0.95],
+        "char_margins": [3.0, 3.0],
+        "char_frame_ranges": [(0, 1), (2, 3)],
+        "blank_amb_frames": [0.01] * 8,
+        "max_blank_ambiguity": 0.01,
+    }
+    spans = align_tier1_words(stu_dec, skep_dec, normalize_unicode="NFD")
+    assert len(spans) == 1
+    assert spans[0]["agree"] is True
+    assert spans[0]["stu_text"] == nfd_word
+    assert len(spans[0]["stu_text"]) == 2
+
+    # NFC("й") and NFD("и\u0306") compare equal in NFC mode.
+    stu_nfc = {
+        "text": "й",
+        "char_confs": [0.9],
+        "char_margins": [2.5],
+        "char_frame_ranges": [(0, 1)],
+        "blank_amb_frames": [0.0] * 4,
+        "max_blank_ambiguity": 0.0,
+    }
+    skep_nfd = {
+        "text": nfd_word,
+        "char_confs": [0.9, 0.9],
+        "char_margins": [2.5, 2.5],
+        "char_frame_ranges": [(0, 1), (2, 3)],
+        "blank_amb_frames": [0.0] * 4,
+        "max_blank_ambiguity": 0.0,
+    }
+    spans_nfc = align_tier1_words(stu_nfc, skep_nfd, normalize_unicode="NFC")
+    assert spans_nfc[0]["agree"] is True
+
+    # extract_center_span returns the decomposed center span in NFD mode.
+    center = extract_center_span(
+        f"начало {nfd_word} конец",
+        "начало",
+        "конец",
+        nfd_word,
+        normalize_unicode="NFD",
+    )
+    assert center == nfd_word
+    assert unicodedata.normalize("NFD", center) == nfd_word
+
+    # extract_center_char_metrics slices per-character confidences over both NFD code points.
+    tea_dec = {
+        "text": nfd_word,
+        "char_confs": [0.91, 0.92],
+        "char_margins": [2.0, 2.1],
+        "char_frame_ranges": [(0, 1), (2, 3)],
+        "blank_amb_frames": [0.0] * 4,
+        "max_blank_ambiguity": 0.0,
+    }
+    _min_c, _min_m, center_confs, _center_margs, center_text = extract_center_char_metrics(
+        tea_dec, nfd_word, normalize_unicode="NFD"
+    )
+    assert len(center_confs) == 2
+    assert center_text == nfd_word
+
+    # collect_review_candidates keeps NFD form instead of folding back to NFC "й".
+    cands = collect_review_candidates("и", ["й"], normalize_unicode="NFD")
+    assert len(cands) == 1
+    assert len(cands[0]) == 2
+    assert cands[0] == nfd_word
+    assert unicodedata.is_normalized("NFD", cands[0])
+
+    # score_arbiter_candidates ranks NFD candidates and preserves the NFD form of the winner.
+    winner, _margin, _scored = score_arbiter_candidates(
+        [nfd_word, "и"],
+        [-2.0, -3.0],
+        ctc_lp_map={nfd_word: -0.2, "и": -1.5},
+        tea_win_greedy=nfd_word,
+        stu_win=nfd_word,
+        skep_win=nfd_word,
+        normalize_unicode="NFD",
+    )
+    assert winner == nfd_word
+    assert unicodedata.is_normalized("NFD", winner)
+
+
 
 

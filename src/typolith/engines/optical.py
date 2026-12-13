@@ -34,6 +34,7 @@ from typolith.engines.cascade_12in1 import (
     BidirAedRescorer,
     BookRidgeHeadAdapter,
     MondrianConformalGate,
+    _norm_unicode,
     align_tier1_words,
     arbitrate_book_m7_line,
     build_stratum_a_features,
@@ -1802,6 +1803,7 @@ class OnnxCtcOpticalEngine:
             )
 
             review_spans: list[ReviewSpan] = []
+            norm_mode = str(self.meta.normalize_unicode or "NFC")
             if updated.text:
                 tea_dec = decode_ctc_word_metrics(
                     adapted_lg,
@@ -1820,14 +1822,18 @@ class OnnxCtcOpticalEngine:
                         min_cc = float(min(w_confs)) if w_confs else float(tea_dec.get("min_char_conf", 0.0))
                         w_for_confs = w_str
                     else:
-                        min_cc, _, w_confs, _, w_for_confs = extract_center_char_metrics(tea_dec, w_str)
+                        min_cc, _, w_confs, _, w_for_confs = extract_center_char_metrics(
+                            tea_dec,
+                            w_str,
+                            normalize_unicode=norm_mode,
+                        )
                     if min_cc < float(low_conf_threshold):
                         sev = classify_review_span_severity(w_str, (), w_confs, w_for_confs)
                         if sev == "letter":
                             crc_flagged_letter_spans += 1
                         else:
                             crc_flagged_minor_spans += 1
-                        cands = collect_review_candidates(w_str, ())
+                        cands = collect_review_candidates(w_str, (), normalize_unicode=norm_mode)
                         review_spans.append(
                             ReviewSpan(
                                 offset=s_off,
@@ -1897,6 +1903,7 @@ class OnnxCtcOpticalEngine:
 
         line_ws = word_spans(line_text)
         total_w = len(line_ws)
+        norm_mode = str(self.meta.normalize_unicode or "NFC")
         flagged_letter = 0
         flagged_minor = 0
         review_spans: list[ReviewSpan] = []
@@ -1908,7 +1915,11 @@ class OnnxCtcOpticalEngine:
                 min_m12 = float(min(w_margs)) if w_margs else float(tea_dec.get("min_margin", 0.0))
                 w_for_confs = w_str
             else:
-                min_cc, min_m12, w_confs, _, w_for_confs = extract_center_char_metrics(tea_dec, w_str)
+                min_cc, min_m12, w_confs, _, w_for_confs = extract_center_char_metrics(
+                    tea_dec,
+                    w_str,
+                    normalize_unicode=norm_mode,
+                )
 
             lex_mult = compute_lexical_risk_multiplier(
                 w_str,
@@ -1945,7 +1956,7 @@ class OnnxCtcOpticalEngine:
                     flagged_letter += 1
                 else:
                     flagged_minor += 1
-                cands = collect_review_candidates(w_str, alt_tup, max_items=4)
+                cands = collect_review_candidates(w_str, alt_tup, max_items=4, normalize_unicode=norm_mode)
                 review_spans.append(
                     ReviewSpan(
                         offset=s_off,
@@ -2445,7 +2456,11 @@ class OnnxCtcOpticalEngine:
                 temperature=float(skep.meta.temperature),
                 with_beam=False,
             )
-            spans = align_tier1_words(stu_dec, skep_dec)
+            spans = align_tier1_words(
+                stu_dec,
+                skep_dec,
+                normalize_unicode=str(self.meta.normalize_unicode or "NFC"),
+            )
             if not spans:
                 return stu_dec, skep_dec, spans, [], 0, False
             stratum_a_flags = [
@@ -3029,7 +3044,7 @@ class OnnxCtcOpticalEngine:
                             conf=float(updated.conf or 0.0),
                             model_id=self.meta.model_id,
                         )
-                elif stu_dec["text"] and unicodedata.normalize("NFC", stu_dec["text"]) != updated.text:
+                elif stu_dec["text"] and _norm_unicode(stu_dec["text"], self.meta.normalize_unicode) != _norm_unicode(updated.text, self.meta.normalize_unicode):
                     updated.hypotheses.append(
                         Hypothesis(
                             source="optical_alt",
@@ -3059,8 +3074,8 @@ class OnnxCtcOpticalEngine:
                 crc_flagged_letter_spans += n_let
                 crc_flagged_minor_spans += n_min
                 line_disagreed_stu = (
-                    unicodedata.normalize("NFC", updated.text)
-                    != unicodedata.normalize("NFC", str(stu_dec.get("text") or ""))
+                    _norm_unicode(updated.text, self.meta.normalize_unicode)
+                    != _norm_unicode(str(stu_dec.get("text") or ""), self.meta.normalize_unicode)
                 )
                 if r_spans:
                     crc_flagged_lines += 1
@@ -3112,18 +3127,23 @@ class OnnxCtcOpticalEngine:
             pred_words: list[str] = []
             span_confs: list[float] = []
             word_review_meta: list[tuple[Literal["letter", "minor"], float, Literal["A", "B"], list[str]] | None] = []
+            norm_mode = str(self.meta.normalize_unicode or "NFC")
             stu_ws_list = word_spans(stu_dec["text"])
             stu_ws_cursor = 0
 
             def _slice_student_word_confs(w_txt: str) -> tuple[list[float], str]:
                 nonlocal stu_ws_cursor
-                target_nfc = unicodedata.normalize("NFC", w_txt or "")
+                target_norm = _norm_unicode(w_txt or "", norm_mode)
                 for w_idx in range(stu_ws_cursor, len(stu_ws_list)):
                     cand_w, a0, a1 = stu_ws_list[w_idx]
-                    if unicodedata.normalize("NFC", cand_w) == target_nfc:
+                    if _norm_unicode(cand_w, norm_mode) == target_norm:
                         stu_ws_cursor = w_idx + 1
                         return [float(x) for x in stu_dec["char_confs"][a0:a1]], cand_w
-                _, _, sub_c, _, sub_txt = extract_center_char_metrics(stu_dec, w_txt)
+                _, _, sub_c, _, sub_txt = extract_center_char_metrics(
+                    stu_dec,
+                    w_txt,
+                    normalize_unicode=norm_mode,
+                )
                 return sub_c, sub_txt
 
             for si, sp in enumerate(spans):
@@ -3135,7 +3155,7 @@ class OnnxCtcOpticalEngine:
                     total_words += 1
                     st_word = sp["stu_text"]
                     stu_w_confs, stu_w_txt = _slice_student_word_confs(st_word)
-                    u_a = build_stratum_a_features(sp)
+                    u_a = build_stratum_a_features(sp, normalize_unicode=norm_mode)
                     lex_mult = compute_lexical_risk_multiplier(
                         st_word,
                         lexicon=eff_lexicon,
@@ -3155,7 +3175,11 @@ class OnnxCtcOpticalEngine:
                             stu_w_confs,
                             stu_w_txt,
                         )
-                        cands_a = collect_review_candidates(st_word, (str(sp.get("skep_text") or ""),))
+                        cands_a = collect_review_candidates(
+                            st_word,
+                            (str(sp.get("skep_text") or ""),),
+                            normalize_unicode=norm_mode,
+                        )
                         crc_flagged_spans += 1
                         if sev == "letter":
                             crc_flagged_letter_spans += 1
@@ -3187,7 +3211,7 @@ class OnnxCtcOpticalEngine:
                         chosen_txt,
                         tuple(w for w in (st_txt, sk_txt) if w),
                     )
-                    cands_fd = collect_review_candidates(chosen_txt, (st_txt, sk_txt))
+                    cands_fd = collect_review_candidates(chosen_txt, (st_txt, sk_txt), normalize_unicode=norm_mode)
                     if sev == "letter":
                         crc_flagged_letter_spans += 1
                     else:
@@ -3260,7 +3284,7 @@ class OnnxCtcOpticalEngine:
                         r2l_top = unique_wins[int(np.argmax(r2l_lps))]
                         l2r_disagree = (
                             1.0
-                            if unicodedata.normalize("NFC", l2r_top) != unicodedata.normalize("NFC", r2l_top)
+                            if _norm_unicode(l2r_top, norm_mode) != _norm_unicode(r2l_top, norm_mode)
                             else 0.0
                         )
                         token_lens = [len(self._arbiter._encode_nfd(c)) + 1 for c in unique_wins]
@@ -3279,6 +3303,7 @@ class OnnxCtcOpticalEngine:
                             lexicon=eff_lexicon,
                             doc_prior=doc_prior,
                             use_aed=True,
+                            normalize_unicode=norm_mode,
                         )
                     else:
                         winner_win, aed_margin, scored_wins = score_arbiter_candidates(
@@ -3296,6 +3321,7 @@ class OnnxCtcOpticalEngine:
                             lexicon=eff_lexicon,
                             doc_prior=doc_prior,
                             use_aed=False,
+                            normalize_unicode=norm_mode,
                         )
                     if scored_wins:
                         ranked_wins = [cand_txt for _, cand_txt in scored_wins]
@@ -3308,6 +3334,7 @@ class OnnxCtcOpticalEngine:
                     left_alts=left_alts,
                     right_alts=right_alts,
                     center_alts=center_alts,
+                    normalize_unicode=norm_mode,
                 )
                 pred_center = extract_center_span(
                     winner_win,
@@ -3317,16 +3344,18 @@ class OnnxCtcOpticalEngine:
                     left_alts=left_alts,
                     right_alts=right_alts,
                     center_alts=center_alts,
+                    normalize_unicode=norm_mode,
                 )
                 tea_win_cc, tea_win_m12, center_confs, _center_margs, center_txt_for_confs = extract_center_char_metrics(
                     tea_w_dec,
                     pred_center or tea_center,
+                    normalize_unicode=norm_mode,
                 )
                 tea_differs_winner = (
-                    unicodedata.normalize("NFC", tea_win_greedy) != unicodedata.normalize("NFC", winner_win)
+                    _norm_unicode(tea_win_greedy, norm_mode) != _norm_unicode(winner_win, norm_mode)
                 )
                 tea_differs_stu = (
-                    unicodedata.normalize("NFC", tea_win_greedy) != unicodedata.normalize("NFC", stu_win)
+                    _norm_unicode(tea_win_greedy, norm_mode) != _norm_unicode(stu_win, norm_mode)
                 )
                 if l2r_disagree > 0.0 or tea_differs_winner or tea_differs_stu:
                     line_had_disagreement = True
@@ -3369,11 +3398,17 @@ class OnnxCtcOpticalEngine:
                             left_alts=left_alts,
                             right_alts=right_alts,
                             center_alts=center_alts,
+                            normalize_unicode=norm_mode,
                         )
                         if cw:
                             raw_word_cands.append(cw)
                     raw_word_cands.extend([tea_center, sp["stu_text"], sp["skep_text"]])
-                    cands_b = collect_review_candidates(pred_center, raw_word_cands, max_items=4)
+                    cands_b = collect_review_candidates(
+                        pred_center,
+                        raw_word_cands,
+                        max_items=4,
+                        normalize_unicode=norm_mode,
+                    )
                     crc_flagged_spans += 1
                     if sev == "letter":
                         crc_flagged_letter_spans += 1

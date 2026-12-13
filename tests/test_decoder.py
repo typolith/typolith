@@ -154,3 +154,10 @@ def test_structural_penalty_catches_double_titlo() -> None:
     assert compute_structural_penalty("Б\u0483г\u0483омыслности") > 0.0
     assert compute_structural_penalty("Бг\u0483омыслности") == 0.0
     assert compute_structural_penalty("г\u0483дь бг\u0483ъ") == 0.0
+
+
+def test_structural_penalty_allows_spaced_scriptio_continua_titlos() -> None:
+    # Long spaced scriptio-continua word: titlos sit >= 2 base letters apart, so they are legal.
+    assert compute_structural_penalty("г\u0483ивъсѣхьст\u0483ы\u2defі\u0486бцѫ") == 0.0
+    # Two titlos on adjacent base letters must still be penalized.
+    assert compute_structural_penalty("Б\u0483г\u0483омыслности") > 0.0
