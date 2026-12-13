@@ -16,6 +16,7 @@ from lxml import etree
 
 from typolith.ir.models import (
     ColorSpan,
+    EditOrigin,
     Hypothesis,
     LexicalEdit,
     LineStatus,
@@ -64,6 +65,7 @@ _VALID_SPAN_KINDS: set[str] = {"rubric", "bold", "italic", "cs", "spaced", "gree
 _VALID_LEXICAL_EDIT_SOURCES: set[str] = {"lexicon", "doc_prior", "lm"}
 _VALID_REVIEW_SEVERITIES: set[str] = {"letter", "minor"}
 _VALID_REVIEW_STRATA: set[str] = {"A", "B"}
+_VALID_EDIT_ORIGINS: set[str] = {"user", "live", "canon", "lexicon", "quick", "ocr"}
 
 
 _ILLEGAL_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x84\x86-\x9F]")
@@ -177,6 +179,8 @@ def _encode_line_custom(line: TextLine) -> str:
         ("readingOrder", {"index": str(line.reading_order)}),
         ("typolith_status", {"state": line.status}),
     ]
+    if line.last_edit_origin is not None:
+        blocks.append(("typolith_edit_origin", {"value": line.last_edit_origin}))
     if line.raw_polygon:
         blocks.append(("typolith_raw_coords", {"points": _encode_points(line.raw_polygon)}))
     norm_len = len(unicodedata.normalize("NFC", line.text))
@@ -314,6 +318,16 @@ def write_page_xml(page: Page, path: Path) -> None:
                 u_el = etree.SubElement(te_el, _tag("Unicode"))
                 u_el.text = _sanitize_xml_text(unicodedata.normalize("NFC", hyp.text))
 
+            if line.baseline_ocr is not None:
+                ocr_te = etree.SubElement(
+                    tl_el,
+                    _tag("TextEquiv"),
+                    index=str(len(hyps)),
+                    comments="source=baseline_ocr",
+                )
+                ocr_u = etree.SubElement(ocr_te, _tag("Unicode"))
+                ocr_u.text = _sanitize_xml_text(unicodedata.normalize("NFC", line.baseline_ocr))
+
     xml_bytes = etree.tostring(
         root,
         encoding="utf-8",
@@ -423,6 +437,8 @@ def read_page_xml(path: Path, page_id: str | None = None, index: int = 0) -> Pag
             styles: list[ColorSpan] = []
             lexical_edits: list[LexicalEdit] = []
             review_spans: list[ReviewSpan] = []
+            last_edit_origin: EditOrigin | None = None
+            baseline_ocr: str | None = None
 
             for name, kv in _parse_custom_attr(tl_el.get("custom")):
                 if name == "readingOrder" and "index" in kv:
@@ -432,6 +448,10 @@ def read_page_xml(path: Path, page_id: str | None = None, index: int = 0) -> Pag
                         pass
                 elif name == "typolith_status" and kv.get("state") in _VALID_LINE_STATUSES:
                     line_status = kv["state"]  # type: ignore[assignment]
+                elif name == "typolith_edit_origin":
+                    raw_origin = kv.get("value", "")
+                    if raw_origin in _VALID_EDIT_ORIGINS:
+                        last_edit_origin = raw_origin  # type: ignore[assignment]
                 elif name == "typolith_raw_coords" and "points" in kv:
                     raw_poly = _decode_points(kv["points"])
                 elif name == "typolith_char_pos" and kv.get("x"):
@@ -574,6 +594,9 @@ def read_page_xml(path: Path, page_id: str | None = None, index: int = 0) -> Pag
                 except ValueError:
                     te_index = pos
                 src_hint, model_id = _parse_textequiv_comments(te_el.get("comments"))
+                if src_hint == "baseline_ocr":
+                    baseline_ocr = txt
+                    continue
                 if te_el.get("index") is None and src_hint is None:
                     source = "active" if pos == 0 else "manual"
                 elif te_index == 0 and src_hint is None:
@@ -612,6 +635,8 @@ def read_page_xml(path: Path, page_id: str | None = None, index: int = 0) -> Pag
                     lexical_edits=lexical_edits,
                     review_spans=review_spans,
                     char_positions=valid_char_pos,
+                    baseline_ocr=baseline_ocr,
+                    last_edit_origin=last_edit_origin,
                 )
             )
 

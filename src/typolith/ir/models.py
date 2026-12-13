@@ -28,6 +28,7 @@ RegionType = Literal[
     "other",
 ]
 SpanKind = Literal["rubric", "bold", "italic", "cs", "spaced", "greek", "latin", "superscript"]
+EditOrigin = Literal["user", "live", "canon", "lexicon", "quick", "ocr"]
 
 
 class ColorSpan(BaseModel):
@@ -107,10 +108,19 @@ class TextLine(BaseModel):
     lexical_edits: list[LexicalEdit] = Field(default_factory=list)
     review_spans: list[ReviewSpan] = Field(default_factory=list)
     char_positions: list[float] | None = None
+    baseline_ocr: str | None = None
+    last_edit_origin: EditOrigin | None = None
 
     @field_validator("text")
     @classmethod
     def _nfc_text(cls, value: str) -> str:
+        return unicodedata.normalize("NFC", value)
+
+    @field_validator("baseline_ocr")
+    @classmethod
+    def _nfc_baseline_ocr(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         return unicodedata.normalize("NFC", value)
 
 
