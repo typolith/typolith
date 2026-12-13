@@ -107,9 +107,11 @@ def test_pass1_cache_roundtrip_and_missing_fallback(tmp_path: Path) -> None:
     assert "extra_ignored" not in loaded["p0001::l1"]
     assert loaded["p0002::l1"]["tea_pred"] == "миръ"
 
-    # Corrupt cache degrades gracefully instead of crashing
-    (proj.root / "models" / "book.pass1_cache.json.gz").write_bytes(b"not-gzip")
+    # Corrupt cache degrades gracefully and preserves .corrupt backup instead of crashing
+    (proj.root / "models" / "pass1" / "p0001.json.gz").write_bytes(b"not-gzip")
+    (proj.root / "models" / "pass1" / "p0002.json.gz").write_bytes(b"not-gzip")
     assert load_pass1_cache(proj) == {}
+    assert (proj.root / "models" / "pass1" / "p0001.json.gz.corrupt").is_file()
 
 
 def test_signal_extraction_from_verified_and_unverified_user_edits(tmp_path: Path) -> None:
@@ -849,3 +851,35 @@ def test_canonical_check_hardened_equal_key_evidence_report_id_and_journal(tmp_p
     assert rb["lines_restored"] == 1
     assert proj.get_page("p0001").regions[0].lines[0].text == "въ начале было славо и силою"
 
+
+
+def test_profile_export_attach_extract_threshold_symmetry(tmp_path: Path) -> None:
+    vol1 = _make_project(tmp_path / "sym_vol1", n_pages=1)
+    _set_page_lines(
+        vol1,
+        "p0001",
+        [
+            # count=2, precision=1.0 -> exported AND imported
+            _line("l1", "благодать и единица", optical="благодапъ и единицо", status="verified", conf=0.95, order=0),
+            _line("l2", "благодать святая", optical="благодапъ святая", status="verified", conf=0.95, order=1),
+        ],
+    )
+    prof = export_typography_profile(vol1, name="Symmetry")
+    exported_pairs = {(r["src"], r["dst"]) for r in prof["word_rules"]}
+    assert ("благодапъ", "благодать") in exported_pairs
+    assert ("единицо", "единица") not in exported_pairs
+
+    vol2 = _make_project(tmp_path / "sym_vol2", n_pages=1)
+    _set_page_lines(
+        vol2,
+        "p0001",
+        [
+            _line("l1", "благодапъ пребываетъ", optical="благодапъ пребываетъ", status="ok", conf=0.88, order=0),
+        ],
+    )
+    att = attach_typography_profile(vol2, prof)
+    assert att["attached_profile"]["word_rules_count"] == len(prof["word_rules"])
+    sig = extract_book_correction_signals(vol2)
+    extracted_pairs = {(r["src"], r["dst"]) for r in sig["word_rules"]}
+    for pair in exported_pairs:
+        assert pair in extracted_pairs

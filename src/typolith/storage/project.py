@@ -1256,12 +1256,7 @@ class TypolithProject:
 
         self.clear_page_enhancement(page_id)
         self._invalidate_page_thumbs(page_id)
-        try:
-            from typolith.proofread.live_book import invalidate_pass1_cache_page
-
-            invalidate_pass1_cache_page(self, page_id)
-        except OSError:
-            pass
+        self._invalidate_pass1_cache_safe(page_id)
 
         self._write_json_atomic(
             meta_path,
@@ -1396,12 +1391,7 @@ class TypolithProject:
         self._cleanup_geometry_backup(page_id)
         self.clear_page_enhancement(page_id)
         self._invalidate_page_thumbs(page_id)
-        try:
-            from typolith.proofread.live_book import invalidate_pass1_cache_page
-
-            invalidate_pass1_cache_page(self, page_id)
-        except OSError:
-            pass
+        self._invalidate_pass1_cache_safe(page_id)
         elapsed_sec = time.perf_counter() - t0
 
         append_processing_log(
@@ -1937,6 +1927,7 @@ class TypolithProject:
             self._cleanup_geometry_backup(pid)
             self._invalidate_page_thumbs(pid)
 
+        self._invalidate_pass1_cache_pages_safe(unique_ids)
         self.reindex()
         return {
             "deleted": unique_ids,
@@ -2391,6 +2382,19 @@ class TypolithProject:
         elif loaded_from_disk and used_lines == 0:
             return len(getattr(adapter, "_observed_line_ids", set()) or set())
         return used_lines
+
+    def _invalidate_pass1_cache_pages_safe(self, page_ids: list[str]) -> None:
+        if not page_ids:
+            return
+        try:
+            from typolith.proofread.pass1_cache import invalidate_pass1_cache_pages
+
+            invalidate_pass1_cache_pages(self, page_ids)
+        except OSError:
+            pass
+
+    def _invalidate_pass1_cache_safe(self, page_id: str) -> None:
+        self._invalidate_pass1_cache_pages_safe([page_id])
 
     def _persist_pass1_cache(self, page_id: str, records: Any) -> None:
         if not isinstance(records, dict) or not records:
@@ -4160,6 +4164,7 @@ class TypolithProject:
         if page.status == "new":
             page.status = "segmented"
         self.save_page(page)
+        self._invalidate_pass1_cache_safe(page_id)
         return new_line
 
     def delete_line(self, page_id: str, line_id: str) -> Page:
@@ -4171,7 +4176,9 @@ class TypolithProject:
                     region.lines.pop(idx)
                     self._renumber_region_lines(region)
                     self._renumber_page_lines(page)
-                    return self.save_page(page)
+                    saved = self.save_page(page)
+                    self._invalidate_pass1_cache_safe(page_id)
+                    return saved
         raise KeyError(f"Line {line_id} not found on page {page_id}")
 
     def split_line(
@@ -4243,6 +4250,7 @@ class TypolithProject:
                 region.lines.insert(idx + 1, second_line)
                 self._renumber_page_lines(page)
                 self.save_page(page)
+                self._invalidate_pass1_cache_safe(page_id)
                 return page, line, second_line
         raise KeyError(f"Line {line_id} not found on page {page_id}")
 
@@ -4332,6 +4340,7 @@ class TypolithProject:
             _ = idx2
         self._renumber_page_lines(page)
         self.save_page(page)
+        self._invalidate_pass1_cache_safe(page_id)
         return page, first_line
 
     def reorder_line(

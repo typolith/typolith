@@ -51,28 +51,32 @@ from typolith.proofread.live_book_safety import (
     make_proposal_id,
 )
 
+from typolith.proofread.pass1_cache import (
+    _CACHE_FIELDS,
+    _LEGACY_FILENAME as PASS1_CACHE_FILENAME,
+    _compact_pass1_record,
+    count_pass1_cache_lines,
+    invalidate_pass1_cache_page,
+    invalidate_pass1_cache_pages,
+    legacy_pass1_cache_path,
+    load_pass1_cache,
+    load_pass1_cache_page,
+    save_pass1_cache,
+)
+
 if TYPE_CHECKING:
     from typolith.storage.project import TypolithProject
 
-PASS1_CACHE_FILENAME = "book.pass1_cache.json.gz"
 LIVE_RECALC_UNDO_FILENAME = "book.live_recalc_undo.json"
 FONT_PROFILE_FILENAME = "book.font_profile.json"
 VALID_RECALC_TIERS = ("user_word_rule", "lattice_rescore", "font_confusion_lexicon")
-
-_CACHE_FIELDS = (
-    "cascade_pred",
-    "tea_pred",
-    "stu_pred",
-    "skep_pred",
-    "tea_mean_conf",
-    "tea_min_char_conf",
-    "conf",
-    "status",
-)
+PROFILE_WORD_RULE_MIN_COUNT = 2
+PROFILE_WORD_RULE_MIN_PRECISION = 0.90
+PROFILE_CHAR_CONFUSION_MIN_COUNT = 2
 
 
 def _pass1_cache_path(project: TypolithProject) -> Path:
-    return project.root / "models" / PASS1_CACHE_FILENAME
+    return legacy_pass1_cache_path(project)
 
 
 def _undo_path(project: TypolithProject) -> Path:
@@ -160,112 +164,6 @@ def _is_visually_plausible_alt(cur_word: str, alt_word: str) -> bool:
                     return True
         return False
     return True
-
-
-def _compact_pass1_record(rec: Mapping[str, Any]) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for key in _CACHE_FIELDS:
-        if key in rec and rec[key] is not None:
-            out[key] = rec[key]
-    return out
-
-
-def load_pass1_cache(project: TypolithProject) -> dict[str, dict[str, Any]]:
-    """Load persisted Pass-1 multi-model candidate cache keyed by ``page_id::line_id``."""
-    cache_path = _pass1_cache_path(project)
-    if not cache_path.is_file():
-        return {}
-    try:
-        with gzip.open(cache_path, "rt", encoding="utf-8") as fh:
-            raw = json.load(fh)
-    except Exception:
-        return {}
-    if not isinstance(raw, dict):
-        return {}
-    records = raw.get("records") if "records" in raw else raw
-    if not isinstance(records, dict):
-        return {}
-    out: dict[str, dict[str, Any]] = {}
-    for k, v in records.items():
-        if isinstance(v, Mapping):
-            out[str(k)] = _compact_pass1_record(v)
-    return out
-
-
-def save_pass1_cache(
-    project: TypolithProject,
-    page_id: str,
-    records_by_line_id: Mapping[str, Mapping[str, Any]],
-) -> int:
-    """Merge compact Pass-1 candidate records for ``page_id`` into ``book.pass1_cache.json.gz``."""
-    if not records_by_line_id:
-        return 0
-    existing = load_pass1_cache(project)
-    prefix = f"{page_id}::"
-    merged = {k: v for k, v in existing.items() if not k.startswith(prefix)}
-    added = 0
-    for lid, rec in records_by_line_id.items():
-        compact = _compact_pass1_record(rec)
-        if compact:
-            merged[f"{page_id}::{lid}"] = compact
-            added += 1
-    if not merged:
-        return 0
-
-    cache_path = _pass1_cache_path(project)
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "version": 1,
-        "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-        "records": merged,
-    }
-    with tempfile.NamedTemporaryFile(
-        dir=cache_path.parent, prefix=f".{cache_path.name}.", suffix=".tmp", delete=False
-    ) as tf:
-        tmp_path = Path(tf.name)
-    try:
-        with gzip.open(tmp_path, "wt", encoding="utf-8") as gz:
-            json.dump(payload, gz, ensure_ascii=False, separators=(",", ":"))
-        os.replace(tmp_path, cache_path)
-    except BaseException:
-        if tmp_path.exists():
-            tmp_path.unlink()
-        raise
-    return added
-
-
-def invalidate_pass1_cache_page(project: TypolithProject, page_id: str) -> int:
-    """Atomically drop every Pass-1 cache record of ``page_id`` (e.g. after its geometry changed).
-
-    Returns the number of removed records (``0`` when the cache file is absent or has none).
-    """
-    cache_path = _pass1_cache_path(project)
-    if not cache_path.is_file():
-        return 0
-    existing = load_pass1_cache(project)
-    prefix = f"{page_id}::"
-    kept = {k: v for k, v in existing.items() if not k.startswith(prefix)}
-    removed = len(existing) - len(kept)
-    if removed == 0:
-        return 0
-    payload = {
-        "version": 1,
-        "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-        "records": kept,
-    }
-    with tempfile.NamedTemporaryFile(
-        dir=cache_path.parent, prefix=f".{cache_path.name}.", suffix=".tmp", delete=False
-    ) as tf:
-        tmp_path = Path(tf.name)
-    try:
-        with gzip.open(tmp_path, "wt", encoding="utf-8") as gz:
-            json.dump(payload, gz, ensure_ascii=False, separators=(",", ":"))
-        os.replace(tmp_path, cache_path)
-    except BaseException:
-        if tmp_path.exists():
-            tmp_path.unlink()
-        raise
-    return removed
 
 
 def _extract_char_edits_nfd(src: str, dst: str) -> list[tuple[str, str, bool]]:
@@ -717,7 +615,13 @@ def extract_book_correction_signals(
             dst = unicodedata.normalize("NFC", str(r.get("dst") or "").strip())
             cnt = int(r.get("count") or 0)
             prec = float(r.get("precision") or 0.0)
-            if not src or not dst or src == dst or prec < 0.90 or cnt < 2:
+            if (
+                not src
+                or not dst
+                or src == dst
+                or prec < PROFILE_WORD_RULE_MIN_PRECISION
+                or cnt < PROFILE_WORD_RULE_MIN_COUNT
+            ):
                 continue
             # Local unchanged evidence in current book vetoes cross-book word rules
             if unchanged_counts.get(src, 0) > 0:
@@ -735,7 +639,7 @@ def extract_book_correction_signals(
             cnt = int(c.get("count") or 0)
             if not is_comb and (not s_sub or not d_sub):
                 continue
-            if (not s_sub and not d_sub) or cnt < 3:
+            if (not s_sub and not d_sub) or cnt < PROFILE_CHAR_CONFUSION_MIN_COUNT:
                 continue
             ckey = (s_sub, d_sub, is_comb)
             char_confusion_counts[ckey] += min(3, cnt)
@@ -781,7 +685,8 @@ def export_typography_profile(
             "precision": float(r["precision"]),
         }
         for r in sig["word_rules"]
-        if r["precision"] >= 0.85 and r["count"] >= 1
+        if float(r["precision"]) >= PROFILE_WORD_RULE_MIN_PRECISION
+        and int(r["count"]) >= PROFILE_WORD_RULE_MIN_COUNT
     ][:500]
     char_confusions = [
         {
@@ -792,8 +697,9 @@ def export_typography_profile(
             "confidence": float(c["confidence"]),
             "examples": list(c.get("examples") or [])[:2],
         }
-        for c in sig["char_confusions"][:48]
-    ]
+        for c in sig["char_confusions"]
+        if int(c["count"]) >= PROFILE_CHAR_CONFUSION_MIN_COUNT
+    ][:48]
     confirmed_words = {
         word: int(cnt)
         for word, cnt in sig["user_confirmed_words"].most_common(1500)
@@ -833,14 +739,22 @@ def attach_typography_profile(
             continue
         src = unicodedata.normalize("NFC", str(item.get("src") or "").strip())
         dst = unicodedata.normalize("NFC", str(item.get("dst") or "").strip())
-        if not src or not dst or src == dst:
+        raw_cnt = int(item.get("count") or 0)
+        prec = float(item.get("precision") if item.get("precision") is not None else 1.0)
+        if (
+            not src
+            or not dst
+            or src == dst
+            or raw_cnt < PROFILE_WORD_RULE_MIN_COUNT
+            or prec < PROFILE_WORD_RULE_MIN_PRECISION
+        ):
             continue
         word_rules.append(
             {
                 "src": src,
                 "dst": dst,
-                "count": max(1, int(item.get("count") or 1)),
-                "precision": float(item.get("precision") or 1.0),
+                "count": raw_cnt,
+                "precision": prec,
             }
         )
         if len(word_rules) >= 500:
@@ -853,16 +767,19 @@ def attach_typography_profile(
         src_s = str(item.get("src") or "")
         dst_s = str(item.get("dst") or "")
         is_comb = bool(item.get("is_combining"))
+        raw_cnt = int(item.get("count") or 0)
         if not src_s and not dst_s:
             continue
         if not is_comb and (not src_s or not dst_s):
+            continue
+        if raw_cnt < PROFILE_CHAR_CONFUSION_MIN_COUNT:
             continue
         char_confusions.append(
             {
                 "src": src_s,
                 "dst": dst_s,
                 "is_combining": is_comb,
-                "count": max(1, int(item.get("count") or 1)),
+                "count": raw_cnt,
                 "confidence": float(item.get("confidence") or 0.8),
                 "examples": list(item.get("examples") or [])[:2],
             }
