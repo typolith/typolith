@@ -20,7 +20,6 @@ import { apiUrl, lineCropUrl, wordCropUrl } from "../platform";
 import type {
   LangCode,
   LiveIntelligenceStatus,
-  LiveRecalcApplyResponse,
   QuickReviewItem,
   QuickReviewQueueResponse,
   QuickReviewResolveResponse,
@@ -76,7 +75,6 @@ export function QuickReviewModal({
   const [cropContrast, setCropContrast] = useState(false);
   const [cropInvert, setCropInvert] = useState(false);
   const [liveStatus, setLiveStatus] = useState<LiveIntelligenceStatus | null>(null);
-  const [applyingLive, setApplyingLive] = useState(false);
   const editInputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const reqSeqRef = useRef(0);
@@ -251,28 +249,6 @@ export function QuickReviewModal({
     },
     [activeItem, resolving, bookWide, lang, items, cursor, onAfterResolve, resolvedSession, loadLiveStatus]
   );
-
-  const handleApplyLiveBanner = useCallback(async () => {
-    if (applyingLive) return;
-    setApplyingLive(true);
-    setError(null);
-    try {
-      const res = await fetch(apiUrl("/api/project/live-intelligence/apply"), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ min_confidence: 0.72, normalize_utn41: true }),
-      });
-      if (!res.ok) throw await extractApiError(res, lang, "clusters");
-      (await res.json()) as LiveRecalcApplyResponse;
-      await loadQueue();
-      await onAfterResolve();
-      await loadLiveStatus();
-    } catch (err) {
-      setError(formatUserError(err, lang, "clusters"));
-    } finally {
-      setApplyingLive(false);
-    }
-  }, [applyingLive, lang, loadQueue, onAfterResolve, loadLiveStatus]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -494,21 +470,13 @@ export function QuickReviewModal({
               {onOpenBookIntelligence && (
                 <button
                   type="button"
-                  className="btn-ghost btn-xs"
+                  className="btn-primary btn-xs"
                   onClick={onOpenBookIntelligence}
                 >
-                  {t.intelQrBannerDetails}
+                  <Check size={12} />
+                  <span>{t.intelQrBannerReview}</span>
                 </button>
               )}
-              <button
-                type="button"
-                className="btn-primary btn-xs"
-                disabled={applyingLive}
-                onClick={() => void handleApplyLiveBanner()}
-              >
-                {applyingLive ? <Loader2 size={12} className="spin" /> : <Check size={12} />}
-                <span>{t.intelQrBannerApply}</span>
-              </button>
             </div>
           </div>
         )}

@@ -51,6 +51,13 @@ from typolith.proofread.live_book_safety import (
     make_proposal_id,
 )
 
+from typolith.proofread.live_book_index import (
+    _extract_char_edits_nfd,
+    _find_optical_baseline_text,
+    extract_local_book_signals_incremental,
+    get_cached_live_status,
+    store_cached_live_status,
+)
 from typolith.proofread.pass1_cache import (
     _CACHE_FIELDS,
     _LEGACY_FILENAME as PASS1_CACHE_FILENAME,
@@ -164,36 +171,6 @@ def _is_visually_plausible_alt(cur_word: str, alt_word: str) -> bool:
                     return True
         return False
     return True
-
-
-def _extract_char_edits_nfd(src: str, dst: str) -> list[tuple[str, str, bool]]:
-    """Extract compact character/diacritic edit operations between NFC tokens ``src`` and ``dst``."""
-    s_nfd = unicodedata.normalize("NFD", src)
-    d_nfd = unicodedata.normalize("NFD", dst)
-    if s_nfd == d_nfd:
-        return []
-    sm = difflib.SequenceMatcher(a=s_nfd, b=d_nfd, autojunk=False)
-    ops: list[tuple[str, str, bool]] = []
-    for tag, i1, i2, j1, j2 in sm.get_opcodes():
-        if tag == "equal":
-            continue
-        s_sub = s_nfd[i1:i2]
-        d_sub = d_nfd[j1:j2]
-        if len(s_sub) > 2 or len(d_sub) > 2:
-            continue
-        is_comb = all(unicodedata.combining(ch) != 0 for ch in (s_sub + d_sub) if ch)
-        ops.append((s_sub, d_sub, is_comb))
-    return ops
-
-
-def _find_optical_baseline_text(line: Any) -> str | None:
-    base = getattr(line, "baseline_ocr", None)
-    if isinstance(base, str) and base.strip():
-        return unicodedata.normalize("NFC", base)
-    for hyp in getattr(line, "hypotheses", ()) or ():
-        if getattr(hyp, "source", None) == "optical" and str(getattr(hyp, "text", "") or "").strip():
-            return unicodedata.normalize("NFC", str(hyp.text))
-    return None
 
 
 def _collect_line_ocr_candidates_detailed(
@@ -365,7 +342,13 @@ def _extract_local_book_signals(
     pass1_cache: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Extract raw whole-book correction signals purely from local project edits."""
-    loaded_pages = list(pages) if pages is not None else [project.get_page(pid) for pid in project.manifest.pages]
+    if pages is None:
+        return extract_local_book_signals_incremental(
+            project,
+            pass1_cache=pass1_cache,
+            include_pages=True,
+        )
+    loaded_pages = list(pages)
     cache = dict(pass1_cache) if pass1_cache is not None else load_pass1_cache(project)
     journal_origins = get_latest_line_origins(project)
     keep_as_is = load_keep_as_is_signals(project)
@@ -1243,17 +1226,22 @@ def get_live_intelligence_status(
     min_confidence: float = 0.72,
 ) -> dict[str, Any]:
     """Return compact Live Book Intelligence status and proposal count."""
+    cached = get_cached_live_status(project, min_confidence)
+    if cached is not None:
+        return cached
     preview = preview_live_book_recalc(
         project,
         min_confidence=min_confidence,
         max_proposals=20,
     )
-    return {
+    status = {
         "elapsed_ms": preview["elapsed_ms"],
         **preview["summary"],
         "top_word_rules": preview["word_rules"][:6],
         "top_char_confusions": preview["char_confusions"][:8],
     }
+    store_cached_live_status(project, min_confidence, status)
+    return status
 
 
 def write_live_undo_snapshot(

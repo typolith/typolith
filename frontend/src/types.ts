@@ -1549,11 +1549,13 @@ export interface LiveRecalcPreviewResponse {
   word_rules: LiveWordRule[];
   char_confusions: LiveCharConfusion[];
   truncated_proposals: number;
+  page_fingerprints?: Record<string, Record<string, unknown>>;
   proposals: LiveRecalcProposal[];
 }
 
 export interface LiveRecalcApplyResponse {
   elapsed_ms: number;
+  op_id?: string;
   applied_proposals: number;
   pages_changed: number;
   lines_changed: number;
@@ -1563,10 +1565,25 @@ export interface LiveRecalcApplyResponse {
 }
 
 export interface LiveRecalcRollbackResponse {
+  rolled_back_op_id?: string;
   pages_restored: number;
   lines_restored: number;
   undo_available: boolean;
   stats: ProjectStats;
+}
+
+export interface JournalOpSummary {
+  op_id: string;
+  origin: string;
+  label: string;
+  created_at: string;
+  lines_count: number;
+  pages_count: number;
+  rolled_back: boolean;
+}
+
+export interface LiveJournalHistoryResponse {
+  ops: JournalOpSummary[];
 }
 
 export interface BookAnomalyOccurrence {
@@ -1634,6 +1651,7 @@ export interface CanonicalDiffItem {
 
 export interface CanonicalCheckResponse {
   elapsed_ms: number;
+  report_id?: string;
   book_tokens: number;
   canonical_tokens: number;
   window_start: number;
@@ -1642,6 +1660,7 @@ export interface CanonicalCheckResponse {
   exact_matches: number;
   alignment_coverage_pct: number;
   counts: Record<CanonicalDiffCategory, number>;
+  page_fingerprints?: Record<string, Record<string, unknown>>;
   items: CanonicalDiffItem[];
   exported?: string;
 }

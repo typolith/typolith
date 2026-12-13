@@ -25,7 +25,9 @@ import type {
   CanonicalApplyResponse,
   CanonicalCheckResponse,
   CanonicalDiffCategory,
+  JournalOpSummary,
   LangCode,
+  LiveJournalHistoryResponse,
   LiveRecalcApplyResponse,
   LiveRecalcPreviewResponse,
   LiveRecalcRollbackResponse,
@@ -70,6 +72,8 @@ export function BookIntelligenceModal({
   const [tierFilter, setTierFilter] = useState<TierFilter>("all");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [undoAvailable, setUndoAvailable] = useState(false);
+  const [journalOps, setJournalOps] = useState<JournalOpSummary[]>([]);
+  const [selectedRollbackOpId, setSelectedRollbackOpId] = useState<string>("");
   const [profileBusy, setProfileBusy] = useState(false);
   const [adapterStatus, setAdapterStatus] = useState<BookAdapterStatusResponse | null>(null);
   const [adaptRunning, setAdaptRunning] = useState(false);
@@ -80,6 +84,7 @@ export function BookIntelligenceModal({
   const [anomaliesData, setAnomaliesData] = useState<BookAnomaliesResponse | null>(null);
   const [anomaliesFetched, setAnomaliesFetched] = useState(false);
   const [replacingWord, setReplacingWord] = useState<string | null>(null);
+  const [confirmAnomalyWord, setConfirmAnomalyWord] = useState<string | null>(null);
 
   // Tab 3: Canonical Check
   const [canonText, setCanonText] = useState("");
@@ -123,7 +128,7 @@ export function BookIntelligenceModal({
       const data = (await res.json()) as LiveRecalcPreviewResponse;
       setRecalcData(data);
       setUndoAvailable(data.summary.undo_available);
-      setSelectedIds(new Set(data.proposals.map((p) => p.proposal_id)));
+      setSelectedIds(new Set());
     } catch (err) {
       setError(formatUserError(err, lang, "clusters"));
     } finally {
@@ -131,10 +136,31 @@ export function BookIntelligenceModal({
     }
   }, [lang]);
 
+  const loadJournalHistory = useCallback(async () => {
+    try {
+      const res = await fetch(
+        apiUrl("/api/project/live-intelligence/history?limit=25&include_rolled_back=false")
+      );
+      if (!res.ok) throw await extractApiError(res, lang, "clusters");
+      const data = (await res.json()) as LiveJournalHistoryResponse;
+      setJournalOps(data.ops);
+      setSelectedRollbackOpId((prev) =>
+        prev && data.ops.some((op) => op.op_id === prev) ? prev : data.ops[0]?.op_id ?? ""
+      );
+    } catch {
+      // Optional indicator: leave silent if history is unavailable
+    }
+  }, [lang]);
+
   useEffect(() => {
     void loadPreview();
     void loadAdapterStatus();
-  }, [loadPreview, loadAdapterStatus]);
+    void loadJournalHistory();
+  }, [loadPreview, loadAdapterStatus, loadJournalHistory]);
+
+  useEffect(() => {
+    setConfirmAnomalyWord(null);
+  }, [tab]);
 
   const handleSaveProfile = useCallback(async () => {
     if (profileBusy) return;
@@ -243,6 +269,7 @@ export function BookIntelligenceModal({
 
   const loadAnomalies = useCallback(async () => {
     setAnomaliesLoading(true);
+    setConfirmAnomalyWord(null);
     setError(null);
     try {
       const res = await fetch(apiUrl("/api/project/live-intelligence/anomalies?limit=100"));
@@ -308,12 +335,18 @@ export function BookIntelligenceModal({
       const res = await fetch(apiUrl("/api/project/live-intelligence/apply"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ proposal_ids: chosen, min_confidence: 0.72, normalize_utn41: true }),
+        body: JSON.stringify({
+          proposal_ids: chosen,
+          min_confidence: 0.72,
+          normalize_utn41: true,
+          expected_fingerprints: recalcData?.page_fingerprints,
+        }),
       });
       if (!res.ok) throw await extractApiError(res, lang, "clusters");
       const data = (await res.json()) as LiveRecalcApplyResponse;
       setUndoAvailable(data.undo_available);
       await loadPreview();
+      await loadJournalHistory();
       const msg =
         lang === "ru"
           ? `Применено правок: ${data.applied_proposals} (строк: ${data.lines_changed})`
@@ -324,31 +357,47 @@ export function BookIntelligenceModal({
     } finally {
       setRecalcApplying(false);
     }
-  }, [visibleProposals, selectedIds, recalcApplying, lang, loadPreview, onAfterMutate]);
+  }, [
+    visibleProposals,
+    selectedIds,
+    recalcApplying,
+    recalcData,
+    lang,
+    loadPreview,
+    loadJournalHistory,
+    onAfterMutate,
+  ]);
 
-  const handleRollback = useCallback(async () => {
-    if (recalcApplying) return;
-    setRecalcApplying(true);
-    setError(null);
-    try {
-      const res = await fetch(apiUrl("/api/project/live-intelligence/rollback"), {
-        method: "POST",
-      });
-      if (!res.ok) throw await extractApiError(res, lang, "clusters");
-      const data = (await res.json()) as LiveRecalcRollbackResponse;
-      setUndoAvailable(data.undo_available);
-      await loadPreview();
-      const msg =
-        lang === "ru"
-          ? `Откат выполнен: восстановлено строк ${data.lines_restored}`
-          : `Rolled back ${data.lines_restored} lines`;
-      await onAfterMutate(msg);
-    } catch (err) {
-      setError(formatUserError(err, lang, "clusters"));
-    } finally {
-      setRecalcApplying(false);
-    }
-  }, [recalcApplying, lang, loadPreview, onAfterMutate]);
+  const handleRollback = useCallback(
+    async (explicitOpId?: string) => {
+      if (recalcApplying) return;
+      const targetOpId = explicitOpId ?? (selectedRollbackOpId || undefined);
+      setRecalcApplying(true);
+      setError(null);
+      try {
+        const res = await fetch(apiUrl("/api/project/live-intelligence/rollback"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(targetOpId ? { op_id: targetOpId } : {}),
+        });
+        if (!res.ok) throw await extractApiError(res, lang, "clusters");
+        const data = (await res.json()) as LiveRecalcRollbackResponse;
+        setUndoAvailable(data.undo_available);
+        await loadPreview();
+        await loadJournalHistory();
+        const msg =
+          lang === "ru"
+            ? `Откат выполнен: восстановлено строк ${data.lines_restored}`
+            : `Rolled back ${data.lines_restored} lines`;
+        await onAfterMutate(msg);
+      } catch (err) {
+        setError(formatUserError(err, lang, "clusters"));
+      } finally {
+        setRecalcApplying(false);
+      }
+    },
+    [recalcApplying, selectedRollbackOpId, lang, loadPreview, loadJournalHistory, onAfterMutate]
+  );
 
   const handleReplaceAnomaly = useCallback(
     async (item: BookAnomalyItem) => {
@@ -369,6 +418,7 @@ export function BookIntelligenceModal({
         if (!res.ok) throw await extractApiError(res, lang, "clusters");
         const data = (await res.json()) as { occurrences_replaced: number; lines_changed: number };
         await loadAnomalies();
+        await loadJournalHistory();
         const msg =
           lang === "ru"
             ? `${item.word} → ${item.suggested_fix}: замен ${data.occurrences_replaced}`
@@ -378,9 +428,10 @@ export function BookIntelligenceModal({
         setError(formatUserError(err, lang, "clusters"));
       } finally {
         setReplacingWord(null);
+        setConfirmAnomalyWord(null);
       }
     },
-    [replacingWord, lang, loadAnomalies, onAfterMutate]
+    [replacingWord, lang, loadAnomalies, loadJournalHistory, onAfterMutate]
   );
 
   const handleUploadCanonFile = useCallback(
@@ -416,10 +467,7 @@ export function BookIntelligenceModal({
       if (!res.ok) throw await extractApiError(res, lang, "clusters");
       const data = (await res.json()) as CanonicalCheckResponse;
       setCanonData(data);
-      const applicable = data.items
-        .filter((it) => it.category === "ocr_typo" && it.can_apply)
-        .map((it) => it.item_id);
-      setCanonSelectedIds(new Set(applicable));
+      setCanonSelectedIds(new Set());
     } catch (err) {
       setError(formatUserError(err, lang, "clusters"));
     } finally {
@@ -441,18 +489,36 @@ export function BookIntelligenceModal({
       }));
     if (fixes.length === 0) return;
 
+    const chosenIds = canonData.items
+      .filter((it) => it.category === "ocr_typo" && it.can_apply && canonSelectedIds.has(it.item_id))
+      .map((it) => it.item_id);
+
     setCanonApplying(true);
     setError(null);
     try {
       const res = await fetch(apiUrl("/api/project/canonical-check/apply"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ fixes, normalize_utn41: true }),
+        body: JSON.stringify(
+          canonData.report_id
+            ? {
+                item_ids: chosenIds,
+                report_id: canonData.report_id,
+                expected_fingerprints: canonData.page_fingerprints,
+                normalize_utn41: true,
+              }
+            : {
+                fixes,
+                expected_fingerprints: canonData.page_fingerprints,
+                normalize_utn41: true,
+              }
+        ),
       });
       if (!res.ok) throw await extractApiError(res, lang, "clusters");
       const data = (await res.json()) as CanonicalApplyResponse;
       setUndoAvailable(data.undo_available);
       await handleRunCanonical();
+      await loadJournalHistory();
       const msg =
         lang === "ru"
           ? `Исправлено по канону: ${data.applied_fixes} (строк: ${data.lines_changed})`
@@ -463,7 +529,15 @@ export function BookIntelligenceModal({
     } finally {
       setCanonApplying(false);
     }
-  }, [canonData, canonApplying, canonSelectedIds, lang, handleRunCanonical, onAfterMutate]);
+  }, [
+    canonData,
+    canonApplying,
+    canonSelectedIds,
+    lang,
+    handleRunCanonical,
+    loadJournalHistory,
+    onAfterMutate,
+  ]);
 
   const handleExportCanonical = useCallback(
     async (fmt: "markdown" | "tsv") => {
@@ -514,6 +588,51 @@ export function BookIntelligenceModal({
   const selectedCanonCount = useMemo(
     () => applicableCanonItems.filter((it) => canonSelectedIds.has(it.item_id)).length,
     [applicableCanonItems, canonSelectedIds]
+  );
+
+  const allCanonSelected = useMemo(
+    () =>
+      applicableCanonItems.length > 0 &&
+      applicableCanonItems.every((it) => canonSelectedIds.has(it.item_id)),
+    [applicableCanonItems, canonSelectedIds]
+  );
+
+  const handleToggleAllCanon = useCallback(() => {
+    setCanonSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allCanonSelected) {
+        for (const it of applicableCanonItems) next.delete(it.item_id);
+      } else {
+        for (const it of applicableCanonItems) next.add(it.item_id);
+      }
+      return next;
+    });
+  }, [allCanonSelected, applicableCanonItems]);
+
+  const selectedOp = useMemo(
+    () => journalOps.find((op) => op.op_id === selectedRollbackOpId) ?? null,
+    [journalOps, selectedRollbackOpId]
+  );
+
+  const formatJournalOpLabel = useCallback(
+    (op: JournalOpSummary): string => {
+      const originLabel =
+        op.origin === "live"
+          ? t.intelOriginLive
+          : op.origin === "canon"
+            ? t.intelOriginCanon
+            : op.origin === "lexicon"
+              ? t.intelOriginLexicon
+              : op.origin === "quick"
+                ? t.intelOriginQuick
+                : op.origin === "user"
+                  ? t.intelOriginUser
+                  : op.origin;
+      const hhmm = op.created_at && op.created_at.length >= 16 ? op.created_at.slice(11, 16) : "";
+      const unit = lang === "ru" ? "стр." : "ln";
+      return `${originLabel} · ${op.lines_count} ${unit}${hhmm ? ` · ${hhmm}` : ""}`;
+    },
+    [t, lang]
   );
 
   return (
@@ -768,16 +887,36 @@ export function BookIntelligenceModal({
                       )}
                       <span>{t.intelRecalcBtn}</span>
                     </button>
-                    {undoAvailable && (
-                      <button
-                        type="button"
-                        className="btn-secondary btn-sm"
-                        disabled={recalcApplying}
-                        onClick={() => void handleRollback()}
-                      >
-                        <RotateCcw size={13} />
-                        <span>{t.intelRollbackBtn}</span>
-                      </button>
+                    {(undoAvailable || journalOps.length > 0) && (
+                      <div className="bi-rollback-group">
+                        {journalOps.length > 0 && (
+                          <select
+                            className="bi-rollback-select"
+                            aria-label={t.intelRollbackSelectLabel}
+                            disabled={recalcApplying}
+                            value={selectedRollbackOpId}
+                            onChange={(e) => setSelectedRollbackOpId(e.target.value)}
+                          >
+                            {journalOps.map((op) => (
+                              <option key={op.op_id} value={op.op_id}>
+                                {formatJournalOpLabel(op)}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                        <button
+                          type="button"
+                          className="btn-secondary btn-sm"
+                          disabled={recalcApplying}
+                          onClick={() => void handleRollback()}
+                          title={selectedOp ? formatJournalOpLabel(selectedOp) : t.intelRollbackBtn}
+                        >
+                          <RotateCcw size={13} />
+                          <span>
+                            {journalOps.length > 0 ? t.intelRollbackBtnShort : t.intelRollbackBtn}
+                          </span>
+                        </button>
+                      </div>
                     )}
                     <button
                       type="button"
@@ -830,6 +969,8 @@ export function BookIntelligenceModal({
                           src={apiUrl(p.word_crop_url)}
                           alt={p.original}
                           className="bi-crop-img"
+                          loading="lazy"
+                          decoding="async"
                           style={filterCss ? { filter: filterCss } : undefined}
                           onError={(e) => {
                             e.currentTarget.style.display = "none";
@@ -920,6 +1061,8 @@ export function BookIntelligenceModal({
                             src={apiUrl(occ.word_crop_url)}
                             alt={item.word}
                             className="bi-crop-img"
+                            loading="lazy"
+                            decoding="async"
                             style={filterCss ? { filter: filterCss } : undefined}
                             onError={(e) => {
                               e.currentTarget.style.display = "none";
@@ -979,21 +1122,44 @@ export function BookIntelligenceModal({
                                 <span>{t.intelOpenLine}</span>
                               </button>
                             )}
-                            {item.suggested_fix && (
-                              <button
-                                type="button"
-                                className="btn-primary btn-xs"
-                                disabled={replacingWord === item.word}
-                                onClick={() => void handleReplaceAnomaly(item)}
-                              >
-                                {replacingWord === item.word ? (
-                                  <Loader2 size={12} className="spin" />
-                                ) : (
+                            {item.suggested_fix &&
+                              (confirmAnomalyWord === item.word ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="btn-primary btn-xs"
+                                    disabled={replacingWord === item.word}
+                                    onClick={() => void handleReplaceAnomaly(item)}
+                                  >
+                                    {replacingWord === item.word ? (
+                                      <Loader2 size={12} className="spin" />
+                                    ) : (
+                                      <Check size={12} />
+                                    )}
+                                    <span>
+                                      {t.intelAnomaliesConfirmBtn} ({item.count}×)
+                                    </span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn-ghost btn-xs"
+                                    disabled={replacingWord === item.word}
+                                    onClick={() => setConfirmAnomalyWord(null)}
+                                  >
+                                    <span>{t.intelAnomaliesCancelBtn}</span>
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="btn-primary btn-xs"
+                                  disabled={replacingWord === item.word}
+                                  onClick={() => setConfirmAnomalyWord(item.word)}
+                                >
                                   <Check size={12} />
-                                )}
-                                <span>{t.intelAnomaliesReplaceBtn}</span>
-                              </button>
-                            )}
+                                  <span>{t.intelAnomaliesReplaceBtn}</span>
+                                </button>
+                              ))}
                           </div>
                         </div>
                       </div>
@@ -1100,12 +1266,20 @@ export function BookIntelligenceModal({
                   <div className="bi-action-btns">
                     {canonCat === "ocr_typo" && applicableCanonItems.length > 0 && (
                       <>
+                        <button
+                          type="button"
+                          className="btn-ghost btn-xs"
+                          onClick={handleToggleAllCanon}
+                        >
+                          {allCanonSelected ? t.intelClearSelection : t.intelSelectAll}
+                        </button>
                         {undoAvailable && (
                           <button
                             type="button"
                             className="btn-secondary btn-xs"
                             disabled={canonApplying}
                             onClick={() => void handleRollback()}
+                            title={selectedOp ? formatJournalOpLabel(selectedOp) : t.intelCanonUndoBtn}
                           >
                             <RotateCcw size={12} />
                             <span>{t.intelCanonUndoBtn}</span>
@@ -1188,6 +1362,8 @@ export function BookIntelligenceModal({
                                 src={apiUrl(it.word_crop_url)}
                                 alt={it.book_word}
                                 className="bi-crop-img"
+                                loading="lazy"
+                                decoding="async"
                                 style={filterCss ? { filter: filterCss } : undefined}
                                 onError={(e) => {
                                   e.currentTarget.style.display = "none";

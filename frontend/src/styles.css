@@ -8048,6 +8048,24 @@ kbd {
   gap: 0.375rem;
 }
 
+.bi-rollback-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.bi-rollback-select {
+  height: 1.85rem;
+  max-width: 14.5rem;
+  padding: 0 0.45rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-subtle);
+  color: var(--ink-primary);
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+
 .bi-list {
   display: flex;
   flex-direction: column;
