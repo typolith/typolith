@@ -10,6 +10,14 @@ from typing import Any, Literal
 import numpy as np
 from PIL import Image, ImageFilter
 
+from typolith.engines.geometry_bspline import (
+    BSplineField,
+    densify_polyline,
+    eval_bspline_points,
+    fit_bspline_displacement_field,
+    invert_bspline_points,
+    warp_rgb_bspline,
+)
 from typolith.engines.preprocess import assess_page_degradation
 from typolith.ir.models import Page, Point, TextLine, TextRegion
 
@@ -220,6 +228,7 @@ class PageGeometryTransform:
     deskew_deg: float = 0.0
     poly_coeffs: list[float] = field(default_factory=lambda: [0.0] * 6)
     applied_ops: list[str] = field(default_factory=list)
+    bspline_field: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -237,6 +246,7 @@ class PageGeometryTransform:
             deskew_deg=float(data.get("deskew_deg") or 0.0),
             poly_coeffs=[float(x) for x in (data.get("poly_coeffs") or [0.0] * 6)],
             applied_ops=[str(x) for x in (data.get("applied_ops") or [])],
+            bspline_field=data.get("bspline_field"),
         )
 
     def map_points_forward(
@@ -279,6 +289,10 @@ class PageGeometryTransform:
             denom = np.maximum(0.5, 1.0 + b_u / hy)
             ys = (ys - a_u + b_u * (cy_p / hy)) / denom
 
+        if self.bspline_field is not None:
+            bf = BSplineField.from_dict(self.bspline_field)
+            xs, ys = invert_bspline_points(xs, ys, bf)
+
         out: list[Point] = []
         for x_val, y_val in zip(xs.tolist(), ys.tolist()):
             xi = int(round(x_val))
@@ -300,6 +314,10 @@ class PageGeometryTransform:
             return []
         xs = np.asarray([float(p[0]) for p in points], dtype=np.float64)
         ys = np.asarray([float(p[1]) for p in points], dtype=np.float64)
+
+        if self.bspline_field is not None:
+            bf = BSplineField.from_dict(self.bspline_field)
+            xs, ys = eval_bspline_points(xs, ys, bf)
 
         if any(abs(c) >= 1e-4 for c in self.poly_coeffs):
             hx = max(1.0, 0.5 * max(1.0, float(self.out_w - 1)))
@@ -527,6 +545,68 @@ def _page_baselines(page: Page | None) -> list[TextLine]:
             if len(ln.baseline) >= 2:
                 out.append(ln)
     return out
+
+
+def _try_fit_bspline_from_page(
+    work: Image.Image,
+    page: Page | None,
+    poly_coeffs: Sequence[float],
+) -> tuple[BSplineField | None, dict[str, Any]]:
+    """Fit a 2D B-spline field from baselines, accepted only when it clearly beats the 1D poly fit."""
+    w, h = work.size
+    lines = _page_baselines(page)
+    rich_lines = [
+        ln
+        for ln in lines
+        if len(ln.baseline) >= 3
+        and (max(p[0] for p in ln.baseline) - min(p[0] for p in ln.baseline)) >= 0.20 * float(w)
+    ]
+    if len(rich_lines) < 4:
+        return None, {"attempted": False, "reason": "insufficient_baselines", "rich_lines": len(rich_lines)}
+
+    cx = 0.5 * float(w - 1)
+    cy = 0.5 * float(h - 1)
+    hx = max(1.0, 0.5 * float(w - 1))
+    hy = max(1.0, 0.5 * float(h - 1))
+
+    xs_list: list[float] = []
+    mids_list: list[float] = []
+    dys_list: list[float] = []
+    for ln in rich_lines:
+        y_mid = float(np.median([p[1] for p in ln.baseline]))
+        for p in ln.baseline:
+            xs_list.append(float(p[0]))
+            mids_list.append(y_mid)
+            dys_list.append(float(p[1]) - y_mid)
+
+    xs_arr = np.asarray(xs_list, dtype=np.float64)
+    mids_arr = np.asarray(mids_list, dtype=np.float64)
+    dys_arr = np.asarray(dys_list, dtype=np.float64)
+
+    u = (xs_arr - cx) / hx
+    v = (mids_arr - cy) / hy
+    a_u, b_u = _eval_warp_ab(u, poly_coeffs)
+    dy_poly = a_u + b_u * v
+    poly_rms = float(np.sqrt(np.mean((dy_poly - dys_arr) ** 2)))
+
+    anchors = [
+        (float(x), float(m), 0.0, float(dy), 1.0)
+        for x, m, dy in zip(xs_list, mids_list, dys_list)
+    ]
+    field, fit_info = fit_bspline_displacement_field(anchors, w, h)
+    if field is None or not fit_info.get("ok"):
+        return None, {"attempted": True, "accepted": False, "poly_rms_px": round(poly_rms, 3), **fit_info}
+
+    bspline_rms = float(fit_info["rms_px"])
+    if bspline_rms < 0.85 * poly_rms and (poly_rms - bspline_rms) >= 0.4:
+        return field, {"attempted": True, "accepted": True, "poly_rms_px": round(poly_rms, 3), **fit_info}
+    return None, {
+        "attempted": True,
+        "accepted": False,
+        "reason": "insufficient_gain_over_poly",
+        "poly_rms_px": round(poly_rms, 3),
+        "bspline_rms_px": round(bspline_rms, 3),
+    }
 
 
 def estimate_page_skew(
@@ -984,6 +1064,7 @@ def dewarp_page_image(
     perspective: bool = True,
     cleanup_shadows: bool = False,
     suppress_bleedthrough: bool = False,
+    allow_bspline: bool = True,
 ) -> tuple[Image.Image, PageGeometryTransform, dict[str, Any]]:
     """Rectify perspective, skew, line curvature, and optional gutter shadows / bleed-through."""
     if mode not in ("auto", "force"):
@@ -1040,6 +1121,7 @@ def dewarp_page_image(
         applied_ops.append("deskew")
 
     # Estimate residual curl after deskew/perspective so rotation isn't conflated with curvature
+    curl_source_page: Page | None = page
     if applied_ops or mode == "force":
         if "perspective" in applied_ops or "deskew" in applied_ops:
             remapped_preview = (
@@ -1060,6 +1142,7 @@ def dewarp_page_image(
                 else None
             )
             curl_info = estimate_baseline_curl_field(work, page=remapped_preview)
+            curl_source_page = remapped_preview
         else:
             curl_info = {
                 "max_curl_px": diag_before["max_curl_px"],
@@ -1080,11 +1163,25 @@ def dewarp_page_image(
         else 1.2
     )
     applied_coeffs = [0.0] * 6
+    applied_bspline: dict[str, Any] | None = None
+    dewarp_model = "none"
+    bspline_info: dict[str, Any] = {"attempted": False}
     if dewarp and float(curl_info["max_curl_px"]) >= curl_thresh:
-        applied_coeffs = _clamp_warp_coeffs(curl_info["poly_coeffs"], persp_h)
-        if any(abs(c) >= 1e-4 for c in applied_coeffs):
+        cand_coeffs = _clamp_warp_coeffs(curl_info["poly_coeffs"], persp_h)
+        bspline_field: BSplineField | None = None
+        if allow_bspline:
+            bspline_field, bspline_info = _try_fit_bspline_from_page(work, curl_source_page, cand_coeffs)
+        if bspline_field is not None:
+            work = warp_rgb_bspline(work, bspline_field, paper_rgb)
+            applied_bspline = bspline_field.to_dict()
+            applied_coeffs = [0.0] * 6
+            applied_ops.append("dewarp")
+            dewarp_model = "bspline"
+        elif any(abs(c) >= 1e-4 for c in cand_coeffs):
+            applied_coeffs = cand_coeffs
             work = _warp_vertical_poly_rgb(work, applied_coeffs, paper_rgb)
             applied_ops.append("dewarp")
+            dewarp_model = "poly"
 
     cleanup_report: dict[str, Any] = {}
     if cleanup_shadows or suppress_bleedthrough:
@@ -1115,6 +1212,7 @@ def dewarp_page_image(
         deskew_deg=applied_deskew,
         poly_coeffs=applied_coeffs,
         applied_ops=applied_ops,
+        bspline_field=applied_bspline,
     )
 
     if not applied_ops:
@@ -1124,6 +1222,8 @@ def dewarp_page_image(
             "before": diag_before,
             "after": diag_before,
             "cleanup": cleanup_report,
+            "dewarp_model": dewarp_model,
+            "bspline_info": bspline_info,
         }
         return rgb.copy(), transform, report
 
@@ -1135,6 +1235,8 @@ def dewarp_page_image(
         "before": diag_before,
         "after": diag_after,
         "cleanup": cleanup_report,
+        "dewarp_model": dewarp_model,
+        "bspline_info": bspline_info,
     }
     return work, transform, report
 
@@ -1159,13 +1261,27 @@ def remap_page_geometry(
     archival scan space (page size becomes ``orig_w`` x ``orig_h``).
     """
     map_pts = transform.map_points_inverse if inverse else transform.map_points_forward
+    has_nonlinear = (transform.bspline_field is not None) or any(
+        abs(c) >= 1e-4 for c in transform.poly_coeffs
+    )
+    densify = not inverse and has_nonlinear
     new_regions: list[TextRegion] = []
     for reg in page.regions:
         new_lines: list[TextLine] = []
         for ln in reg.lines:
+            poly_src = (
+                densify_polyline(ln.polygon, max_step_px=32.0, closed=True)
+                if densify and ln.polygon
+                else ln.polygon
+            )
+            raw_src = (
+                densify_polyline(ln.raw_polygon, max_step_px=32.0, closed=True)
+                if densify and ln.raw_polygon
+                else ln.raw_polygon
+            )
             new_bl = map_pts(ln.baseline) if ln.baseline else []
-            new_poly = map_pts(ln.polygon) if ln.polygon else []
-            new_raw = map_pts(ln.raw_polygon) if ln.raw_polygon else None
+            new_poly = map_pts(poly_src) if poly_src else []
+            new_raw = map_pts(raw_src) if raw_src else None
             new_lines.append(
                 ln.model_copy(
                     update={
@@ -1175,7 +1291,12 @@ def remap_page_geometry(
                     }
                 )
             )
-        new_reg_poly = map_pts(reg.polygon) if reg.polygon else []
+        reg_poly_src = (
+            densify_polyline(reg.polygon, max_step_px=32.0, closed=True)
+            if densify and reg.polygon
+            else reg.polygon
+        )
+        new_reg_poly = map_pts(reg_poly_src) if reg_poly_src else []
         if not new_reg_poly or _is_degenerate_poly(new_reg_poly):
             pts = [pt for ln in new_lines for pt in (ln.polygon or ln.baseline)]
             if pts:
