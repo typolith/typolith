@@ -440,6 +440,11 @@ class WordClusterTarget(BaseModel):
     line_id: str
 
 
+class QuickReviewTarget(WordClusterTarget):
+    start: int | None = Field(default=None, ge=0)
+    end: int | None = Field(default=None, ge=0)
+
+
 class WordClusterApplyRequest(BaseModel):
     word: str
     replacement: str
@@ -470,7 +475,7 @@ class QuickReviewResolveRequest(BaseModel):
     action: Literal["replace", "keep"]
     word: str
     replacement: str | None = None
-    targets: list[WordClusterTarget] | None = None
+    targets: list[QuickReviewTarget] | None = None
     apply_book_wide: bool = False
     mark_verified: bool = False
 
@@ -518,7 +523,10 @@ class CanonicalFixItem(BaseModel):
 
 
 class CanonicalApplyRequest(BaseModel):
-    fixes: list[CanonicalFixItem] = Field(min_length=1)
+    item_ids: list[str] | None = None
+    report_id: str | None = None
+    fixes: list[CanonicalFixItem] | None = None
+    expected_fingerprints: dict[str, dict[str, Any]] | None = None
     normalize_utn41: bool = True
 
 
@@ -1707,7 +1715,18 @@ def create_app(
                 word=body.word,
                 replacement=body.replacement,
                 targets=(
-                    [{"page_id": t.page_id, "line_id": t.line_id} for t in body.targets]
+                    [
+                        {
+                            "page_id": t.page_id,
+                            "line_id": t.line_id,
+                            **(
+                                {"start": t.start, "end": t.end}
+                                if t.start is not None and t.end is not None
+                                else {}
+                            ),
+                        }
+                        for t in body.targets
+                    ]
                     if body.targets is not None
                     else None
                 ),
@@ -1834,17 +1853,24 @@ def create_app(
 
     @app.post("/api/project/canonical-check/apply")
     def canonical_check_apply_endpoint(body: CanonicalApplyRequest) -> dict:
+        if not body.item_ids and not body.fixes:
+            raise HTTPException(status_code=400, detail="Either item_ids or fixes must be provided")
         proj = _project()
         try:
             return apply_canonical_ocr_fixes(
                 proj,
-                fixes=[f.model_dump() for f in body.fixes],
+                item_ids=body.item_ids,
+                report_id=body.report_id,
+                fixes=[f.model_dump() for f in body.fixes] if body.fixes else None,
+                expected_fingerprints=body.expected_fingerprints,
                 normalize_utn41_flag=body.normalize_utn41,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+            msg = _exc_message(exc)
+            code = 409 if msg.startswith(("stale_pages:", "stale_report:")) else 400
+            raise HTTPException(status_code=code, detail=msg) from exc
 
     @app.post("/api/project/review-spans/resolve-book")
     def resolve_review_word_book_endpoint(body: ResolveReviewWordBookRequest) -> dict:

@@ -128,18 +128,20 @@ def test_learn_and_apply_book_lexicon_preserves_verified_and_styles(tmp_path: Pa
     assert p1.regions[0].lines[0].text == "старый слоўнік і город старый"
     assert p1.regions[0].lines[1].text == "другі город побач"
 
-    # Unverified page p0004 must preserve optical draft and valid style spans
+    # Unverified page p0004 must preserve optical baseline and valid style spans
     p4 = proj.get_page("p0004")
     l1 = p4.regions[0].lines[0]
     assert l1.text == "Загаловак старый тэкст тут"
-    assert any(h.source == "optical" and h.text == "Загаловак старыи тэкст тут" for h in l1.hypotheses)
+    assert l1.baseline_ocr == "Загаловак старыи тэкст тут"
+    assert l1.last_edit_origin == "lexicon"
     assert len(l1.styles) == 2
     assert l1.text[l1.styles[0].offset : l1.styles[0].offset + l1.styles[0].length] == "старый"
     assert l1.text[l1.styles[1].offset : l1.styles[1].offset + l1.styles[1].length] == "тэкст"
 
     l2 = p4.regions[0].lines[1]
     assert l2.text == "чистый горад старый беларускій"
-    assert any(h.source == "optical" and h.text == "чистый город старыи беларускій" for h in l2.hypotheses)
+    assert l2.baseline_ocr == "чистый город старыи беларускій"
+    assert l2.last_edit_origin == "lexicon"
 
 
 def test_book_lexicon_api_and_cli(tmp_path: Path, capsys) -> None:
@@ -178,3 +180,100 @@ def test_book_lexicon_api_and_cli(tmp_path: Path, capsys) -> None:
     apply_out = json.loads(capsys.readouterr().out)
     assert apply_out["lines_changed"] == 2
     assert apply_out["pages_changed"] == 1
+
+
+def test_book_lexicon_review_spans_homographs_journal_and_stage2_manual_guard(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from typolith.ir.models import ReviewSpan
+    from typolith.proofread import book_adapt as book_adapt_mod
+    from typolith.proofread.edit_journal import rollback_journal_op
+
+    proj = _build_lexicon_project(tmp_path / "safety_lex")
+
+    # Add homograph edits on verified p0001..p0003 and review_span after target token on p0004 l1
+    for pid in ("p0001", "p0002", "p0003"):
+        pg = proj.get_page(pid)
+        ln = pg.regions[0].lines[0]
+        ln.text = f"{ln.text} міръ ѣсть"
+        opt = ln.hypotheses[0]
+        opt.text = f"{opt.text} миръ есть"
+        proj.save_page(pg)
+
+    p4 = proj.get_page("p0004")
+    p4_l1 = p4.regions[0].lines[0]
+    p4_l1.review_spans = [
+        ReviewSpan(
+            offset=p4_l1.text.index("тэкст"),
+            length=len("тэкст"),
+            severity="letter",
+            risk=0.6,
+            stratum="A",
+            candidates=["тэкст"],
+        )
+    ]
+    proj.save_page(p4)
+
+    learned = learn_book_lexicon(proj, min_verified_pages=3, min_count=2, min_precision=0.85)
+    rule_pairs = {(r["src"], r["dst"]) for r in learned["rules"]}
+    assert ("старыи", "старый") in rule_pairs
+    assert ("миръ", "міръ") not in rule_pairs
+    assert ("есть", "ѣсть") not in rule_pairs
+
+    res = apply_book_lexicon(proj, min_verified_pages=3, min_count=2, min_precision=0.85)
+    assert res["op_id"]
+    p4_after = proj.get_page("p0004")
+    l1_after = p4_after.regions[0].lines[0]
+    assert l1_after.last_edit_origin == "lexicon"
+    assert len(l1_after.review_spans) == 1
+    rs = l1_after.review_spans[0]
+    assert l1_after.text[rs.offset : rs.offset + rs.length] == "тэкст"
+
+    rb = rollback_journal_op(proj, op_id=res["op_id"])
+    assert rb["lines_restored"] == 2
+    assert proj.get_page("p0004").regions[0].lines[0].text == "Загаловак старыи тэкст тут"
+
+    # Stage 2 refine_flagged: skip manually edited flagged lines while refining untouched flagged lines
+    p4 = proj.get_page("p0004")
+    p4.regions[0].lines[0].status = "low_conf"
+    p4.regions[0].lines[0].baseline_ocr = "Загаловак старыи тэкст тут"
+    p4.regions[0].lines[0].text = "Загаловак ручная правка"
+    p4.regions[0].lines[0].last_edit_origin = "user"
+    p4.regions[0].lines[1].status = "low_conf"
+    p4.regions[0].lines[1].baseline_ocr = p4.regions[0].lines[1].text
+    p4.regions[0].lines[1].last_edit_origin = "ocr"
+    proj.save_page(p4)
+
+    class _StubOpticalEngine:
+        meta = type("Meta", (), {"normalize_unicode": "NFC"})()
+
+        def recognize_lines(self, *, image_path, lines, **kwargs):
+            only_ids = kwargs.get("only_line_ids")
+            out = []
+            for ln in lines:
+                if only_ids is not None and ln.id not in only_ids:
+                    out.append(ln)
+                else:
+                    out.append(ln.model_copy(update={"text": "уточнённое слово", "status": "ok", "conf": 0.96}))
+            return out
+
+    import typolith.engines.optical as optical_mod
+
+    monkeypatch.setattr(optical_mod, "load_optical_engine", lambda **kwargs: _StubOpticalEngine())
+    adapt_res = book_adapt_mod.run_book_self_adaptation(
+        proj,
+        model_path=tmp_path / "dummy.onnx",
+        train_optical=False,
+        train_lm=False,
+        refine_flagged=True,
+        page_ids=["p0004"],
+        restore_scan="off",
+    )
+    ref = adapt_res["refinement"]
+    assert ref["skipped_manual"] == 1
+    assert ref["lines_refined"] == 1
+    assert ref["lines_resolved"] == 1
+    p4_refined = proj.get_page("p0004")
+    assert p4_refined.regions[0].lines[0].text == "Загаловак ручная правка"
+    assert p4_refined.regions[0].lines[1].text == "уточнённое слово"
+    assert p4_refined.regions[0].lines[1].last_edit_origin == "ocr"

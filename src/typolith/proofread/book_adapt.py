@@ -13,8 +13,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from typolith.engines.decoder import BlendedCharLM, CharNgramLM
-from typolith.ir.models import ColorSpan, Hypothesis
+from typolith.ir.models import ColorSpan
 from typolith.proofread.clusters import tokenize_words
+from typolith.proofread.edit_journal import begin_journal_op, snapshot_line_full
+from typolith.proofread.live_book_safety import (
+    check_homograph_guard,
+    compute_rejected_words,
+    evaluate_word_rule_stats,
+    load_keep_as_is_signals,
+)
 
 BOOK_LM_FILENAME = "book.charlm.json.gz"
 BOOK_LM_META_FILENAME = "book.charlm.meta.json"
@@ -111,6 +118,15 @@ def learn_book_lexicon(
     repl_counts: dict[tuple[str, str], int] = defaultdict(int)
     examples_by_pair: dict[tuple[str, str], list[dict[str, str]]] = defaultdict(list)
 
+    verified_vocab: set[str] = set()
+    dismissals = load_keep_as_is_signals(project)
+    rejected_words = compute_rejected_words(
+        [
+            {"src": str(w), "count": int(c), "unchanged_count": 0}
+            for w, c in dismissals["by_original"].items()
+        ]
+    )
+
     loaded_pages = []
     for pid in project.manifest.pages:
         page = project.get_page(pid)
@@ -121,15 +137,32 @@ def learn_book_lexicon(
                 if ln.status != "verified" or not ln.text.strip():
                     continue
                 page_has_verified = True
-                opt = next(
-                    (h for h in ln.hypotheses if h.source == "optical" and h.text.strip()),
-                    None,
-                )
-                if opt is None:
+                ver_toks = [
+                    tok
+                    for tok, _s, _e in tokenize_words(unicodedata.normalize("NFC", ln.text))
+                ]
+                verified_vocab.update(ver_toks)
+                if getattr(ln, "last_edit_origin", None) in {"live", "canon", "lexicon", "quick"}:
+                    continue
+                baseline_text = ln.baseline_ocr
+                if baseline_text is None or not baseline_text.strip():
+                    baseline_text = next(
+                        (
+                            h.text
+                            for h in ln.hypotheses
+                            if h.source == "optical" and h.text.strip()
+                        ),
+                        None,
+                    )
+                if baseline_text is None or not baseline_text.strip():
                     continue
                 verified_lines_with_optical += 1
-                opt_toks = [tok for tok, _s, _e in tokenize_words(unicodedata.normalize("NFC", opt.text))]
-                ver_toks = [tok for tok, _s, _e in tokenize_words(unicodedata.normalize("NFC", ln.text))]
+                opt_toks = [
+                    tok
+                    for tok, _s, _e in tokenize_words(
+                        unicodedata.normalize("NFC", baseline_text)
+                    )
+                ]
                 sm = difflib.SequenceMatcher(a=opt_toks, b=ver_toks, autojunk=False)
                 for tag, i1, i2, j1, j2 in sm.get_opcodes():
                     if tag == "equal":
@@ -163,9 +196,37 @@ def learn_book_lexicon(
         if total_seen <= 0:
             continue
         precision = best_cnt / total_seen
-        if best_cnt < min_count or precision < min_precision:
+        if src in rejected_words:
             continue
-        if kept_cnt > 0 and (best_cnt < max(3, min_count) or precision < max(0.90, min_precision)):
+        blocked, _reason = check_homograph_guard(
+            src, best_dst, verified_vocab=verified_vocab
+        )
+        if blocked:
+            continue
+        dismissed_cnt = int(dismissals["by_pair"].get((src, best_dst), 0)) + int(
+            dismissals["by_pair"].get((src, ""), 0)
+        )
+        try:
+            stats = evaluate_word_rule_stats(
+                count=best_cnt,
+                unchanged_count=kept_cnt,
+                dismissed_count=dismissed_cnt,
+                min_count=min_count,
+                min_precision=min_precision,
+            )
+        except TypeError:
+            stats = evaluate_word_rule_stats(
+                count=best_cnt,
+                unchanged_count=kept_cnt,
+                dismissed_count=dismissed_cnt,
+            )
+        accepted = bool(stats["is_strong"]) or (
+            kept_cnt + dismissed_cnt == 0
+            and best_cnt >= min_count
+            and float(stats["beta_lb"]) >= 0.40
+            and float(stats["precision"]) >= min_precision
+        )
+        if not accepted:
             continue
         raw_rules.append(
             {
@@ -174,6 +235,8 @@ def learn_book_lexicon(
                 "count": best_cnt,
                 "unchanged_count": kept_cnt,
                 "precision": round(precision, 4),
+                "wilson_lb": stats["wilson_lb"],
+                "beta_lb": stats["beta_lb"],
                 "unverified_hits": 0,
                 "examples": examples_by_pair[(src, best_dst)],
             }
@@ -262,8 +325,13 @@ def apply_book_lexicon(
     for src, dst in raw_pairs:
         s_norm = unicodedata.normalize("NFC", src.strip())
         d_norm = unicodedata.normalize("NFC", dst.strip())
-        if s_norm and d_norm and s_norm != d_norm:
-            rule_map[s_norm] = d_norm
+        if not s_norm or not d_norm or s_norm == d_norm:
+            continue
+        if rules is not None:
+            blocked, _reason = check_homograph_guard(s_norm, d_norm, verified_vocab=None)
+            if blocked:
+                continue
+        rule_map[s_norm] = d_norm
 
     known_pages = set(project.manifest.pages)
     if page_ids is not None:
@@ -274,57 +342,78 @@ def apply_book_lexicon(
     else:
         targets = list(project.manifest.pages)
 
+    from typolith.storage.project import _shift_spans_after_replace
+
     pages_changed = 0
     lines_changed = 0
     occurrences_replaced = 0
     skipped_verified = 0
+    op_id: str | None = None
+    journal_entries: list[dict[str, Any]] = []
+    dirty_pages: list[Any] = []
 
     if rule_map:
-        for pid in targets:
-            page = project.get_page(pid)
-            page_dirty = False
-            for reg in page.regions:
-                for ln in reg.lines:
-                    if not ln.text:
-                        continue
-                    norm_text = unicodedata.normalize("NFC", ln.text)
-                    hits = [
-                        (start, end, rule_map[tok])
-                        for tok, start, end in tokenize_words(norm_text)
-                        if tok in rule_map
-                    ]
-                    if not hits:
-                        continue
-                    if ln.status == "verified":
-                        skipped_verified += 1
-                        continue
-                    if not any(h.source == "optical" for h in ln.hypotheses):
-                        ln.hypotheses.append(
-                            Hypothesis(
-                                source="optical",
-                                text=norm_text,
-                                conf=ln.conf,
-                                model_id=None,
+        with project._lock:
+            for pid in targets:
+                page = project.get_page(pid)
+                page_dirty = False
+                for reg in page.regions:
+                    for ln in reg.lines:
+                        if not ln.text:
+                            continue
+                        norm_text = unicodedata.normalize("NFC", ln.text)
+                        hits = [
+                            (start, end, rule_map[tok])
+                            for tok, start, end in tokenize_words(norm_text)
+                            if tok in rule_map
+                        ]
+                        if not hits:
+                            continue
+                        if ln.status == "verified":
+                            skipped_verified += 1
+                            continue
+                        cur_styles = list(ln.styles)
+                        cur_reviews = list(ln.review_spans)
+                        buf = norm_text
+                        for start, end, repl in reversed(hits):
+                            buf = buf[:start] + repl + buf[end:]
+                            cur_styles, cur_reviews = _shift_spans_after_replace(
+                                cur_styles,
+                                cur_reviews,
+                                start=start,
+                                end=end,
+                                replacement_len=len(repl),
+                                drop_span_idx=-1,
                             )
+                        new_text = unicodedata.normalize("NFC", buf)
+                        journal_entries.append(
+                            snapshot_line_full(page.id, ln, after_text=new_text)
                         )
-                    buf = norm_text
-                    cur_styles = list(ln.styles)
-                    for start, end, repl in reversed(hits):
-                        buf = buf[:start] + repl + buf[end:]
-                        cur_styles = _adjust_styles_for_replacement(
-                            cur_styles, start, end, len(repl), len(buf)
-                        )
-                    new_text = unicodedata.normalize("NFC", buf)
-                    ln.text = new_text
-                    ln.styles = cur_styles
-                    page_dirty = True
-                    lines_changed += 1
-                    occurrences_replaced += len(hits)
-            if page_dirty:
+                        if ln.baseline_ocr is None:
+                            ln.baseline_ocr = norm_text
+                        ln.last_edit_origin = "lexicon"
+                        ln.text = new_text
+                        ln.styles = cur_styles
+                        ln.review_spans = cur_reviews
+                        page_dirty = True
+                        lines_changed += 1
+                        occurrences_replaced += len(hits)
+                if page_dirty:
+                    dirty_pages.append(page)
+
+            if journal_entries:
+                op_id = begin_journal_op(
+                    project,
+                    origin="lexicon",
+                    entries=journal_entries,
+                    label="apply_book_lexicon",
+                )
+            for page in dirty_pages:
                 project.save_page(page)
                 pages_changed += 1
 
     return {
+        "op_id": op_id,
         "rules_applied": len(rule_map),
         "pages_changed": pages_changed,
         "lines_changed": lines_changed,
@@ -864,6 +953,30 @@ def load_active_book_adapter_path(project: TypolithProject) -> tuple[Path, dict[
     return adapter_path, meta
 
 
+def _is_manually_edited_line(ln: Any) -> bool:
+    """Return True when a line carries an explicit human edit that must survive re-recognition."""
+    if getattr(ln, "last_edit_origin", None) == "user":
+        return True
+    hyps = getattr(ln, "hypotheses", None) or []
+    if any(getattr(h, "source", None) == "manual" for h in hyps):
+        return True
+    baseline = getattr(ln, "baseline_ocr", None)
+    if baseline is None:
+        baseline = next(
+            (
+                h.text
+                for h in hyps
+                if getattr(h, "source", None) == "optical" and h.text.strip()
+            ),
+            None,
+        )
+    if baseline is not None:
+        cur = unicodedata.normalize("NFC", str(getattr(ln, "text", "") or ""))
+        if cur != unicodedata.normalize("NFC", str(baseline)):
+            return True
+    return False
+
+
 def run_book_self_adaptation(
     project: TypolithProject,
     *,
@@ -1008,10 +1121,18 @@ def run_book_self_adaptation(
         lines_refined = 0
         lines_resolved = 0
         still_flagged = 0
+        skipped_manual = 0
         for pid in target_ids:
             pg = project.get_page(pid)
             all_lines = [ln for reg in pg.regions for ln in reg.lines]
-            flagged_ids = {ln.id for ln in all_lines if ln.status in ("disagree", "low_conf")}
+            flagged_ids: set[str] = set()
+            for ln in all_lines:
+                if ln.status not in ("disagree", "low_conf"):
+                    continue
+                if _is_manually_edited_line(ln):
+                    skipped_manual += 1
+                else:
+                    flagged_ids.add(ln.id)
             if not flagged_ids:
                 continue
             pages_touched += 1
@@ -1057,12 +1178,19 @@ def run_book_self_adaptation(
             for reg in pg.regions:
                 new_reg_lines = []
                 for old_ln in reg.lines:
-                    if old_ln.id in flagged_ids and old_ln.id in by_id:
+                    if (
+                        old_ln.id in flagged_ids
+                        and old_ln.id in by_id
+                        and not _is_manually_edited_line(old_ln)
+                    ):
                         upd_ln = by_id[old_ln.id]
                         if upd_ln.status in ("ok", "verified"):
                             lines_resolved += 1
                         else:
                             still_flagged += 1
+                        if upd_ln.baseline_ocr is None:
+                            upd_ln.baseline_ocr = upd_ln.text
+                        upd_ln.last_edit_origin = "ocr"
                         new_reg_lines.append(upd_ln)
                     else:
                         new_reg_lines.append(old_ln)
@@ -1074,6 +1202,7 @@ def run_book_self_adaptation(
             "lines_refined": lines_refined,
             "lines_resolved": lines_resolved,
             "still_flagged": still_flagged,
+            "skipped_manual": skipped_manual,
         }
 
     return {

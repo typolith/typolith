@@ -17,6 +17,8 @@ from typolith.proofread.clusters import (
     tokenize_words,
     word_skeleton,
 )
+from typolith.proofread.edit_journal import begin_journal_op, snapshot_line_full
+from typolith.proofread.live_book_safety import record_keep_as_is
 
 if TYPE_CHECKING:
     from typolith.storage.project import TypolithProject
@@ -381,7 +383,6 @@ def resolve_quick_review_item(
     normalize_utn41_flag: bool = True,
 ) -> dict[str, Any]:
     """Resolve one Quick Review word item (`replace` or `keep`) across targeted or book-wide lines."""
-    from typolith.proofread.clusters import confirm_word_cluster
     from typolith.storage.project import _shift_spans_after_replace
 
     norm_word = unicodedata.normalize("NFC", str(word or ""))
@@ -401,10 +402,10 @@ def resolve_quick_review_item(
             else unicodedata.normalize("NFC", raw_repl)
         )
 
-    target_pairs: list[tuple[str, str]] | None = None
+    targets_by_page: dict[str, dict[str, list[tuple[int, int] | None]]] | None = None
     if not apply_book_wide and targets is not None:
         known_pages = set(project.manifest.pages)
-        target_pairs = []
+        targets_by_page = {}
         for t in targets:
             pid = str(t.get("page_id") or "")
             lid = str(t.get("line_id") or "")
@@ -412,111 +413,274 @@ def resolve_quick_review_item(
                 continue
             if pid not in known_pages:
                 raise KeyError(f"Unknown page_id: {pid}")
-            target_pairs.append((pid, lid))
+            off: tuple[int, int] | None = None
+            s_raw = t.get("start")
+            e_raw = t.get("end")
+            if s_raw is not None and e_raw is not None:
+                off = (int(s_raw), int(e_raw))
+            targets_by_page.setdefault(pid, {}).setdefault(lid, []).append(off)
 
     if action == "keep":
-        res = confirm_word_cluster(
-            project,
-            word=norm_word,
-            targets=target_pairs,
-            mark_verified=mark_verified,
-            dismiss_review_spans=True,
-        )
+        skipped_verified = 0
+        lines_changed = 0
+        spans_resolved = 0
+        pages_changed = 0
+        op_id: str | None = None
+        kept_line_refs: list[tuple[str, str]] = []
+        with project._lock:
+            journal_entries: list[dict[str, Any]] = []
+            dirty_pages: list[Any] = []
+            page_ids = (
+                list(targets_by_page.keys())
+                if targets_by_page is not None
+                else list(project.manifest.pages)
+            )
+            for pid in page_ids:
+                page = project.get_page(pid)
+                allow_lines = targets_by_page[pid] if targets_by_page is not None else None
+                page_dirty = False
+                for reg in page.regions:
+                    for ln in reg.lines:
+                        if allow_lines is not None and ln.id not in allow_lines:
+                            continue
+                        if not ln.text:
+                            continue
+                        cur_text = unicodedata.normalize("NFC", ln.text)
+                        req_offsets = allow_lines.get(ln.id) if allow_lines is not None else None
+                        has_explicit = req_offsets is not None and any(
+                            off is not None for off in req_offsets
+                        )
+                        drop_indices: set[int] = set()
+                        if has_explicit:
+                            for idx_sp, sp in enumerate(ln.review_spans):
+                                if sp.length <= 0:
+                                    continue
+                                sp_s = sp.offset
+                                sp_e = sp.offset + sp.length
+                                for off in req_offsets:
+                                    if off is None:
+                                        continue
+                                    s_req, e_req = off
+                                    if sp_s < e_req and sp_e > s_req:
+                                        drop_indices.add(idx_sp)
+                                        break
+                        else:
+                            for idx_sp, sp in enumerate(ln.review_spans):
+                                if (
+                                    0 <= sp.offset
+                                    and sp.length > 0
+                                    and sp.offset + sp.length <= len(cur_text)
+                                    and cur_text[sp.offset : sp.offset + sp.length] == norm_word
+                                ):
+                                    drop_indices.add(idx_sp)
+                        is_candidate = (
+                            has_explicit
+                            or bool(drop_indices)
+                            or any(
+                                unicodedata.normalize("NFC", tok) == norm_word
+                                for tok, _s, _e in tokenize_words(cur_text)
+                            )
+                        )
+                        if not is_candidate:
+                            continue
+                        if ln.status == "verified":
+                            skipped_verified += 1
+                            continue
+                        keep_spans = [
+                            sp for i, sp in enumerate(ln.review_spans) if i not in drop_indices
+                        ]
+                        cleared = len(drop_indices)
+                        new_status = ln.status
+                        changed = cleared > 0
+                        if mark_verified:
+                            if ln.status != "verified":
+                                new_status = "verified"
+                                changed = True
+                            if keep_spans:
+                                cleared += len(keep_spans)
+                                keep_spans = []
+                                changed = True
+                        elif ln.status in ("low_conf", "disagree") and not keep_spans:
+                            new_status = "ok"
+                            changed = True
+                        kept_line_refs.append((page.id, ln.id))
+                        if not changed:
+                            continue
+                        journal_entries.append(
+                            snapshot_line_full(
+                                page.id, ln, after_text=unicodedata.normalize("NFC", ln.text)
+                            )
+                        )
+                        ln.review_spans = keep_spans
+                        ln.status = new_status
+                        ln.last_edit_origin = "quick"
+                        spans_resolved += cleared
+                        lines_changed += 1
+                        page_dirty = True
+                if page_dirty:
+                    dirty_pages.append(page)
+            if journal_entries:
+                op_id = begin_journal_op(
+                    project,
+                    origin="quick",
+                    entries=journal_entries,
+                    label=f"quick_review:keep:{norm_word}",
+                )
+            for page in dirty_pages:
+                project.save_page(page)
+                pages_changed += 1
+        for pid, lid in kept_line_refs:
+            record_keep_as_is(
+                project,
+                page_id=pid,
+                line_id=lid,
+                original=norm_word,
+                replacement="",
+                reason="quick_review_keep",
+            )
         return {
             "action": "keep",
             "word": norm_word,
             "replacement": None,
-            "pages_changed": res["pages_changed"],
-            "lines_changed": res["lines_changed"],
-            "spans_resolved": res["spans_cleared"],
-            "stats": res["stats"],
+            "pages_changed": pages_changed,
+            "lines_changed": lines_changed,
+            "spans_resolved": spans_resolved,
+            "skipped_verified": skipped_verified,
+            "op_id": op_id,
+            "stats": project.index.get_stats(),
         }
 
     assert norm_repl is not None
-    targets_by_page: dict[str, set[str]] | None = None
-    if target_pairs is not None:
-        targets_by_page = {}
-        for pid, lid in target_pairs:
-            targets_by_page.setdefault(pid, set()).add(lid)
-        page_ids = list(targets_by_page.keys())
-    else:
-        page_ids = list(project.manifest.pages)
+    page_ids = (
+        list(targets_by_page.keys())
+        if targets_by_page is not None
+        else list(project.manifest.pages)
+    )
 
     pages_changed = 0
     lines_changed = 0
     spans_resolved = 0
+    skipped_verified = 0
+    op_id: str | None = None
 
-    for pid in page_ids:
-        page = project.get_page(pid)
-        allow_lines = targets_by_page[pid] if targets_by_page is not None else None
-        page_dirty = False
-        for reg in page.regions:
-            for ln in reg.lines:
-                if allow_lines is not None and ln.id not in allow_lines:
-                    continue
-                if not ln.text:
-                    continue
-                cur_text = unicodedata.normalize("NFC", ln.text)
-                cur_styles = list(ln.styles)
-                cur_spans = list(ln.review_spans)
+    with project._lock:
+        journal_entries: list[dict[str, Any]] = []
+        dirty_pages: list[Any] = []
+        for pid in page_ids:
+            page = project.get_page(pid)
+            allow_lines = targets_by_page[pid] if targets_by_page is not None else None
+            page_dirty = False
+            for reg in page.regions:
+                for ln in reg.lines:
+                    if allow_lines is not None and ln.id not in allow_lines:
+                        continue
+                    if not ln.text:
+                        continue
+                    cur_text = unicodedata.normalize("NFC", ln.text)
+                    cur_styles = list(ln.styles)
+                    cur_spans = list(ln.review_spans)
+                    req_offsets = allow_lines.get(ln.id) if allow_lines is not None else None
+                    has_explicit = req_offsets is not None and any(
+                        off is not None for off in req_offsets
+                    )
 
-                occ_hits: list[tuple[int, int, int | None]] = []
-                for idx_sp, sp in enumerate(cur_spans):
-                    if 0 <= sp.offset and sp.length > 0 and sp.offset + sp.length <= len(cur_text):
-                        if cur_text[sp.offset : sp.offset + sp.length] == norm_word:
-                            occ_hits.append((sp.offset, sp.offset + sp.length, idx_sp))
+                    occ_hits: list[tuple[int, int, int | None]] = []
+                    if has_explicit:
+                        for off in req_offsets:
+                            if off is None:
+                                continue
+                            s_req, e_req = off
+                            if not (0 <= s_req < e_req <= len(cur_text)):
+                                continue
+                            if cur_text[s_req:e_req] != norm_word:
+                                continue
+                            drop_idx: int | None = None
+                            for idx_sp, sp in enumerate(cur_spans):
+                                if sp.offset < e_req and sp.offset + sp.length > s_req:
+                                    drop_idx = idx_sp
+                                    break
+                            occ_hits.append((s_req, e_req, drop_idx))
+                    else:
+                        for idx_sp, sp in enumerate(cur_spans):
+                            if (
+                                0 <= sp.offset
+                                and sp.length > 0
+                                and sp.offset + sp.length <= len(cur_text)
+                                and cur_text[sp.offset : sp.offset + sp.length] == norm_word
+                            ):
+                                occ_hits.append((sp.offset, sp.offset + sp.length, idx_sp))
+                        for tok, s_off, e_off in tokenize_words(cur_text):
+                            if unicodedata.normalize("NFC", tok) == norm_word:
+                                if not any(
+                                    hs == s_off and he == e_off for hs, he, _ in occ_hits
+                                ):
+                                    occ_hits.append((s_off, e_off, None))
 
-                for tok, s_off, e_off in tokenize_words(cur_text):
-                    if unicodedata.normalize("NFC", tok) == norm_word:
-                        if not any(hs == s_off and he == e_off for hs, he, _ in occ_hits):
-                            occ_hits.append((s_off, e_off, None))
+                    if not occ_hits:
+                        continue
 
-                if not occ_hits:
-                    continue
+                    occ_hits.sort(key=lambda x: x[0], reverse=True)
+                    filtered_hits: list[tuple[int, int, int | None]] = []
+                    last_start = len(cur_text) + 1
+                    for s_off, e_off, sp_idx in occ_hits:
+                        if e_off <= last_start:
+                            filtered_hits.append((s_off, e_off, sp_idx))
+                            last_start = s_off
+                    occ_hits = filtered_hits
+                    if not occ_hits:
+                        continue
 
-                if not any(h.source == "optical" for h in ln.hypotheses):
-                    ln.hypotheses.append(
-                        Hypothesis(
-                            source="optical",
-                            text=cur_text,
-                            conf=ln.conf,
-                            model_id=None,
+                    if ln.status == "verified":
+                        skipped_verified += 1
+                        continue
+
+                    buf = cur_text
+                    new_styles = cur_styles
+                    new_spans = cur_spans
+                    for start, end, _sp_idx in occ_hits:
+                        buf = buf[:start] + norm_repl + buf[end:]
+                        new_styles, new_spans = _shift_spans_after_replace(
+                            new_styles,
+                            new_spans,
+                            start=start,
+                            end=end,
+                            replacement_len=len(norm_repl),
+                            drop_span_idx=-1,
                         )
+                        spans_resolved += 1
+
+                    new_text = unicodedata.normalize("NFC", buf)
+                    journal_entries.append(
+                        snapshot_line_full(page.id, ln, after_text=new_text)
                     )
+                    if ln.baseline_ocr is None:
+                        ln.baseline_ocr = cur_text
+                    ln.last_edit_origin = "quick"
+                    ln.hypotheses = [h for h in ln.hypotheses if h.source != "manual"] + [
+                        Hypothesis(source="manual", text=new_text, conf=1.0, model_id=None)
+                    ]
+                    ln.text = new_text
+                    ln.styles = new_styles
+                    ln.review_spans = new_spans
+                    if mark_verified:
+                        ln.status = "verified"
+                        ln.review_spans = []
+                    elif not ln.review_spans and ln.status in ("low_conf", "disagree"):
+                        ln.status = "ok"
+                    lines_changed += 1
+                    page_dirty = True
 
-                for start, end, sp_idx in sorted(occ_hits, key=lambda x: x[0], reverse=True):
-                    cur_text = cur_text[:start] + norm_repl + cur_text[end:]
-                    drop_idx = sp_idx if sp_idx is not None else -1
-                    cur_styles, cur_spans = _shift_spans_after_replace(
-                        cur_styles,
-                        cur_spans,
-                        start=start,
-                        end=end,
-                        replacement_len=len(norm_repl),
-                        drop_span_idx=drop_idx,
-                    )
-                    spans_resolved += 1
+            if page_dirty:
+                dirty_pages.append(page)
 
-                final_text = (
-                    normalize_utn41(cur_text, compose_nfc=True)
-                    if normalize_utn41_flag
-                    else unicodedata.normalize("NFC", cur_text)
-                )
-                ln.text = final_text
-                ln.styles = cur_styles
-                ln.review_spans = cur_spans
-                ln.hypotheses = [h for h in ln.hypotheses if h.source != "manual"] + [
-                    Hypothesis(source="manual", text=final_text, conf=1.0, model_id=None)
-                ]
-                if mark_verified:
-                    ln.status = "verified"
-                    ln.review_spans = []
-                elif not cur_spans and ln.status in ("low_conf", "disagree"):
-                    ln.status = "ok"
-                lines_changed += 1
-                page_dirty = True
-
-        if page_dirty:
+        if journal_entries:
+            op_id = begin_journal_op(
+                project,
+                origin="quick",
+                entries=journal_entries,
+                label=f"quick_review:replace:{norm_word}",
+            )
+        for page in dirty_pages:
             project.save_page(page)
             pages_changed += 1
 
@@ -527,5 +691,7 @@ def resolve_quick_review_item(
         "pages_changed": pages_changed,
         "lines_changed": lines_changed,
         "spans_resolved": spans_resolved,
+        "skipped_verified": skipped_verified,
+        "op_id": op_id,
         "stats": project.index.get_stats(),
     }

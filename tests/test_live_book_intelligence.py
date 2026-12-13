@@ -759,3 +759,93 @@ def test_live_safety_guards_dismiss_stale_journal_and_origin_isolation(tmp_path:
     ops = hist.json()["ops"]
     assert any(o["op_id"] == ap_data["op_id"] and o["rolled_back"] is True for o in ops)
 
+
+def test_canonical_check_hardened_equal_key_evidence_report_id_and_journal(tmp_path: Path) -> None:
+    from typolith.proofread.edit_journal import rollback_journal_op
+
+    proj = _make_project(tmp_path / "canon_hardened", n_pages=1)
+    _set_page_lines(
+        proj,
+        "p0001",
+        [
+            # Equal-key ("начале" vs "началѣ") on disagree without optical_alt -> ortho_variant, can_apply=False
+            # Rare confident unflagged ("силою" vs "славою", dist=1.0) -> textual_variant, can_apply=False
+            # OCR evidence ("слово" in optical_alt for "славо") -> ocr_typo, can_apply=True
+            _line(
+                "l1",
+                "въ начале было славо и силою",
+                status="disagree",
+                conf=0.75,
+                order=0,
+                hypotheses=[Hypothesis(source="optical_alt", text="въ начале было слово и силою", conf=0.72)],
+            ),
+            _line("l2", "чистое слово диво", status="ok", conf=0.96, order=1),
+        ],
+    )
+    # Remove optical hypothesis on l1 to test baseline_ocr recording without Hypothesis(source="optical") fabrication
+    pg = proj.get_page("p0001")
+    pg.regions[0].lines[0].hypotheses = [
+        Hypothesis(source="optical_alt", text="въ начале было слово и силою", conf=0.72)
+    ]
+    proj.save_page(pg)
+
+    client = TestClient(create_app(project_dir=proj.root))
+    chk = client.post(
+        "/api/project/canonical-check",
+        json={"canonical_text": "въ началѣ было слово и славою чистое слово дѣло"},
+    )
+    assert chk.status_code == 200
+    cdata = chk.json()
+    assert cdata["report_id"].startswith("canon_")
+    assert "p0001" in cdata["page_fingerprints"]
+
+    by_pair = {(it["book_word"], it["canonical_word"]): it for it in cdata["items"]}
+    assert by_pair[("начале", "началѣ")]["category"] == "ortho_variant"
+    assert by_pair[("начале", "началѣ")]["can_apply"] is False
+    assert by_pair[("диво", "дѣло")]["category"] == "textual_variant"
+    assert by_pair[("диво", "дѣло")]["can_apply"] is False
+    typo = by_pair[("славо", "слово")]
+    assert typo["category"] == "ocr_typo"
+    assert typo["can_apply"] is True
+
+    # Invented or non-applicable fix/item_id is rejected
+    ortho = by_pair[("начале", "началѣ")]
+    disallowed = client.post(
+        "/api/project/canonical-check/apply",
+        json={"item_ids": [ortho["item_id"], "canon:999:p0001:l2:0"], "report_id": cdata["report_id"]},
+    )
+    assert disallowed.status_code == 200
+    assert disallowed.json()["applied_fixes"] == 0
+    assert disallowed.json()["skipped_disallowed"] == 2
+
+    # Stale report_id -> 409 Conflict
+    stale_rep = client.post(
+        "/api/project/canonical-check/apply",
+        json={"item_ids": [typo["item_id"]], "report_id": "canon_wrong"},
+    )
+    assert stale_rep.status_code == 409
+
+    # Apply authorized item_id + fingerprints -> succeeds with journal op_id and baseline_ocr
+    ap = client.post(
+        "/api/project/canonical-check/apply",
+        json={
+            "item_ids": [typo["item_id"]],
+            "report_id": cdata["report_id"],
+            "expected_fingerprints": cdata["page_fingerprints"],
+        },
+    )
+    assert ap.status_code == 200
+    ap_data = ap.json()
+    assert ap_data["applied_fixes"] == 1
+    assert ap_data["op_id"]
+    l1_after = proj.get_page("p0001").regions[0].lines[0]
+    assert l1_after.text == "въ начале было слово и силою"
+    assert l1_after.baseline_ocr == "въ начале было славо и силою"
+    assert l1_after.last_edit_origin == "canon"
+    assert not any(h.source == "optical" for h in l1_after.hypotheses)
+
+    # Journal rollback restores cleanly
+    rb = rollback_journal_op(proj, op_id=ap_data["op_id"])
+    assert rb["lines_restored"] == 1
+    assert proj.get_page("p0001").regions[0].lines[0].text == "въ начале было славо и силою"
+

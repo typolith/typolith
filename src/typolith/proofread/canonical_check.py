@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import difflib
 import json
+import os
 import re
+import tempfile
 import time
 import unicodedata
+import uuid
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping
 from urllib.parse import quote
 
-from typolith.ir.models import Hypothesis, LexicalEdit
+from typolith.ir.models import LexicalEdit
 from typolith.ir.utn41 import normalize_utn41
 from typolith.proofread.clusters import (
     _weighted_ocr_distance,
@@ -20,13 +24,18 @@ from typolith.proofread.clusters import (
     tokenize_words,
     word_skeleton,
 )
+from typolith.proofread.edit_journal import (
+    begin_journal_op,
+    capture_page_fingerprints,
+    find_stale_pages,
+    list_journal_ops,
+    snapshot_line_full,
+)
 from typolith.proofread.live_book import (
     _collect_line_ocr_candidates,
     _line_has_overlapping_review_span,
     _undo_path,
     load_pass1_cache,
-    snapshot_line_for_undo,
-    write_live_undo_snapshot,
 )
 from typolith.proofread.structure import _should_join_hyphen
 
@@ -200,6 +209,8 @@ def check_book_against_canonical(
 ) -> dict[str, Any]:
     """Align book text against canonical reference and separate OCR typos, orthography, and variants."""
     t0 = time.perf_counter()
+    target_ids = list(page_ids) if page_ids is not None else list(project.manifest.pages)
+    report_id = f"canon_{uuid.uuid4().hex[:12]}"
     raw_canon = unicodedata.normalize("NFC", str(canonical_text or "")).strip()
     if not raw_canon:
         raise ValueError("Canonical reference text cannot be empty")
@@ -244,19 +255,10 @@ def check_book_against_canonical(
                     or (c_sk and word_skeleton(c) == c_sk)
                     for c in ref.ocr_candidates
                 )
-                is_flagged = bool(
-                    ref.in_review_span
-                    or ref.line_status in ("disagree", "low_conf")
-                    or (ref.line_conf is not None and ref.line_conf < 0.88)
-                )
-                if in_cands or is_flagged:
+                if in_cands:
                     cat = "ocr_typo"
-                    reason = (
-                        "Каноническая форма есть среди вариантов распознавания"
-                        if in_cands
-                        else "Сомнительный участок строки — вероятная ошибка диакритики или графики OCR"
-                    )
-                    conf_val = 0.94 if in_cands else 0.82
+                    reason = "Каноническая форма есть среди вариантов распознавания"
+                    conf_val = 0.94
                 else:
                     cat = "ortho_variant"
                     reason = "Совпадает основа слова — разница только в орфографии или диакритике издания"
@@ -275,6 +277,7 @@ def check_book_against_canonical(
                         confidence=conf_val,
                         in_ocr_candidates=in_cands,
                         distance=0.0 if b_sk == c_sk else 0.25,
+                        equal_key=True,
                     )
                 )
         elif tag == "replace":
@@ -298,8 +301,6 @@ def check_book_against_canonical(
                         or ref.line_status in ("disagree", "low_conf")
                         or (ref.line_conf is not None and ref.line_conf < 0.88)
                     )
-                    rare_in_book = book_counts.get(ref.token, 0) <= 2
-
                     if in_cands:
                         cat = "ocr_typo"
                         reason = "Каноническое слово есть в альтернативных вариантах распознавания"
@@ -308,10 +309,6 @@ def check_book_against_canonical(
                         cat = "ocr_typo"
                         reason = f"Спорная строка OCR и графическая близость (dist={dist:.1f})"
                         conf_val = 0.86 if dist <= 1.0 else 0.76
-                    elif dist <= 1.0 and rare_in_book:
-                        cat = "ocr_typo"
-                        reason = f"Единичное чтение в книге, близкое графически к канону (dist={dist:.1f})"
-                        conf_val = 0.78 if dist <= 0.55 else 0.72
                     else:
                         cat = "textual_variant"
                         reason = "Уверенная лексическая замена — вероятно текстологическое разночтение"
@@ -437,7 +434,10 @@ def check_book_against_canonical(
             )
 
     coverage_pct = round(100.0 * matched_tokens / float(max(1, len(book_refs))), 2)
-    return {
+    page_fingerprints = capture_page_fingerprints(project, target_ids)
+    result = {
+        "report_id": report_id,
+        "page_fingerprints": page_fingerprints,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         "book_tokens": len(book_refs),
         "canonical_tokens": len(canon_tokens),
@@ -449,6 +449,8 @@ def check_book_against_canonical(
         "counts": counts,
         "items": items,
     }
+    _save_canonical_report(project, result)
+    return result
 
 
 def _format_diff_item(
@@ -463,12 +465,14 @@ def _format_diff_item(
     confidence: float,
     in_ocr_candidates: bool,
     distance: float | None,
+    equal_key: bool = False,
     book_phrase_override: str | None = None,
 ) -> dict[str, Any]:
     book_word = ref.token if book_phrase_override is None else book_phrase_override
     can_apply = bool(
         category == "ocr_typo"
         and op == "replace"
+        and not equal_key
         and book_phrase_override is None
         and canon_word
         and not ref.is_hyphenated
@@ -501,139 +505,287 @@ def _format_diff_item(
     }
 
 
+def canonical_report_path(project: TypolithProject) -> Path:
+    return project.root / "models" / "last_canonical_report.json"
+
+
+def _save_canonical_report(project: TypolithProject, payload: Mapping[str, Any]) -> None:
+    path = canonical_report_path(project)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=".canonical_report_",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_name = fh.name
+            json.dump(payload, fh, ensure_ascii=False)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+        tmp_name = None
+    finally:
+        if tmp_name is not None:
+            try:
+                Path(tmp_name).unlink()
+            except OSError:
+                pass
+
+
+def load_last_canonical_report(project: TypolithProject) -> dict[str, Any] | None:
+    path = canonical_report_path(project)
+    if not path.is_file():
+        return None
+    payload: Any = None
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        payload = None
+    if not isinstance(payload, dict):
+        try:
+            os.replace(path, path.with_name(f"{path.name}.corrupt"))
+        except OSError:
+            pass
+        return None
+    return payload
+
+
 def apply_canonical_ocr_fixes(
     project: TypolithProject,
     *,
-    fixes: list[Mapping[str, Any]],
+    item_ids: list[str] | None = None,
+    report_id: str | None = None,
+    fixes: list[Mapping[str, Any]] | None = None,
+    expected_fingerprints: Mapping[str, Mapping[str, Any]] | None = None,
     normalize_utn41_flag: bool = True,
 ) -> dict[str, Any]:
-    """Apply selected ``ocr_typo`` fixes to unverified lines with stale-offset protection."""
+    """Apply server-authorized ``ocr_typo`` fixes selected from the last canonical report."""
     from typolith.storage.project import _shift_spans_after_replace
 
-    if not fixes:
+    with project._lock:
+        undo_available = bool(
+            list_journal_ops(project, limit=1, include_rolled_back=False)
+        ) or _undo_path(project).is_file()
+        requested_ids = list(item_ids or [])
+        requested_fixes = list(fixes or [])
+        if not requested_ids and not requested_fixes:
+            return {
+                "applied_fixes": 0,
+                "pages_changed": 0,
+                "lines_changed": 0,
+                "skipped_verified": 0,
+                "skipped_stale": 0,
+                "skipped_disallowed": 0,
+                "op_id": None,
+                "undo_available": undo_available,
+                "stats": project.index.get_stats(),
+            }
+
+        last_report = load_last_canonical_report(project)
+        if report_id is not None and (
+            last_report is None or last_report.get("report_id") != report_id
+        ):
+            raise ValueError(f"stale_report: {report_id}")
+
+        by_id: dict[str, Mapping[str, Any]] = {}
+        by_sig: dict[tuple[str, str, int, int, str, str], Mapping[str, Any]] = {}
+        for it in (last_report or {}).get("items") or []:
+            if it.get("can_apply") is not True:
+                continue
+            item_id = it.get("item_id")
+            if item_id is not None:
+                by_id[str(item_id)] = it
+            try:
+                sig = (
+                    str(it["page_id"]),
+                    str(it["line_id"]),
+                    int(it["start"]),
+                    int(it["end"]),
+                    unicodedata.normalize("NFC", str(it.get("book_word") or "")),
+                    unicodedata.normalize("NFC", str(it.get("canonical_word") or "")),
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+            by_sig[sig] = it
+
+        known_pages = set(project.manifest.pages)
+        skipped_stale = 0
+        skipped_disallowed = 0
+        by_page_line: dict[str, dict[str, list[Mapping[str, Any]]]] = defaultdict(
+            lambda: defaultdict(list)
+        )
+
+        if requested_ids:
+            for iid in requested_ids:
+                auth = by_id.get(str(iid))
+                if auth is None:
+                    skipped_stale += 1
+                    skipped_disallowed += 1
+                    continue
+                pid = str(auth.get("page_id") or "")
+                lid = str(auth.get("line_id") or "")
+                if pid not in known_pages:
+                    raise KeyError(f"Unknown page_id: {pid}")
+                by_page_line[pid][lid].append(auth)
+        elif requested_fixes:
+            for fx in requested_fixes:
+                pid = str(fx.get("page_id") or "")
+                lid = str(fx.get("line_id") or "")
+                if pid not in known_pages:
+                    raise KeyError(f"Unknown page_id: {pid}")
+                s_off = int(fx.get("start", -1))
+                e_off = int(fx.get("end", -1))
+                exp = unicodedata.normalize(
+                    "NFC", str(fx.get("expected_original") or fx.get("book_word") or "")
+                )
+                repl = unicodedata.normalize(
+                    "NFC", str(fx.get("replacement") or fx.get("canonical_word") or "")
+                )
+                auth = by_sig.get((pid, lid, s_off, e_off, exp, repl))
+                if auth is None:
+                    skipped_stale += 1
+                    skipped_disallowed += 1
+                    continue
+                by_page_line[pid][lid].append(auth)
+
+        if expected_fingerprints is not None and by_page_line:
+            subset_fp = {
+                pid: expected_fingerprints[pid]
+                for pid in by_page_line
+                if pid in expected_fingerprints
+            }
+            stale_pages = find_stale_pages(project, subset_fp) if subset_fp else []
+            if stale_pages:
+                raise ValueError(f"stale_pages: {', '.join(stale_pages)}")
+
+        journal_entries: list[dict[str, Any]] = []
+        dirty_pages: list[Any] = []
+        pages_changed = 0
+        lines_changed = 0
+        applied_fixes = 0
+        skipped_verified = 0
+
+        for pid, line_map in by_page_line.items():
+            page = project.get_page(pid)
+            page_dirty = False
+            for reg in page.regions:
+                for ln in reg.lines:
+                    line_fixes = line_map.get(ln.id)
+                    if not line_fixes:
+                        continue
+                    if ln.status == "verified":
+                        skipped_verified += len(line_fixes)
+                        continue
+                    norm_text = unicodedata.normalize("NFC", ln.text or "")
+                    desc = sorted(
+                        line_fixes,
+                        key=lambda x: (int(x["start"]), int(x["end"])),
+                        reverse=True,
+                    )
+                    valid: list[tuple[int, int, str, str]] = []
+                    last_start = len(norm_text) + 1
+                    for fx in desc:
+                        s_off = int(fx["start"])
+                        e_off = int(fx["end"])
+                        expected = unicodedata.normalize(
+                            "NFC",
+                            str(fx.get("expected_original") or fx.get("book_word") or ""),
+                        )
+                        repl_raw = str(
+                            fx.get("replacement") or fx.get("canonical_word") or ""
+                        )
+                        if not repl_raw:
+                            skipped_stale += 1
+                            continue
+                        if s_off < 0 or e_off > len(norm_text) or e_off > last_start:
+                            skipped_stale += 1
+                            continue
+                        if norm_text[s_off:e_off] != expected:
+                            skipped_stale += 1
+                            continue
+                        valid.append((s_off, e_off, expected, repl_raw))
+                        last_start = s_off
+
+                    if not valid:
+                        continue
+
+                    buf = norm_text
+                    cur_styles = list(ln.styles)
+                    cur_reviews = list(ln.review_spans)
+                    cur_edits = list(ln.lexical_edits)
+                    for s_off, e_off, expected, repl_raw in valid:
+                        repl = (
+                            normalize_utn41(repl_raw, compose_nfc=True)
+                            if normalize_utn41_flag
+                            else unicodedata.normalize("NFC", repl_raw)
+                        )
+                        buf = buf[:s_off] + repl + buf[e_off:]
+                        cur_styles, cur_reviews = _shift_spans_after_replace(
+                            cur_styles,
+                            cur_reviews,
+                            start=s_off,
+                            end=e_off,
+                            replacement_len=len(repl),
+                            drop_span_idx=-1,
+                        )
+                        cur_edits.append(
+                            LexicalEdit(
+                                offset=s_off,
+                                length=max(1, len(repl)),
+                                original=expected,
+                                replacement=repl,
+                                source="lexicon",
+                                visual_delta=0.0,
+                                score_gain=0.0,
+                            )
+                        )
+                        applied_fixes += 1
+
+                    new_text = unicodedata.normalize("NFC", buf)
+                    journal_entries.append(snapshot_line_full(page.id, ln, after_text=new_text))
+                    if ln.baseline_ocr is None:
+                        ln.baseline_ocr = norm_text
+                    ln.last_edit_origin = "canon"
+                    ln.text = new_text
+                    ln.styles = cur_styles
+                    ln.review_spans = cur_reviews
+                    ln.lexical_edits = cur_edits
+                    page_dirty = True
+                    lines_changed += 1
+
+            if page_dirty:
+                dirty_pages.append(page)
+
+        op_id: str | None = None
+        if journal_entries:
+            op_id = begin_journal_op(
+                project,
+                origin="canon",
+                entries=journal_entries,
+                label="canonical_apply",
+            )
+            for page in dirty_pages:
+                project.save_page(page)
+            pages_changed = len(dirty_pages)
+
         return {
-            "applied_fixes": 0,
-            "pages_changed": 0,
-            "lines_changed": 0,
-            "skipped_verified": 0,
-            "skipped_stale": 0,
-            "undo_available": _undo_path(project).is_file(),
+            "applied_fixes": applied_fixes,
+            "pages_changed": pages_changed,
+            "lines_changed": lines_changed,
+            "skipped_verified": skipped_verified,
+            "skipped_stale": skipped_stale,
+            "skipped_disallowed": skipped_disallowed,
+            "op_id": op_id,
+            "undo_available": bool(
+                list_journal_ops(project, limit=1, include_rolled_back=False)
+            ) or _undo_path(project).is_file(),
             "stats": project.index.get_stats(),
         }
-
-    known_pages = set(project.manifest.pages)
-    by_page_line: dict[str, dict[str, list[Mapping[str, Any]]]] = defaultdict(lambda: defaultdict(list))
-    for fx in fixes:
-        pid = str(fx.get("page_id") or "")
-        lid = str(fx.get("line_id") or "")
-        if pid not in known_pages:
-            raise KeyError(f"Unknown page_id: {pid}")
-        if lid:
-            by_page_line[pid][lid].append(fx)
-
-    undo_entries: list[dict[str, Any]] = []
-    pages_changed = 0
-    lines_changed = 0
-    applied_fixes = 0
-    skipped_verified = 0
-    skipped_stale = 0
-
-    for pid, line_map in by_page_line.items():
-        page = project.get_page(pid)
-        page_dirty = False
-        for reg in page.regions:
-            for ln in reg.lines:
-                line_fixes = line_map.get(ln.id)
-                if not line_fixes:
-                    continue
-                if ln.status == "verified":
-                    skipped_verified += len(line_fixes)
-                    continue
-                norm_text = unicodedata.normalize("NFC", ln.text or "")
-                desc = sorted(line_fixes, key=lambda x: (int(x["start"]), int(x["end"])), reverse=True)
-                valid: list[tuple[int, int, str, str]] = []
-                last_start = len(norm_text) + 1
-                for fx in desc:
-                    s_off = int(fx["start"])
-                    e_off = int(fx["end"])
-                    expected = unicodedata.normalize("NFC", str(fx.get("expected_original") or fx.get("book_word") or ""))
-                    repl_raw = str(fx.get("replacement") or fx.get("canonical_word") or "")
-                    if not repl_raw:
-                        skipped_stale += 1
-                        continue
-                    if s_off < 0 or e_off > len(norm_text) or e_off > last_start:
-                        skipped_stale += 1
-                        continue
-                    if norm_text[s_off:e_off] != expected:
-                        skipped_stale += 1
-                        continue
-                    valid.append((s_off, e_off, expected, repl_raw))
-                    last_start = s_off
-
-                if not valid:
-                    continue
-
-                undo_entries.append(snapshot_line_for_undo(page.id, ln))
-                if not any(h.source == "optical" for h in ln.hypotheses):
-                    ln.hypotheses.append(
-                        Hypothesis(source="optical", text=norm_text, conf=ln.conf, model_id=None)
-                    )
-
-                buf = norm_text
-                cur_styles = list(ln.styles)
-                cur_reviews = list(ln.review_spans)
-                cur_edits = list(ln.lexical_edits)
-                for s_off, e_off, expected, repl_raw in valid:
-                    repl = (
-                        normalize_utn41(repl_raw, compose_nfc=True)
-                        if normalize_utn41_flag
-                        else unicodedata.normalize("NFC", repl_raw)
-                    )
-                    buf = buf[:s_off] + repl + buf[e_off:]
-                    cur_styles, cur_reviews = _shift_spans_after_replace(
-                        cur_styles,
-                        cur_reviews,
-                        start=s_off,
-                        end=e_off,
-                        replacement_len=len(repl),
-                        drop_span_idx=-1,
-                    )
-                    cur_edits.append(
-                        LexicalEdit(
-                            offset=s_off,
-                            length=max(1, len(repl)),
-                            original=expected,
-                            replacement=repl,
-                            source="lexicon",
-                            visual_delta=0.0,
-                            score_gain=0.0,
-                        )
-                    )
-                    applied_fixes += 1
-
-                ln.text = unicodedata.normalize("NFC", buf)
-                ln.styles = cur_styles
-                ln.review_spans = cur_reviews
-                ln.lexical_edits = cur_edits
-                page_dirty = True
-                lines_changed += 1
-
-        if page_dirty:
-            project.save_page(page)
-            pages_changed += 1
-
-    if undo_entries:
-        write_live_undo_snapshot(project, undo_entries, source="canonical_apply")
-
-    return {
-        "applied_fixes": applied_fixes,
-        "pages_changed": pages_changed,
-        "lines_changed": lines_changed,
-        "skipped_verified": skipped_verified,
-        "skipped_stale": skipped_stale,
-        "undo_available": _undo_path(project).is_file(),
-        "stats": project.index.get_stats(),
-    }
 
 
 def export_canonical_apparatus(report: Mapping[str, Any], *, fmt: str = "markdown") -> str:

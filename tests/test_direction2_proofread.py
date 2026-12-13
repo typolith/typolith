@@ -250,7 +250,8 @@ def test_quick_review_resolve_replace_keep_and_book_wide(tmp_path: Path) -> None
     p1 = proj.get_page("p0001")
     l1 = p1.regions[0].lines[0]
     assert "бѣ́" in l1.text
-    assert any(h.source == "optical" for h in l1.hypotheses)
+    assert l1.baseline_ocr is not None
+    assert l1.last_edit_origin == "quick"
     assert any(h.source == "manual" for h in l1.hypotheses)
     # Rubric span ("и҆ бг҃ъ" started at 21) remained cleanly aligned!
     rub_slice = l1.text[l1.styles[0].offset : l1.styles[0].offset + l1.styles[0].length]
@@ -273,6 +274,93 @@ def test_quick_review_resolve_replace_keep_and_book_wide(tmp_path: Path) -> None
     assert r_keep.status_code == 200
     assert r_keep.json()["lines_changed"] == 1
     assert proj.get_page("p0001").regions[0].lines[0].status == "verified"
+
+
+def test_quick_review_safety_verified_offsets_utn41_and_journal(tmp_path: Path) -> None:
+    from typolith.proofread.edit_journal import rollback_journal_op
+    from typolith.proofread.live_book_safety import load_keep_as_is_signals
+
+    proj = _make_project(tmp_path)
+    p1 = proj.get_page("p0001")
+    non_canon_tail = "а\u0301\u0486"
+    dup_line_text = f"бѣ̀ слава бѣ̀ {non_canon_tail}"
+    p1.regions[0].lines[0].text = dup_line_text
+    p1.regions[0].lines[0].styles = []
+    p1.regions[0].lines[0].review_spans = []
+    p1.regions[0].lines[0].hypotheses = []
+    p1.regions[0].lines[1].text = "благослове́нъ бѣ̀"
+    p1.regions[0].lines[1].status = "verified"
+    proj.save_page(p1)
+
+    app = create_app(proj.root)
+    client = TestClient(app)
+
+    # 1. Exact offset replacement touches ONLY second occurrence, preserves non-canonical tail, and skips verified line
+    second_start = dup_line_text.rindex("бѣ̀")
+    r_off = client.post(
+        "/api/project/quick-review/resolve",
+        json={
+            "action": "replace",
+            "word": "бѣ̀",
+            "replacement": "бѣ́",
+            "targets": [{"page_id": "p0001", "line_id": "l1", "start": second_start, "end": second_start + len("бѣ̀")}],
+        },
+    )
+    assert r_off.status_code == 200
+    d_off = r_off.json()
+    assert d_off["lines_changed"] == 1
+    assert d_off["op_id"]
+    l1_after = proj.get_page("p0001").regions[0].lines[0]
+    assert l1_after.text == f"бѣ̀ слава бѣ́ {non_canon_tail}"
+    assert l1_after.baseline_ocr == dup_line_text
+    assert l1_after.last_edit_origin == "quick"
+    assert not any(h.source == "optical" for h in l1_after.hypotheses)
+
+    # Journal rollback restores l1 cleanly
+    rb = rollback_journal_op(proj, op_id=d_off["op_id"])
+    assert rb["lines_restored"] == 1
+    assert proj.get_page("p0001").regions[0].lines[0].text == dup_line_text
+
+    # 2. Book-wide replace skips verified l2 and sets skipped_verified >= 1
+    r_bw = client.post(
+        "/api/project/quick-review/resolve",
+        json={
+            "action": "replace",
+            "word": "бѣ̀",
+            "replacement": "бѣ́",
+            "apply_book_wide": True,
+        },
+    )
+    assert r_bw.status_code == 200
+    assert r_bw.json()["skipped_verified"] >= 1
+    assert proj.get_page("p0001").regions[0].lines[1].text == "благослове́нъ бѣ̀"
+
+    # 3. Keep on verified line is blocked, while keep on unverified line records negative signal
+    r_keep_ver = client.post(
+        "/api/project/quick-review/resolve",
+        json={
+            "action": "keep",
+            "word": "бѣ̀",
+            "targets": [{"page_id": "p0001", "line_id": "l2"}],
+            "mark_verified": False,
+        },
+    )
+    assert r_keep_ver.status_code == 200
+    assert r_keep_ver.json()["lines_changed"] == 0
+    assert r_keep_ver.json()["skipped_verified"] >= 1
+
+    r_keep_unver = client.post(
+        "/api/project/quick-review/resolve",
+        json={
+            "action": "keep",
+            "word": "бѣ́",
+            "targets": [{"page_id": "p0001", "line_id": "l1"}],
+            "mark_verified": False,
+        },
+    )
+    assert r_keep_unver.status_code == 200
+    sigs = load_keep_as_is_signals(proj)
+    assert sigs["by_original"].get("бѣ́", 0) >= 1
 
 
 def test_zero_ai_mentions_in_new_direction2_files() -> None:
