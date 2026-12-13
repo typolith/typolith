@@ -1176,6 +1176,61 @@ def apply_geometry_transform_to_image(
     return work
 
 
+def _validate_and_order_manual_quad(
+    manual_quad: Sequence[Sequence[float]],
+    width: int,
+    height: int,
+) -> list[list[float]]:
+    """Validate 4 user-supplied corners and order them clockwise as TL, TR, BR, BL."""
+    if len(manual_quad) != 4:
+        raise ValueError("manual_quad must contain exactly 4 [x, y] points")
+    pts: list[tuple[float, float]] = []
+    min_x, max_x = -0.1 * float(width), 1.1 * float(width)
+    min_y, max_y = -0.1 * float(height), 1.1 * float(height)
+    for item in manual_quad:
+        if len(item) != 2:
+            raise ValueError("Each manual_quad point must be a [x, y] pair")
+        x = float(item[0])
+        y = float(item[1])
+        if not (math.isfinite(x) and math.isfinite(y)):
+            raise ValueError("manual_quad coordinates must be finite numbers")
+        if x < min_x or x > max_x or y < min_y or y > max_y:
+            raise ValueError("manual_quad point is outside valid page bounds")
+        pts.append((x, y))
+
+    # Split into top 2 and bottom 2 by Y, then left/right by X for canonical TL, TR, BR, BL
+    by_y = sorted(pts, key=lambda p: (p[1], p[0]))
+    top = sorted(by_y[:2], key=lambda p: p[0])
+    bot = sorted(by_y[2:], key=lambda p: p[0])
+    ordered = [top[0], top[1], bot[1], bot[0]]
+
+    for i in range(4):
+        p0 = ordered[i]
+        p1 = ordered[(i + 1) % 4]
+        if math.hypot(p1[0] - p0[0], p1[1] - p0[1]) < 32.0:
+            raise ValueError("manual_quad edges must each be at least 32 px long")
+
+    # Shoelace area and strict convexity check
+    area2 = 0.0
+    cross_signs: list[float] = []
+    for i in range(4):
+        p0 = ordered[i]
+        p1 = ordered[(i + 1) % 4]
+        p2 = ordered[(i + 2) % 4]
+        area2 += p0[0] * p1[1] - p1[0] * p0[1]
+        dx1, dy1 = p1[0] - p0[0], p1[1] - p0[1]
+        dx2, dy2 = p2[0] - p1[0], p2[1] - p1[1]
+        cross_signs.append(dx1 * dy2 - dy1 * dx2)
+
+    area = 0.5 * abs(area2)
+    if area < 0.04 * float(width * height):
+        raise ValueError("manual_quad area is too small")
+    if not (all(c > 1e-6 for c in cross_signs) or all(c < -1e-6 for c in cross_signs)):
+        raise ValueError("manual_quad must form a strictly convex quadrilateral")
+
+    return [[round(x, 2), round(y, 2)] for x, y in ordered]
+
+
 def dewarp_page_image(
     image: Image.Image,
     *,
@@ -1188,6 +1243,7 @@ def dewarp_page_image(
     suppress_bleedthrough: bool = False,
     allow_bspline: bool = True,
     separate_cleanup_layer: bool = False,
+    manual_quad: Sequence[Sequence[float]] | None = None,
 ) -> tuple[Image.Image, PageGeometryTransform, dict[str, Any]]:
     """Rectify perspective, skew, line curvature, and optional gutter shadows / bleed-through."""
     if mode not in ("auto", "force"):
@@ -1221,13 +1277,21 @@ def dewarp_page_image(
     persp_w = orig_w
     persp_h = orig_h
     quad = diag_before["folio_quad"]
+    ordered_manual_quad: list[list[float]] | None = (
+        _validate_and_order_manual_quad(manual_quad, orig_w, orig_h)
+        if manual_quad is not None
+        else None
+    )
     do_persp = bool(
-        perspective
-        and quad.get("detected")
-        and (float(quad.get("keystone_ratio") or 0.0) >= (0.045 if mode == "auto" else 0.015))
+        ordered_manual_quad is not None
+        or (
+            perspective
+            and quad.get("detected")
+            and (float(quad.get("keystone_ratio") or 0.0) >= (0.045 if mode == "auto" else 0.015))
+        )
     )
     if do_persp:
-        corners = quad["corners"]
+        corners = ordered_manual_quad if ordered_manual_quad is not None else quad["corners"]
         tl, tr, br, bl = corners
         dst_w = max(64, int(round(0.5 * (math.hypot(tr[0] - tl[0], tr[1] - tl[1]) + math.hypot(br[0] - bl[0], br[1] - bl[1])))))
         dst_h = max(64, int(round(0.5 * (math.hypot(bl[0] - tl[0], bl[1] - tl[1]) + math.hypot(br[0] - tr[0], br[1] - tr[1])))))
@@ -1380,6 +1444,7 @@ def dewarp_page_image(
             "cleanup": cleanup_report,
             "dewarp_model": dewarp_model,
             "bspline_info": bspline_info,
+            "manual_quad": ordered_manual_quad,
         }
         return rgb.copy(), transform, report
 
@@ -1394,6 +1459,7 @@ def dewarp_page_image(
         "cleanup": cleanup_report,
         "dewarp_model": dewarp_model,
         "bspline_info": bspline_info,
+        "manual_quad": ordered_manual_quad,
     }
     if separate_cleanup_layer and cleaned_warped is not None:
         report["enhanced_image"] = cleaned_warped

@@ -26,6 +26,7 @@ from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from typolith import __version__
+from typolith.api.geometry_jobs import GeometryJobManager
 from typolith.engines import export_onnx as export_onnx_engine
 from typolith.engines.base import OpenAIVLMConfig
 from typolith.engines.layout import available_layout_backends
@@ -318,6 +319,7 @@ class RectifyGeometryRequest(BaseModel):
     perspective: bool = True
     cleanup_shadows: bool = False
     suppress_bleedthrough: bool = False
+    manual_quad: list[list[float]] | None = None
 
 
 class RectifyBookGeometryRequest(BaseModel):
@@ -741,6 +743,7 @@ def create_app(
         else Path(__file__).resolve().parents[3] / "models"
     )
     proj_models_dir = resolved_dir / "models"
+    geometry_jobs = GeometryJobManager()
 
     def _is_auxiliary_onnx(path: Path) -> bool:
         if path.suffix.lower() != ".onnx":
@@ -2608,6 +2611,7 @@ def create_app(
                 perspective=body.perspective,
                 cleanup_shadows=body.cleanup_shadows,
                 suppress_bleedthrough=body.suppress_bleedthrough,
+                manual_quad=body.manual_quad,
             )
         except (KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
@@ -2641,6 +2645,46 @@ def create_app(
             raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+
+    @app.post("/api/project/geometry/jobs")
+    def start_book_geometry_job_endpoint(body: RectifyBookGeometryRequest) -> dict:
+        proj = _project()
+        try:
+            job = geometry_jobs.start_job(
+                proj,
+                page_ids=body.page_ids,
+                mode=body.mode,
+                deskew=body.deskew,
+                dewarp=body.dewarp,
+                perspective=body.perspective,
+                cleanup_shadows=body.cleanup_shadows,
+                suppress_bleedthrough=body.suppress_bleedthrough,
+            )
+            return {"job": job}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=_exc_message(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+
+    @app.get("/api/project/geometry/jobs/active")
+    def get_active_book_geometry_job_endpoint() -> dict:
+        return {"job": geometry_jobs.get_active_job()}
+
+    @app.get("/api/project/geometry/jobs/{job_id}")
+    def get_book_geometry_job_endpoint(job_id: str) -> dict:
+        job = geometry_jobs.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Geometry job '{job_id}' not found")
+        return {"job": job}
+
+    @app.post("/api/project/geometry/jobs/{job_id}/cancel")
+    def cancel_book_geometry_job_endpoint(job_id: str) -> dict:
+        job = geometry_jobs.cancel_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Geometry job '{job_id}' not found")
+        return {"job": job}
 
     @app.get("/api/pages/{page_id}")
     def get_page(page_id: str) -> dict:
@@ -2887,15 +2931,18 @@ def create_app(
     @app.get("/api/pages/{page_id}/image")
     def get_page_image(
         page_id: str,
-        view: Literal["auto", "original", "enhanced"] = Query(default="auto"),
+        view: Literal["auto", "original", "enhanced", "archival"] = Query(default="auto"),
     ) -> FileResponse:
         proj = _project()
         try:
-            orig_path = proj.page_image_path(page_id)
-            enh_path = proj.enhanced_image_path(page_id)
+            if view == "archival":
+                chosen_path = proj.archival_page_image_path(page_id)
+            else:
+                orig_path = proj.page_image_path(page_id)
+                enh_path = proj.enhanced_image_path(page_id)
+                chosen_path = orig_path if (view == "original" or enh_path is None) else enh_path
         except (KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
-        chosen_path = orig_path if (view == "original" or enh_path is None) else enh_path
         if not chosen_path.is_file():
             raise HTTPException(status_code=404, detail=f"Image file missing: {chosen_path}")
         return FileResponse(chosen_path, media_type="image/png", headers={"Cache-Control": "no-store"})

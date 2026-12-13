@@ -1679,6 +1679,9 @@ export interface PageGeometryReport {
   page_id: string;
   width: number;
   height: number;
+  archival_width?: number;
+  archival_height?: number;
+  manual_quad?: [number, number][] | null;
   skew_deg: number;
   skew_conf: number;
   max_curl_px: number;
@@ -1723,6 +1726,7 @@ export interface BookGeometryApplyResponse {
   skipped_count: number;
   rectified_pages: string[];
   skipped_pages: string[];
+  cancelled?: boolean;
   elapsed_sec: number;
   errors?: Array<{ page_id: string; error: string }>;
   pages: Array<{
@@ -1735,6 +1739,23 @@ export interface BookGeometryApplyResponse {
     keystone_ratio?: number;
   }>;
   stats: ProjectStats;
+}
+
+export interface GeometryJobState {
+  job_id: string;
+  status: "running" | "completed" | "cancelled" | "failed";
+  total: number;
+  done: number;
+  current_page_id: string | null;
+  rectified_count: number;
+  skipped_count: number;
+  error_count: number;
+  cancel_requested: boolean;
+  started_at: number;
+  updated_at: number;
+  elapsed_sec: number;
+  result: BookGeometryApplyResponse | null;
+  error: string | null;
 }
 
 export interface DropCapitalBinding {

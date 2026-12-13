@@ -3102,6 +3102,7 @@ export default function App() {
           lang={lang}
           activePageId={activePageId}
           initialTab={structureInitialTab}
+          imageVersion={imageVersion}
           selectedModel={selectedModel}
           computeDevice={computeDevice}
           powerMode={powerMode}

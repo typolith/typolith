@@ -44,6 +44,7 @@ import type {
   DictionaryAlphabetProfile,
   DictionaryAuditResponse,
   DictionaryEntriesResponse,
+  GeometryJobState,
   LangCode,
   MedievalLayoutReport,
   Page,
@@ -56,6 +57,7 @@ import type {
   SplitSpreadsResponse,
 } from "../types";
 import { CustomSelect, type SelectOption } from "./CustomSelect";
+import { GeometryQuadEditor } from "./GeometryQuadEditor";
 import { ModalFrame } from "./Modals";
 
 export type StructureTab =
@@ -75,6 +77,7 @@ interface StructureModalProps {
   lang: LangCode;
   activePageId: string | null;
   initialTab?: StructureTab;
+  imageVersion?: number;
   selectedModel?: string;
   computeDevice?: ComputeDevice;
   powerMode?: PowerMode;
@@ -90,6 +93,7 @@ export function StructureModal({
   lang,
   activePageId,
   initialTab = "lexicon",
+  imageVersion = 0,
   selectedModel,
   computeDevice = "auto",
   powerMode = "normal",
@@ -145,6 +149,9 @@ export function StructureModal({
   );
   const [geoBookConfirm, setGeoBookConfirm] = useState(false);
   const [geoAutoNoChange, setGeoAutoNoChange] = useState(false);
+  const [geoQuadOpen, setGeoQuadOpen] = useState(false);
+  const [geoJob, setGeoJob] = useState<GeometryJobState | null>(null);
+  const [geoJobCancelling, setGeoJobCancelling] = useState(false);
   const [medievalData, setMedievalData] = useState<MedievalLayoutReport | null>(null);
   const [medievalSubTab, setMedievalSubTab] = useState<"dropvyaz" | "parallel" | "tables">(
     "dropvyaz"
@@ -646,12 +653,26 @@ export function StructureModal({
     [lang, onGeometryChanged, onRefreshPage]
   );
 
+  const loadActiveGeometryJob = useCallback(async () => {
+    try {
+      const res = await fetch(apiUrl("/api/project/geometry/jobs/active"));
+      if (!res.ok) return;
+      const payload = (await res.json()) as { job: GeometryJobState | null };
+      if (payload.job) {
+        setGeoJob(payload.job);
+      }
+    } catch {
+      // Ignore background active-job probe failure
+    }
+  }, []);
+
   const applyBookGeometry = useCallback(async () => {
     setGeoBookConfirm(false);
-    setLoading(true);
     setError(null);
+    setGeometryBookResult(null);
+    setGeoJobCancelling(false);
     try {
-      const res = await fetch(apiUrl("/api/project/geometry/apply-all"), {
+      const res = await fetch(apiUrl("/api/project/geometry/jobs"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -663,21 +684,15 @@ export function StructureModal({
           suppress_bleedthrough: geoBleed,
         }),
       });
+      if (res.status === 409) {
+        await loadActiveGeometryJob();
+        return;
+      }
       if (!res.ok) throw await extractApiError(res, lang, "structure");
-      const batchRes = (await res.json()) as BookGeometryApplyResponse;
-      setGeometryBookResult(batchRes);
-      if (activePageId) {
-        await loadGeometry(activePageId);
-      }
-      if (onGeometryChanged) {
-        await onGeometryChanged();
-      } else {
-        await onRefreshPage();
-      }
+      const payload = (await res.json()) as { job: GeometryJobState };
+      setGeoJob(payload.job);
     } catch (err) {
       setError(formatUserError(err, lang, "structure"));
-    } finally {
-      setLoading(false);
     }
   }, [
     geoDeskew,
@@ -685,12 +700,108 @@ export function StructureModal({
     geoPerspective,
     geoShadows,
     geoBleed,
-    activePageId,
     lang,
-    loadGeometry,
-    onGeometryChanged,
-    onRefreshPage,
+    loadActiveGeometryJob,
   ]);
+
+  const cancelBookGeometryJob = useCallback(async () => {
+    if (!geoJob || geoJob.status !== "running") return;
+    setGeoJobCancelling(true);
+    try {
+      const res = await fetch(
+        apiUrl(`/api/project/geometry/jobs/${encodeURIComponent(geoJob.job_id)}/cancel`),
+        { method: "POST" }
+      );
+      if (res.ok) {
+        const payload = (await res.json()) as { job: GeometryJobState };
+        setGeoJob(payload.job);
+      }
+    } catch (err) {
+      setError(formatUserError(err, lang, "structure"));
+    }
+  }, [geoJob, lang]);
+
+  const applyManualQuad = useCallback(
+    async (corners: [number, number][]) => {
+      if (!activePageId) return;
+      setLoading(true);
+      setError(null);
+      setGeoAutoNoChange(false);
+      try {
+        const res = await fetch(
+          apiUrl(`/api/pages/${encodeURIComponent(activePageId)}/geometry/apply`),
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              mode: "force",
+              deskew: geoDeskew,
+              dewarp: geoDewarp,
+              perspective: true,
+              cleanup_shadows: geoShadows,
+              suppress_bleedthrough: geoBleed,
+              manual_quad: corners,
+            }),
+          }
+        );
+        if (!res.ok) throw await extractApiError(res, lang, "structure");
+        const applied = (await res.json()) as PageGeometryApplyResponse;
+        setGeometryData(applied);
+        setGeoQuadOpen(false);
+        if (onGeometryChanged) {
+          await onGeometryChanged(applied.page);
+        } else {
+          await onRefreshPage();
+        }
+      } catch (err) {
+        setError(formatUserError(err, lang, "structure"));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [
+      activePageId,
+      geoDeskew,
+      geoDewarp,
+      geoShadows,
+      geoBleed,
+      lang,
+      onGeometryChanged,
+      onRefreshPage,
+    ]
+  );
+
+  const initialQuadCorners = useMemo<[number, number][]>(() => {
+    if (!geometryData) {
+      return [
+        [0, 0],
+        [100, 0],
+        [100, 100],
+        [0, 100],
+      ];
+    }
+    if (geometryData.manual_quad && geometryData.manual_quad.length === 4) {
+      return geometryData.manual_quad;
+    }
+    if (
+      !geometryData.rectified &&
+      geometryData.folio_quad?.detected &&
+      geometryData.folio_quad.corners &&
+      geometryData.folio_quad.corners.length === 4
+    ) {
+      return geometryData.folio_quad.corners.map((p) => [p[0], p[1]] as [number, number]);
+    }
+    const aw = geometryData.archival_width ?? geometryData.width;
+    const ah = geometryData.archival_height ?? geometryData.height;
+    const mx = Math.round(aw * 0.05);
+    const my = Math.round(ah * 0.05);
+    return [
+      [mx, my],
+      [Math.max(mx + 40, aw - mx), my],
+      [Math.max(mx + 40, aw - mx), Math.max(my + 40, ah - my)],
+      [mx, Math.max(my + 40, ah - my)],
+    ];
+  }, [geometryData]);
 
   const loadMedievalLayout = useCallback(
     async (pageId: string) => {
@@ -912,8 +1023,11 @@ export function StructureModal({
       void loadLexicon();
     } else if (tab === "spreads") {
       void loadSpreads();
-    } else if (tab === "geometry" && activePageId) {
-      void loadGeometry(activePageId);
+    } else if (tab === "geometry") {
+      if (activePageId) {
+        void loadGeometry(activePageId);
+      }
+      void loadActiveGeometryJob();
     } else if (tab === "medieval" && activePageId) {
       void loadMedievalLayout(activePageId);
     } else if (tab === "notes" && activePageId) {
@@ -930,8 +1044,59 @@ export function StructureModal({
     loadLexicon,
     loadSpreads,
     loadGeometry,
+    loadActiveGeometryJob,
     loadMedievalLayout,
     loadNoteLinks,
+  ]);
+
+  useEffect(() => {
+    if (!geoJob || geoJob.status !== "running") return;
+    let cancelled = false;
+    const jobId = geoJob.job_id;
+    const timer = window.setInterval(() => {
+      void (async () => {
+        try {
+          const res = await fetch(
+            apiUrl(`/api/project/geometry/jobs/${encodeURIComponent(jobId)}`)
+          );
+          if (!res.ok) return;
+          const payload = (await res.json()) as { job: GeometryJobState };
+          if (cancelled) return;
+          const nextJob = payload.job;
+          setGeoJob(nextJob);
+          if (nextJob.status !== "running") {
+            setGeoJobCancelling(false);
+            if (nextJob.result) {
+              setGeometryBookResult(nextJob.result);
+            }
+            if (nextJob.status === "failed" && nextJob.error) {
+              setError(nextJob.error);
+            }
+            if (activePageId) {
+              await loadGeometry(activePageId);
+            }
+            if (onGeometryChanged) {
+              await onGeometryChanged();
+            } else {
+              await onRefreshPage();
+            }
+          }
+        } catch {
+          // Ignore transient poll errors until the next interval tick
+        }
+      })();
+    }, 350);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [
+    geoJob?.job_id,
+    geoJob?.status,
+    activePageId,
+    loadGeometry,
+    onGeometryChanged,
+    onRefreshPage,
   ]);
 
   return (
@@ -2094,9 +2259,18 @@ export function StructureModal({
                   <button
                     type="button"
                     className="tb-btn"
+                    disabled={loading || geoJob?.status === "running"}
+                    onClick={() => setGeoQuadOpen((prev) => !prev)}
+                  >
+                    <span>{t.structGeoQuadToggleBtn}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="tb-btn"
                     disabled={
                       loading ||
                       geoBookConfirm ||
+                      geoJob?.status === "running" ||
                       (!geoDeskew && !geoDewarp && !geoPerspective && !geoShadows && !geoBleed)
                     }
                     onClick={() => setGeoBookConfirm(true)}
@@ -2108,7 +2282,7 @@ export function StructureModal({
                     <button
                       type="button"
                       className="tb-btn"
-                      disabled={loading}
+                      disabled={loading || geoJob?.status === "running"}
                       onClick={() => void revertPageGeometry(activePageId)}
                     >
                       <RotateCcw size={14} />
@@ -2117,6 +2291,29 @@ export function StructureModal({
                   )}
                 </div>
               </div>
+
+              {geoQuadOpen && (
+                <GeometryQuadEditor
+                  pageId={activePageId}
+                  imageWidth={geometryData.archival_width ?? geometryData.width}
+                  imageHeight={geometryData.archival_height ?? geometryData.height}
+                  imageVersion={imageVersion}
+                  initialCorners={initialQuadCorners}
+                  busy={loading}
+                  labels={{
+                    hint: t.structGeoQuadHint,
+                    applyBtn: t.structGeoQuadApplyBtn,
+                    resetBtn: t.structGeoQuadResetBtn,
+                    closeBtn: t.structGeoQuadCloseBtn,
+                    tl: t.structGeoQuadTL,
+                    tr: t.structGeoQuadTR,
+                    br: t.structGeoQuadBR,
+                    bl: t.structGeoQuadBL,
+                  }}
+                  onApply={applyManualQuad}
+                  onClose={() => setGeoQuadOpen(false)}
+                />
+              )}
 
               {geoAutoNoChange && (
                 <div className="struct-ok-box">
@@ -2148,10 +2345,48 @@ export function StructureModal({
                 </div>
               )}
 
+              {geoJob && geoJob.status === "running" && (
+                <div className="struct-card struct-geo-progress">
+                  <div className="struct-geo-progress-head">
+                    <span>
+                      {t.structGeoJobRunning}{" "}
+                      <strong className="mono-num">
+                        {geoJob.done} / {geoJob.total}
+                      </strong>
+                      {geoJob.current_page_id ? ` · ${geoJob.current_page_id}` : ""} (
+                      {geoJob.elapsed_sec.toFixed(1)}s)
+                    </span>
+                    <button
+                      type="button"
+                      className="tb-btn"
+                      disabled={geoJobCancelling || geoJob.cancel_requested}
+                      onClick={() => void cancelBookGeometryJob()}
+                    >
+                      {geoJobCancelling || geoJob.cancel_requested
+                        ? t.structGeoJobCancelling
+                        : t.structGeoJobCancelBtn}
+                    </button>
+                  </div>
+                  <div className="struct-geo-progress-track">
+                    <div
+                      className="struct-geo-progress-fill"
+                      style={{
+                        width: `${
+                          geoJob.total > 0
+                            ? Math.min(100, Math.round((geoJob.done / geoJob.total) * 100))
+                            : 0
+                        }%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+
               {geometryBookResult && (
                 <div className="struct-ok-box">
                   <CheckCircle2 size={16} />
                   <span>
+                    {geometryBookResult.cancelled ? `${t.structGeoJobCancelled} · ` : ""}
                     {t.structGeoBookSummaryPrefix}{" "}
                     <strong>{geometryBookResult.rectified_count}</strong> /{" "}
                     {geometryBookResult.processed} · {t.structGeoBookSkipped}{" "}

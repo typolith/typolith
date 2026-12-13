@@ -21,7 +21,7 @@ import urllib.parse
 import zipfile
 from collections import Counter
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, Sequence, TypeVar
 
 from PIL import Image, ImageDraw, ImageSequence
 
@@ -803,6 +803,22 @@ class TypolithProject:
         enh_img, _ = self._enhanced_paths(page_id)
         return enh_img if enh_img.is_file() else None
 
+    def archival_page_image_path(self, page_id: str) -> Path:
+        """Return archival scan image path when rectified, else the current page image path."""
+        info = self.page_geometry_info(page_id)
+        if info.get("rectified"):
+            meta_path = self._geometry_meta_path(page_id)
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                b_rel = meta.get("backup_image") if isinstance(meta, dict) else None
+                if isinstance(b_rel, str) and b_rel:
+                    cand = self.geometry_backup_dir / b_rel
+                    if cand.is_file():
+                        return cand
+            except Exception:
+                pass
+        return self.page_image_path(page_id)
+
     def effective_page_image_path(self, page_id: str, *, prefer_enhanced: bool = True) -> Path:
         if prefer_enhanced:
             enh = self.enhanced_image_path(page_id)
@@ -984,6 +1000,9 @@ class TypolithProject:
             "updated_at": None,
             "transform": None,
             "metrics": None,
+            "archival_width": None,
+            "archival_height": None,
+            "manual_quad": None,
         }
         if not meta_path.is_file():
             return empty
@@ -998,6 +1017,8 @@ class TypolithProject:
             return empty
         if not (self.geometry_backup_dir / backup_rel).is_file():
             return empty
+        transform_meta = meta.get("transform") if isinstance(meta.get("transform"), dict) else None
+        metrics_meta = meta.get("metrics") if isinstance(meta.get("metrics"), dict) else None
         # A ``pending`` record means an earlier run died mid-way: the archival backup is the
         # source of truth, so the page counts as rectified and is restored from the backup.
         return {
@@ -1008,6 +1029,9 @@ class TypolithProject:
             "updated_at": meta.get("updated_at"),
             "transform": meta.get("transform"),
             "metrics": meta.get("metrics"),
+            "archival_width": transform_meta.get("orig_w") if transform_meta else None,
+            "archival_height": transform_meta.get("orig_h") if transform_meta else None,
+            "manual_quad": metrics_meta.get("manual_quad") if metrics_meta else None,
         }
 
     def analyze_page_geometry(self, page_id: str) -> dict[str, Any]:
@@ -1023,7 +1047,12 @@ class TypolithProject:
             rgb.load()
         diag = _analyze_geom(rgb, page=page)
         info = self.page_geometry_info(page_id)
-        return {**diag, **info}
+        merged = {**diag, **info}
+        if not merged.get("archival_width"):
+            merged["archival_width"] = rgb.width
+        if not merged.get("archival_height"):
+            merged["archival_height"] = rgb.height
+        return merged
 
     @staticmethod
     def _save_image_atomic_same_format(
@@ -1167,6 +1196,7 @@ class TypolithProject:
         perspective: bool = True,
         cleanup_shadows: bool = False,
         suppress_bleedthrough: bool = False,
+        manual_quad: Sequence[Sequence[float]] | None = None,
     ) -> dict[str, Any]:
         from dataclasses import asdict
         import numpy as np
@@ -1264,6 +1294,7 @@ class TypolithProject:
             cleanup_shadows=cleanup_shadows,
             suppress_bleedthrough=suppress_bleedthrough,
             separate_cleanup_layer=True,
+            manual_quad=manual_quad,
         )
         elapsed_sec = time.perf_counter() - t0
         enhanced_img: Image.Image | None = metrics.pop("enhanced_image", None)
@@ -1473,6 +1504,7 @@ class TypolithProject:
         perspective: bool = True,
         cleanup_shadows: bool = False,
         suppress_bleedthrough: bool = False,
+        manual_quad: Sequence[Sequence[float]] | None = None,
     ) -> dict[str, Any]:
         """Rectify geometry non-destructively, backing up the archival image and PAGE XML."""
         return self._rectify_page_geometry_unlocked(
@@ -1483,6 +1515,7 @@ class TypolithProject:
             perspective=perspective,
             cleanup_shadows=cleanup_shadows,
             suppress_bleedthrough=suppress_bleedthrough,
+            manual_quad=manual_quad,
         )
 
     def _revert_page_geometry_unlocked(self, page_id: str) -> dict[str, Any]:
@@ -1587,6 +1620,8 @@ class TypolithProject:
         perspective: bool = True,
         cleanup_shadows: bool = False,
         suppress_bleedthrough: bool = False,
+        progress_cb: Callable[[dict[str, Any]], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """Batch-rectify geometry across selected or all pages, skipping clean pages in auto mode."""
         known = set(self.manifest.pages)
@@ -1602,12 +1637,28 @@ class TypolithProject:
         rectified_pages: list[str] = []
         skipped_pages: list[str] = []
         per_page: list[dict[str, Any]] = []
-
         errors: list[dict[str, Any]] = []
+        cancelled = False
+        processed = 0
+        total_targets = len(targets)
 
         # The project lock is taken page by page (inside ``rectify_page_geometry``) so that other
         # editors are not blocked for the whole batch; one broken page never aborts the rest.
         for pid in targets:
+            if cancel_check is not None and cancel_check():
+                cancelled = True
+                break
+            if progress_cb is not None:
+                progress_cb(
+                    {
+                        "done": processed,
+                        "total": total_targets,
+                        "current_page_id": pid,
+                        "rectified_count": len(rectified_pages),
+                        "skipped_count": len(skipped_pages),
+                        "error_count": len(errors),
+                    }
+                )
             try:
                 res = self.rectify_page_geometry(
                     pid,
@@ -1620,6 +1671,18 @@ class TypolithProject:
                 )
             except (FileNotFoundError, OSError, ValueError) as exc:
                 errors.append({"page_id": pid, "error": str(exc)})
+                processed += 1
+                if progress_cb is not None:
+                    progress_cb(
+                        {
+                            "done": processed,
+                            "total": total_targets,
+                            "current_page_id": pid,
+                            "rectified_count": len(rectified_pages),
+                            "skipped_count": len(skipped_pages),
+                            "error_count": len(errors),
+                        }
+                    )
                 continue
             was_applied = bool(res.get("applied"))
             if was_applied:
@@ -1637,14 +1700,27 @@ class TypolithProject:
                     "keystone_ratio": res.get("keystone_ratio"),
                 }
             )
+            processed += 1
+            if progress_cb is not None:
+                progress_cb(
+                    {
+                        "done": processed,
+                        "total": total_targets,
+                        "current_page_id": pid,
+                        "rectified_count": len(rectified_pages),
+                        "skipped_count": len(skipped_pages),
+                        "error_count": len(errors),
+                    }
+                )
 
         elapsed_sec = round(time.perf_counter() - t0, 3)
         return {
-            "processed": len(targets),
+            "processed": processed,
             "rectified_count": len(rectified_pages),
             "skipped_count": len(skipped_pages),
             "rectified_pages": rectified_pages,
             "skipped_pages": skipped_pages,
+            "cancelled": cancelled,
             "elapsed_sec": elapsed_sec,
             "pages": per_page,
             "errors": errors,
