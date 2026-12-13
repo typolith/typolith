@@ -8,6 +8,11 @@ import unicodedata
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ._complex_layout import (
+    build_dropcap_stitches,
+    extract_parallel_layout,
+    is_catchword_region,
+)
 from ._text import (
     filter_spans_for_profile,
     is_church_slavonic_profile,
@@ -228,6 +233,39 @@ def _append_styled_line(
         )
 
 
+def _append_dropcap_prefix(paragraph: object, dc_info: dict[str, Any], font_name: str | None) -> None:
+    from docx.shared import RGBColor
+
+    active_kinds = {"cs"} if any(sp.kind == "cs" for sp in (dc_info.get("styles") or [])) else set()
+    chosen_font = _resolve_chunk_font(str(dc_info["letter"]), font_name, active_kinds, allow_cs_switch=True)
+    run = paragraph.add_run(str(dc_info["letter"]))  # type: ignore[attr-defined]
+    if chosen_font:
+        _set_run_font(run, chosen_font)
+    run.bold = True
+    if dc_info.get("is_rubric"):
+        run.font.color.rgb = RGBColor(0xB2, 0x22, 0x22)
+
+
+def _strip_line_leading_ws(line: TextLine) -> TextLine:
+    from typolith.ir.models import ColorSpan as _ColorSpan
+
+    raw = line.text or ""
+    lead = len(raw) - len(raw.lstrip())
+    if lead <= 0:
+        return line
+    shifted = [
+        _ColorSpan(
+            offset=max(0, sp.offset - lead),
+            length=min(len(raw), sp.offset + sp.length) - max(lead, sp.offset),
+            color=sp.color,
+            kind=sp.kind,
+        )
+        for sp in line.styles
+        if min(len(raw), sp.offset + sp.length) > max(lead, sp.offset)
+    ]
+    return line.model_copy(update={"text": raw[lead:], "styles": shifted})
+
+
 def export_docx(
     project: TypolithProject,
     out_docx: Path,
@@ -315,6 +353,46 @@ def export_docx(
                     if is_header:
                         run.bold = True
 
+    def _add_docx_parallel_table(parallel_info: dict[str, Any]) -> None:
+        rows_data = parallel_info.get("aligned_rows") or []
+        num_cols = int(parallel_info.get("columns_count") or 0)
+        if not rows_data or num_cols < 2:
+            return
+        scripts = parallel_info.get("column_scripts") or [f"Col {i + 1}" for i in range(num_cols)]
+        tbl = doc.add_table(rows=len(rows_data) + 1, cols=num_cols)
+        try:
+            tbl.style = "Table Grid"
+        except (KeyError, ValueError):
+            pass
+        for c_idx in range(num_cols):
+            para = tbl.rows[0].cells[c_idx].paragraphs[0]
+            para.text = ""
+            sc = str(scripts[c_idx]) if c_idx < len(scripts) else script_profile
+            run = para.add_run(f"Колонка {c_idx + 1} ({sc})")
+            _set_run_font(run, font_name or "Noto Serif")
+            run.bold = True
+        for r_idx, row_item in enumerate(rows_data, start=1):
+            cols = row_item.get("columns") or []
+            for c_idx in range(num_cols):
+                para = tbl.rows[r_idx].cells[c_idx].paragraphs[0]
+                para.text = ""
+                col = cols[c_idx] if c_idx < len(cols) else {}
+                txt = _xs(unicodedata.normalize("NFC", str(col.get("text") or "")))
+                if txt:
+                    sc = str(col.get("script") or (scripts[c_idx] if c_idx < len(scripts) else ""))
+                    kinds = {"cs"} if sc == "cu" else set()
+                    _add_shaped_runs(
+                        para,
+                        txt,
+                        default_font="Ponomar Unicode" if sc == "cu" else (font_name or "Noto Serif"),
+                        active_kinds=kinds,
+                        is_bold=False,
+                        is_italic=False,
+                        is_spaced=False,
+                        rubric_rgb=None,
+                        allow_cs_switch=True,
+                    )
+
     if dehyphenate:
         bw, bh = build_book_vocabulary(project)
         dehyph_book = build_dehyphenated_book(
@@ -330,6 +408,12 @@ def export_docx(
 
         for page in pages:
             doc.add_heading(_xs(page.id), level=1)
+            dc_stitches = build_dropcap_stitches(page)
+            absorbed_dc = dc_stitches["absorbed_region_ids"]
+            dc_by_region = dc_stitches["by_host_region"]
+            parallel_info = extract_parallel_layout(page)
+            parallel_done = False
+
             marg_sides: dict[str, str] = {}
             if any(r.region_type == "marginalia" for r in page.regions):
                 links = link_page_notes(page)
@@ -337,39 +421,70 @@ def export_docx(
             reg_by_id = {r.id: r for r in page.regions}
             p_entry = dehyph_by_page.get(page.id, {"regions": []})
             for reg_entry in p_entry["regions"]:
-                if reg_entry["region_type"] == "table":
-                    src_reg = reg_by_id.get(reg_entry["region_id"])
+                rid = reg_entry["region_id"]
+                rtype = reg_entry["region_type"]
+                if rid in absorbed_dc or rtype == "catchword":
+                    continue
+                if parallel_info is not None and rid in parallel_info["consumed_region_ids"]:
+                    if rid == parallel_info["first_region_id"] and not parallel_done:
+                        _add_docx_parallel_table(parallel_info)
+                        parallel_done = True
+                    continue
+                if rtype == "table":
+                    src_reg = reg_by_id.get(rid)
                     if src_reg is not None:
                         _add_docx_table(src_reg)
                     continue
                 merged_line = reg_entry["merged_line"]
                 if not merged_line.text.strip():
                     continue
-                if reg_entry["region_type"] == "heading":
+                if rtype == "heading":
                     para = doc.add_heading("", level=2)
                 else:
                     para = doc.add_paragraph()
+                dc_info = dc_by_region.get(rid)
+                if dc_info is not None:
+                    _append_dropcap_prefix(para, dc_info, font_name)
+                    merged_line = _strip_line_leading_ws(merged_line)
                 _append_styled_line(para, merged_line, font_name=font_name, script_profile=script_profile)
-                if reg_entry["region_type"] in {"footnote", "marginalia"}:
+                if rtype in {"footnote", "marginalia"}:
                     _style_note_paragraph(
                         para,
-                        reg_entry["region_type"],
-                        marg_sides.get(reg_entry["region_id"], "left"),
+                        rtype,
+                        marg_sides.get(rid, "left"),
                     )
             exported_lines += sum(
-                1 for reg in page.regions for ln in reg.lines if ln.text.strip()
+                1
+                for reg in page.regions
+                if not is_catchword_region(reg) and reg.id not in absorbed_dc
+                for ln in reg.lines
+                if ln.text.strip()
             )
     else:
         for page in pages:
             doc.add_heading(_xs(page.id), level=1)
+            dc_stitches = build_dropcap_stitches(page)
+            absorbed_dc = dc_stitches["absorbed_region_ids"]
+            dc_by_line = dc_stitches["by_host_line"]
+            parallel_info = extract_parallel_layout(page)
+            parallel_done = False
+
             marg_sides = {}
             if any(r.region_type == "marginalia" for r in page.regions):
                 links = link_page_notes(page)
                 marg_sides = {str(mg["marginalia_region_id"]): str(mg["side"]) for mg in links["marginalia"]}
             for region in sorted(page.regions, key=lambda r: r.reading_order):
+                if region.id in absorbed_dc or is_catchword_region(region):
+                    continue
                 sorted_lines = sorted(region.lines, key=lambda ln: ln.reading_order)
                 non_empty = [ln for ln in sorted_lines if ln.text.strip()]
                 if not non_empty:
+                    continue
+                if parallel_info is not None and region.id in parallel_info["consumed_region_ids"]:
+                    if region.id == parallel_info["first_region_id"] and not parallel_done:
+                        _add_docx_parallel_table(parallel_info)
+                        parallel_done = True
+                    exported_lines += len(non_empty)
                     continue
                 if region.region_type == "table":
                     _add_docx_table(region)
@@ -382,6 +497,10 @@ def export_docx(
                 for idx, ln in enumerate(non_empty):
                     if idx > 0:
                         para.add_run("\n" if region.region_type != "heading" else " ")
+                    dc_info = dc_by_line.get(ln.id)
+                    if dc_info is not None:
+                        _append_dropcap_prefix(para, dc_info, font_name)
+                        ln = _strip_line_leading_ws(ln)
                     _append_styled_line(para, ln, font_name=font_name, script_profile=script_profile)
                     exported_lines += 1
                 if region.region_type in {"footnote", "marginalia"}:

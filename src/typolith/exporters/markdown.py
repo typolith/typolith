@@ -13,6 +13,8 @@ if TYPE_CHECKING:
     from typolith.ir.models import ColorSpan, TextLine
     from typolith.storage.project import TypolithProject
 
+from ._complex_layout import build_dropcap_stitches, extract_parallel_layout, is_catchword_region
+
 
 def format_line_markdown(line: TextLine, include_rubric_html: bool = True) -> str:
     """Render a TextLine to Markdown with inline rubrication/bold/italic spans."""
@@ -120,6 +122,33 @@ def _render_line_with_footnote_refs(
     return "".join(parts)
 
 
+def _dropcap_md_prefix(dc_info: dict, *, include_rubric_html: bool) -> str:
+    ch = str(dc_info.get("letter") or "").strip()
+    if include_rubric_html and dc_info.get("is_rubric"):
+        return f'<span style="color:#B22222">{html.escape(ch, quote=False)}</span>'
+    return ch
+
+
+def _strip_md_line_ws(line: TextLine) -> TextLine:
+    from typolith.ir.models import ColorSpan as _CS
+
+    raw = line.text or ""
+    lead = len(raw) - len(raw.lstrip())
+    if lead <= 0:
+        return line
+    shifted = [
+        _CS(
+            offset=max(0, sp.offset - lead),
+            length=min(len(raw), sp.offset + sp.length) - max(lead, sp.offset),
+            color=sp.color,
+            kind=sp.kind,
+        )
+        for sp in line.styles
+        if min(len(raw), sp.offset + sp.length) > max(lead, sp.offset)
+    ]
+    return line.model_copy(update={"text": raw[lead:], "styles": shifted})
+
+
 def export_markdown(
     project: TypolithProject,
     out_md: Path,
@@ -128,6 +157,7 @@ def export_markdown(
     dehyphenate: bool = False,
 ) -> dict[str, int | str]:
     """Export project pages to a structured Markdown document."""
+    from typolith.engines.medieval_layout import format_parallel_markdown
     from typolith.proofread.links import link_page_notes
     from typolith.proofread.structure import build_book_vocabulary, build_dehyphenated_book
     from typolith.proofread.tables import format_table_markdown, reconstruct_table_region
@@ -181,6 +211,13 @@ def export_markdown(
         for page in pages:
             sections.append(f"## {page.id}")
             sections.append("")
+            dc_stitches = build_dropcap_stitches(page)
+            absorbed_dc = dc_stitches["absorbed_region_ids"]
+            dc_by_region = dc_stitches["by_host_region"]
+            dc_by_line = dc_stitches["by_host_line"]
+            parallel_info = extract_parallel_layout(page)
+            parallel_done = False
+
             callouts_by_line, matched_fn_lines, fn_defs, marg_side_by_reg = _page_note_maps(page)
             p_entry = dehyph_by_page.get(page.id, {"regions": []})
             reg_by_id = {r.id: r for r in page.regions}
@@ -188,6 +225,16 @@ def export_markdown(
                 reg_id = reg_entry["region_id"]
                 reg_type = reg_entry["region_type"]
                 src_reg = reg_by_id.get(reg_id)
+                if reg_id in absorbed_dc or reg_type == "catchword":
+                    continue
+                if parallel_info is not None and reg_id in parallel_info["consumed_region_ids"]:
+                    if reg_id == parallel_info["first_region_id"] and not parallel_done:
+                        par_md = format_parallel_markdown(parallel_info)
+                        if par_md:
+                            sections.append(par_md)
+                            sections.append("")
+                        parallel_done = True
+                    continue
                 if reg_type == "table" and src_reg is not None:
                     tbl_md = format_table_markdown(reconstruct_table_region(src_reg, page_id=page.id))
                     if tbl_md:
@@ -201,11 +248,15 @@ def export_markdown(
                     for line in sorted(src_reg.lines, key=lambda ln: ln.reading_order):
                         if reg_type == "footnote" and line.id in matched_fn_lines:
                             continue
+                        dc_info = dc_by_line.get(line.id)
+                        work_ln = _strip_md_line_ws(line) if dc_info is not None else line
                         rendered_ln = _render_line_with_footnote_refs(
-                            line,
+                            work_ln,
                             callouts_by_line.get(line.id, []),
                             include_rubric_html=include_rubric_html,
                         )
+                        if dc_info is not None:
+                            rendered_ln = _dropcap_md_prefix(dc_info, include_rubric_html=include_rubric_html) + rendered_ln
                         if rendered_ln.strip():
                             lines_out.append(rendered_ln)
                     if lines_out:
@@ -221,9 +272,13 @@ def export_markdown(
                     continue
                 merged_line = reg_entry["merged_line"]
                 if merged_line.text.strip():
+                    dc_info = dc_by_region.get(reg_id)
+                    work_merged = _strip_md_line_ws(merged_line) if dc_info is not None else merged_line
                     rendered = format_line_markdown(
-                        merged_line, include_rubric_html=include_rubric_html
+                        work_merged, include_rubric_html=include_rubric_html
                     )
+                    if dc_info is not None:
+                        rendered = _dropcap_md_prefix(dc_info, include_rubric_html=include_rubric_html) + rendered
                     if reg_type == "heading":
                         sections.append(f"### {rendered}")
                     elif reg_type == "marginalia":
@@ -238,14 +293,35 @@ def export_markdown(
             if fn_defs:
                 sections.append("")
             exported_lines += sum(
-                1 for reg in page.regions for ln in reg.lines if ln.text.strip()
+                1
+                for reg in page.regions
+                if not is_catchword_region(reg) and reg.id not in absorbed_dc
+                for ln in reg.lines
+                if ln.text.strip()
             )
     else:
         for page in pages:
             sections.append(f"## {page.id}")
             sections.append("")
+            dc_stitches = build_dropcap_stitches(page)
+            absorbed_dc = dc_stitches["absorbed_region_ids"]
+            dc_by_line = dc_stitches["by_host_line"]
+            parallel_info = extract_parallel_layout(page)
+            parallel_done = False
+
             callouts_by_line, matched_fn_lines, fn_defs, marg_side_by_reg = _page_note_maps(page)
             for region in sorted(page.regions, key=lambda r: r.reading_order):
+                if region.id in absorbed_dc or is_catchword_region(region):
+                    continue
+                if parallel_info is not None and region.id in parallel_info["consumed_region_ids"]:
+                    if region.id == parallel_info["first_region_id"] and not parallel_done:
+                        par_md = format_parallel_markdown(parallel_info)
+                        if par_md:
+                            sections.append(par_md)
+                            sections.append("")
+                        parallel_done = True
+                    exported_lines += sum(1 for ln in region.lines if ln.text.strip())
+                    continue
                 if region.region_type == "table":
                     tbl_md = format_table_markdown(reconstruct_table_region(region, page_id=page.id))
                     if tbl_md:
@@ -259,11 +335,15 @@ def export_markdown(
                     if region.region_type == "footnote" and line.id in matched_fn_lines:
                         exported_lines += 1
                         continue
+                    dc_info = dc_by_line.get(line.id)
+                    work_ln = _strip_md_line_ws(line) if dc_info is not None else line
                     rendered = _render_line_with_footnote_refs(
-                        line,
+                        work_ln,
                         callouts_by_line.get(line.id, []),
                         include_rubric_html=include_rubric_html,
                     )
+                    if dc_info is not None:
+                        rendered = _dropcap_md_prefix(dc_info, include_rubric_html=include_rubric_html) + rendered
                     if rendered.strip():
                         lines_out.append(rendered)
                         exported_lines += 1

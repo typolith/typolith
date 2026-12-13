@@ -25,6 +25,7 @@ RegionType = Literal[
     "ornament",
     "table",
     "separator",
+    "catchword",
     "other",
 ]
 SpanKind = Literal["rubric", "bold", "italic", "cs", "spaced", "greek", "latin", "superscript"]

@@ -66,6 +66,7 @@ _EDITABLE_REGION_TYPES: tuple[str, ...] = (
     "ornament",
     "table",
     "separator",
+    "catchword",
 )
 _EDITABLE_REGION_TYPE_SET = set(_EDITABLE_REGION_TYPES)
 

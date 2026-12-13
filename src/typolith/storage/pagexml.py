@@ -47,6 +47,7 @@ _VALID_REGION_TYPES: set[str] = {
     "ornament",
     "table",
     "separator",
+    "catchword",
     "other",
 }
 _PAGEXML_TEXT_TYPES: frozenset[str] = frozenset(
@@ -58,6 +59,7 @@ _PAGEXML_TEXT_TYPES: frozenset[str] = frozenset(
         "marginalia",
         "footnote",
         "drop-capital",
+        "catchword",
         "other",
     }
 )

@@ -176,6 +176,7 @@ EditableRegionType = Literal[
     "ornament",
     "table",
     "separator",
+    "catchword",
 ]
 
 

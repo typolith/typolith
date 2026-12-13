@@ -25,6 +25,7 @@ from typolith.proofread.links import link_page_notes
 from typolith.proofread.structure import build_book_vocabulary, build_dehyphenated_book
 from typolith.proofread.tables import extract_page_tables
 
+from ._complex_layout import build_dropcap_stitches, extract_parallel_layout, is_catchword_region
 from ._text import (
     filter_spans_for_profile,
     is_church_slavonic_profile,
@@ -48,7 +49,7 @@ _REF_ATTR_RE = re.compile(r' href="\x00ref:([^\x00]*)\x00"')
 _ID_RE = re.compile(r' id="([^"]+)"')
 _SPAN_ORDER = ("rubric", "bold", "italic", "spaced", "superscript", "cs", "greek", "latin")
 _SPAN_LANG = {"cs": "cu", "greek": "el", "latin": "la"}
-_SKIP_TYPES = frozenset({"header", "page-number", "footnote"})
+_SKIP_TYPES = frozenset({"header", "page-number", "footnote", "catchword"})
 
 
 # --------------------------------------------------------------------------- helpers
@@ -332,6 +333,52 @@ def _line_mode_html(
     return " ".join(parts), _plain(" ".join(plains))
 
 
+def _strip_line_leading_ws(line):
+    text = line.text or ""
+    lead = len(text) - len(text.lstrip())
+    if lead <= 0:
+        return line
+    shifted = [
+        ColorSpan(
+            offset=max(0, sp.offset - lead),
+            length=min(len(text), sp.offset + sp.length) - max(lead, sp.offset),
+            color=sp.color,
+            kind=sp.kind,
+        )
+        for sp in line.styles
+        if min(len(text), sp.offset + sp.length) > max(lead, sp.offset)
+    ]
+    return line.model_copy(update={"text": text[lead:], "styles": shifted})
+
+
+def _render_parallel_columns(parallel_info: dict[str, Any], pid_safe: str, script_profile: str = "") -> str:
+    rows = parallel_info.get("aligned_rows") or []
+    ncols = int(parallel_info.get("columns_count") or 0)
+    scripts = parallel_info.get("column_scripts") or [f"Col {i + 1}" for i in range(ncols)]
+    head_cells = "".join(
+        f'<th scope="col">{_esc(f"Col {i + 1} ({scripts[i] if i < len(scripts) else script_profile})")}</th>'
+        for i in range(ncols)
+    )
+    body_rows: list[str] = []
+    for row in rows:
+        cols = row.get("columns") or []
+        tds: list[str] = []
+        for idx in range(ncols):
+            col = cols[idx] if idx < len(cols) else {}
+            sc = str(col.get("script") or (scripts[idx] if idx < len(scripts) else ""))
+            txt = str(col.get("text") or "")
+            if sc == "cu":
+                tds.append(f'<td class="cs" lang="cu" xml:lang="cu">{_esc(txt)}</td>')
+            else:
+                tds.append(f"<td>{_esc(txt)}</td>")
+        body_rows.append("<tr>" + "".join(tds) + "</tr>")
+    return (
+        f'<table class="parallel-columns" id="{_attr(pid_safe)}">'
+        f"<thead><tr>{head_cells}</tr></thead>"
+        f"<tbody>{''.join(body_rows)}</tbody></table>"
+    )
+
+
 def _flow_html(
     page: Page,
     reg: TextRegion,
@@ -417,12 +464,26 @@ def _render_page(
     sorted_regions = sorted(page.regions, key=lambda r: r.reading_order)
     reg_id_map = {reg.id: b.alloc_id(f"r-{pid}-{_safe_id(reg.id)}") for reg in sorted_regions}
 
+    dc_stitches = build_dropcap_stitches(page)
+    absorbed_dc = dc_stitches["absorbed_region_ids"]
+    dc_by_region = dc_stitches["by_host_region"]
+    parallel_info = extract_parallel_layout(page)
+    parallel_done = False
+
     dropcap: str | None = None
     for reg in sorted_regions:
         rt = reg.region_type
-        if rt in _SKIP_TYPES:
+        if rt in _SKIP_TYPES or is_catchword_region(reg) or reg.id in absorbed_dc:
             continue
         rid = reg_id_map[reg.id]
+        if parallel_info is not None and reg.id in parallel_info["consumed_region_ids"]:
+            if reg.id == parallel_info["first_region_id"] and not parallel_done:
+                b.add_block(_render_parallel_columns(parallel_info, f"par-{rid}", script_profile=script_profile))
+                for cr in sorted_regions:
+                    if cr.id in parallel_info["consumed_region_ids"]:
+                        stats["lines"] += len(_region_lines(cr))
+                parallel_done = True
+            continue
         if rt == "separator":
             b.add_block(f'<hr class="separator" id="{_attr(rid)}"/>')
             continue
@@ -432,14 +493,51 @@ def _render_page(
                 b.add_block(_render_table(tbl, rid))
                 stats["tables"] += 1
                 continue
-        inner, plain = _flow_html(page, reg, dehyph, anchors_by_line, script_profile=script_profile)
+        dc_info = dc_by_region.get(reg.id)
+        if dc_info is not None:
+            norm_lines = [
+                _strip_line_leading_ws(ln) if ln.id == dc_info["host_line_id"] else ln
+                for ln in reg.lines
+            ]
+            work_reg = reg.model_copy(update={"lines": norm_lines})
+            work_dehyph = dict(dehyph)
+            entry = work_dehyph.get((page.id, reg.id))
+            if entry is not None:
+                raw_t = str(entry["text"])
+                lead = len(raw_t) - len(raw_t.lstrip())
+                if lead > 0:
+                    entry = {
+                        **entry,
+                        "text": raw_t[lead:],
+                        "styles": [
+                            {
+                                **sp,
+                                "offset": max(0, int(sp["offset"]) - lead),
+                                "length": min(len(raw_t), int(sp["offset"]) + int(sp["length"]))
+                                - max(lead, int(sp["offset"])),
+                            }
+                            for sp in entry.get("styles") or []
+                            if min(len(raw_t), int(sp["offset"]) + int(sp["length"]))
+                            > max(lead, int(sp["offset"]))
+                        ],
+                    }
+                    work_dehyph[(page.id, reg.id)] = entry
+            inner, plain = _flow_html(
+                page, work_reg, work_dehyph, anchors_by_line, script_profile=script_profile
+            )
+        else:
+            inner, plain = _flow_html(
+                page, reg, dehyph, anchors_by_line, script_profile=script_profile
+            )
         if not plain:
             continue
         stats["lines"] += len(_region_lines(reg))
         if rt == "drop-capital":
             dropcap = inner
             continue
-        if dropcap is not None and rt in {"paragraph", "heading", "other"}:
+        if dc_info is not None:
+            inner = f'<span class="dropcap">{_esc(dc_info["letter"])}</span>{inner}'
+        elif dropcap is not None and rt in {"paragraph", "heading", "other"}:
             inner = f'<span class="dropcap">{dropcap}</span>{inner}'
             dropcap = None
         if rt == "heading":
@@ -688,6 +786,9 @@ def _css(embed_fonts: list[Path] | bool, script_profile: str = "cu-synodal") -> 
         "table.table { border-collapse: collapse; width: 100%; margin: 1em 0; font-size: 0.9em; }\n"
         "table.table th, table.table td { border: 1px solid #999; padding: 0.25em 0.5em; vertical-align: top; }\n"
         "table.table th { background: #eee; font-weight: bold; }\n"
+        "table.parallel-columns { border-collapse: collapse; width: 100%; margin: 1em 0; font-size: 0.92em; }\n"
+        "table.parallel-columns th, table.parallel-columns td { border: 1px solid #bbb; padding: 0.35em 0.55em; vertical-align: top; width: 50%; }\n"
+        "table.parallel-columns th { background: #f3efe6; font-weight: bold; text-align: left; }\n"
         "article.entry { margin: 0 0 0.8em; }\n"
         "article.entry p { text-indent: 0; margin: 0 0 0.2em; }\n"
         ".headword { font-size: 1.1em; font-weight: bold; margin: 0.8em 0 0.2em; }\n"

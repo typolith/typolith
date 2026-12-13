@@ -12,6 +12,7 @@ from .dict_export import export_dictionary_json, export_dictionary_sqlite
 from .docx_export import export_docx
 from .epub3 import export_epub3
 from .html_reader import export_html_reader
+from .iiif_export import export_iiif_annotations
 from .markdown import export_markdown, format_line_markdown
 from .pagexml_bundle import export_pagexml_bundle
 from .pdf import export_reprint_pdf, export_searchable_pdf, find_unicode_font, subset_font_for_text
@@ -88,6 +89,8 @@ def export_project(
         return export_dual_layer(project, out_path=out_path, page_ids=page_ids)
     if key in {"pagexml", "page-xml", "page"}:
         return export_pagexml_bundle(project, out_path=out_path, page_ids=page_ids)
+    if key in {"iiif", "iiif-annotations", "iiif-v3"}:
+        return export_iiif_annotations(project, out_path=out_path, page_ids=page_ids)
     if key in {"train-bundle", "train"}:
         from typolith.train.bundle import export_train_bundle
 
@@ -183,6 +186,7 @@ __all__ = [
     "export_dual_layer",
     "export_epub3",
     "export_html_reader",
+    "export_iiif_annotations",
     "export_markdown",
     "export_pagexml_bundle",
     "export_project",

@@ -14,6 +14,13 @@ from lxml import etree
 from typolith.ir.models import ColorSpan, TextLine
 from typolith.proofread.dictionary import parse_dictionary_entries
 
+from ._complex_layout import (
+    build_dropcap_stitches,
+    extract_parallel_layout,
+    is_catchword_region,
+    load_page_archival_transform,
+    map_points_to_archival,
+)
 from ._text import filter_spans_for_profile, normalize_text_and_spans
 from typolith.proofread.structure import (
     build_book_vocabulary,
@@ -254,19 +261,33 @@ def _add_page_surface_zones(
     page: Any,
     *,
     used_ids: set[str] | None = None,
+    project: TypolithProject | None = None,
+    archival_coords: bool = True,
 ) -> tuple[str, dict[int, str], dict[str, str]]:
     used = used_ids if used_ids is not None else set()
+    transform = None
+    meta: dict[str, Any] | None = None
+    if project is not None and archival_coords:
+        transform, meta = load_page_archival_transform(project, page.id)
+
     facs_page_id = _safe_xml_id("facs", page.id, used)
-    surface = etree.SubElement(
-        facsimile,
-        _tei("surface"),
-        ulx="0",
-        uly="0",
-        lrx=str(page.width),
-        lry=str(page.height),
-    )
+    surf_attrs: dict[str, str] = {
+        "ulx": "0",
+        "uly": "0",
+        "lrx": str(transform.orig_w if transform is not None else page.width),
+        "lry": str(transform.orig_h if transform is not None else page.height),
+    }
+    if transform is not None:
+        surf_attrs["type"] = "archival"
+    surface = etree.SubElement(facsimile, _tei("surface"), **surf_attrs)
     surface.set(f"{{{XML_NS}}}id", facs_page_id)
-    etree.SubElement(surface, _tei("graphic"), url=_xs(f"pages/{page.image_filename}"))
+    backup_img = meta.get("backup_image") if isinstance(meta, dict) else None
+    graphic_url = (
+        f".geometry_originals/{backup_img}"
+        if transform is not None and isinstance(backup_img, str) and backup_img
+        else f"pages/{page.image_filename}"
+    )
+    etree.SubElement(surface, _tei("graphic"), url=_xs(graphic_url))
 
     zone_by_line_obj: dict[int, str] = {}
     zone_by_line_id: dict[str, str] = {}
@@ -274,11 +295,16 @@ def _add_page_surface_zones(
         for line in sorted(region.lines, key=lambda ln: ln.reading_order):
             pts = line.polygon or line.baseline
             if pts:
+                mapped_pts = (
+                    map_points_to_archival(pts, transform, closed=bool(line.polygon))
+                    if transform is not None
+                    else pts
+                )
                 zone_id = _safe_xml_id(facs_page_id, line.id, used)
                 zone = etree.SubElement(
                     surface,
                     _tei("zone"),
-                    points=" ".join(f"{max(0, int(x))},{max(0, int(y))}" for x, y in pts),
+                    points=" ".join(f"{max(0, int(x))},{max(0, int(y))}" for x, y in mapped_pts),
                 )
                 zone.set(f"{{{XML_NS}}}id", zone_id)
                 zone_by_line_obj[id(line)] = zone_id
@@ -292,6 +318,7 @@ def export_tei_xml(
     page_ids: list[str] | None = None,
     *,
     dehyphenate: bool = False,
+    archival_coords: bool = True,
 ) -> dict[str, int]:
     """Export project pages, zones, and transcriptions as a TEI P5 XML document."""
     targets = page_ids if page_ids is not None else list(project.manifest.pages)
@@ -323,11 +350,31 @@ def export_tei_xml(
     used_xml_ids: set[str] = set()
     for page in pages:
         facs_page_id, zone_by_line_obj, zone_by_line_id = _add_page_surface_zones(
-            facsimile, page, used_ids=used_xml_ids
+            facsimile,
+            page,
+            used_ids=used_xml_ids,
+            project=project,
+            archival_coords=archival_coords,
         )
 
         div = etree.SubElement(body, _tei("div"), type="page", n=_xs(page.id))
         etree.SubElement(div, _tei("pb"), n=_xs(page.id), facs=f"#{facs_page_id}")
+
+        dc_stitches = build_dropcap_stitches(page)
+        absorbed_dc = dc_stitches["absorbed_region_ids"]
+        dc_by_line = dc_stitches["by_host_line"]
+        dc_by_region = dc_stitches["by_host_region"]
+
+        parallel_info = extract_parallel_layout(page)
+        parallel_line_cols: dict[str, tuple[int, int]] = {}
+        if parallel_info is not None:
+            for row in parallel_info["aligned_rows"]:
+                r_idx = int(row["row_index"])
+                for col in row["columns"]:
+                    c_idx = int(col["col_index"])
+                    for lid in col.get("line_ids") or []:
+                        parallel_line_cols[str(lid)] = (r_idx, c_idx)
+        seg_ids_by_row: dict[int, dict[int, list[str]]] = {}
 
         has_notes = any(r.region_type in {"footnote", "marginalia"} for r in page.regions)
         fn_by_reg: dict[str, dict[str, Any]] = {}
@@ -339,9 +386,31 @@ def export_tei_xml(
             for mg in note_links["marginalia"]:
                 mg_by_reg[str(mg["marginalia_region_id"])] = mg
 
+        def _append_dc_initial(container: etree._Element, after_el: etree._Element | None, dc_info: dict[str, Any]) -> etree._Element:
+            rend = "rubric initial" if dc_info.get("is_rubric") else "initial"
+            hi = etree.Element(_tei("hi"), rend=rend)
+            hi.text = _xs(dc_info["letter"])
+            if after_el is None:
+                container.append(hi)
+            else:
+                container.insert(container.index(after_el) + 1, hi)
+            return hi
+
         for region in sorted(page.regions, key=lambda r: r.reading_order):
+            if region.id in absorbed_dc:
+                continue
             sorted_lines = sorted(region.lines, key=lambda ln: ln.reading_order)
             total_lines += len(sorted_lines)
+            if is_catchword_region(region):
+                catch_txt = " ".join(
+                    unicodedata.normalize("NFC", ln.text or "").strip()
+                    for ln in sorted_lines
+                    if (ln.text or "").strip()
+                )
+                if catch_txt:
+                    fw = etree.SubElement(div, _tei("fw"), type="catch", n=_xs(region.id))
+                    fw.text = _xs(catch_txt)
+                continue
             if region.region_type == "table":
                 tbl = reconstruct_table_region(region, page_id=page.id)
                 if tbl["rows_count"] > 0:
@@ -378,14 +447,27 @@ def export_tei_xml(
             else:
                 ab = etree.SubElement(div, _tei("ab"), type=_xs(region.region_type), n=_xs(region.id))
 
-            if dehyphenate:
+            use_dehyph_block = dehyphenate and not (
+                parallel_info is not None and region.id in parallel_info["consumed_region_ids"]
+            )
+            if use_dehyph_block:
                 joined = dehyph_by_page_reg.get((page.id, region.id))
                 if joined and joined["text"]:
+                    dc_info = dc_by_region.get(region.id)
+                    raw_txt = str(joined["text"])
+                    raw_styles = [ColorSpan(**sp) for sp in joined["styles"]]
+                    after_el: etree._Element | None = None
+                    if dc_info is not None:
+                        after_el = _append_dc_initial(ab, None, dc_info)
+                        lead = len(raw_txt) - len(raw_txt.lstrip())
+                        raw_txt = raw_txt[lead:]
+                        if lead > 0 and raw_styles:
+                            raw_styles = _slice_styles(raw_styles, lead, lead + len(raw_txt))
                     _append_styled_segments(
                         ab,
-                        joined["text"],
-                        [ColorSpan(**sp) for sp in joined["styles"]],
-                        after_el=None,
+                        raw_txt,
+                        raw_styles,
+                        after_el=after_el,
                         script_profile=script_profile,
                     )
             else:
@@ -400,14 +482,56 @@ def export_tei_xml(
                         ab.append(lb)
                     else:
                         ab.insert(ab.index(prev_el) + 1, lb)
-                    res_el = _append_styled_segments(
-                        ab,
-                        line.text,
-                        line.styles,
-                        after_el=lb,
-                        script_profile=script_profile,
-                    )
-                    prev_el = res_el if res_el is not None else lb
+
+                    dc_info = dc_by_line.get(line.id)
+                    raw_txt = line.text
+                    raw_styles = list(line.styles)
+                    if dc_info is not None:
+                        lead = len(raw_txt) - len(raw_txt.lstrip())
+                        raw_txt = raw_txt[lead:]
+                        if lead > 0 and raw_styles:
+                            raw_styles = _slice_styles(raw_styles, lead, lead + len(raw_txt))
+
+                    col_key = parallel_line_cols.get(line.id)
+                    if col_key is not None:
+                        seg_id = _safe_xml_id("seg", f"{page.id}_{line.id}", used_xml_ids)
+                        seg_el = etree.Element(_tei("seg"))
+                        seg_el.set(f"{{{XML_NS}}}id", seg_id)
+                        ab.insert(ab.index(lb) + 1, seg_el)
+                        seg_after: etree._Element | None = None
+                        if dc_info is not None:
+                            seg_after = _append_dc_initial(seg_el, None, dc_info)
+                        _append_styled_segments(
+                            seg_el,
+                            raw_txt,
+                            raw_styles,
+                            after_el=seg_after,
+                            script_profile=script_profile,
+                        )
+                        seg_ids_by_row.setdefault(col_key[0], {}).setdefault(col_key[1], []).append(seg_id)
+                        prev_el = seg_el
+                    else:
+                        after_el = lb
+                        if dc_info is not None:
+                            after_el = _append_dc_initial(ab, lb, dc_info)
+                        res_el = _append_styled_segments(
+                            ab,
+                            raw_txt,
+                            raw_styles,
+                            after_el=after_el,
+                            script_profile=script_profile,
+                        )
+                        prev_el = res_el if res_el is not None else after_el
+
+        if parallel_info is not None and seg_ids_by_row:
+            ncols = int(parallel_info["columns_count"])
+            targ_func = " ".join(f"col{i + 1}" for i in range(ncols))
+            link_grp = etree.SubElement(div, _tei("linkGrp"), type="parallel", targFunc=targ_func)
+            for r_idx in sorted(seg_ids_by_row):
+                col_map = seg_ids_by_row[r_idx]
+                targets_row = [f"#{col_map[c][0]}" for c in sorted(col_map) if col_map[c]]
+                if len(targets_row) >= 2:
+                    etree.SubElement(link_grp, _tei("link"), target=" ".join(targets_row))
 
     _atomic_write_xml(root, out_path)
     return {"pages": len(targets), "lines": total_lines}

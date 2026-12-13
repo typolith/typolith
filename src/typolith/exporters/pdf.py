@@ -861,6 +861,7 @@ def export_reprint_pdf(
     font_path: Path | None = None,
     paper: str = "white",
     include_ornaments: bool = True,
+    exclude_catchwords: bool = False,
 ) -> dict[str, int | str | bool]:
     """Export project pages as a clean 1:1 digital reprint PDF preserving exact geometry."""
     try:
@@ -977,6 +978,9 @@ def export_reprint_pdf(
         exported_lines = 0
         exported_runs = 0
         exported_ornaments = 0
+        parallel_pages = 0
+
+        from ._complex_layout import extract_parallel_layout, is_catchword_region
 
         for pg in pages:
             pdf_w = max(72.0, float(pg.width) * scale)
@@ -990,6 +994,24 @@ def export_reprint_pdf(
                     fill=paper_rgb_f,
                     width=0,
                 )
+
+            parallel_info = extract_parallel_layout(pg)
+            if parallel_info is not None:
+                bounds = parallel_info.get("column_bounds") or []
+                rows = parallel_info.get("aligned_rows") or []
+                if len(bounds) >= 2 and rows:
+                    y_top = min(float(r["y_top"]) for r in rows) * scale
+                    y_bot = max(float(r["y_bottom"]) for r in rows) * scale
+                    if y_bot > y_top:
+                        for c_idx in range(len(bounds) - 1):
+                            gutter_x = 0.5 * (float(bounds[c_idx][1]) + float(bounds[c_idx + 1][0])) * scale
+                            pdf_page.draw_line(
+                                pymupdf.Point(gutter_x, y_top),
+                                pymupdf.Point(gutter_x, y_bot),
+                                color=(0.68, 0.65, 0.60),
+                                width=0.5,
+                            )
+                        parallel_pages += 1
 
             for f_name, f_path, _f_obj in slot_fonts.values():
                 pdf_page.insert_font(fontname=f_name, fontfile=str(f_path))
@@ -1050,6 +1072,8 @@ def export_reprint_pdf(
 
             prepared_lines: list[dict[str, object]] = []
             for reg in sorted(pg.regions, key=lambda r: r.reading_order):
+                if exclude_catchwords and is_catchword_region(reg):
+                    continue
                 sorted_lines = sorted(reg.lines, key=lambda ln: ln.reading_order)
                 non_empty_indices = [idx for idx, ln in enumerate(sorted_lines) if ln.text.strip()]
                 if not non_empty_indices:
@@ -1362,6 +1386,7 @@ def export_reprint_pdf(
         "lines": exported_lines,
         "runs": exported_runs,
         "ornaments": exported_ornaments,
+        "parallel_pages": parallel_pages,
         "paper": paper_key,
         "subsetted_font": bool(slot_fonts),
         "fonts_embedded": len(slot_fonts) + (1 if slot_italic is not None else 0),
