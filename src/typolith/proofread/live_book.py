@@ -34,6 +34,22 @@ from typolith.proofread.clusters import (
     tokenize_words,
     word_skeleton,
 )
+from typolith.proofread.edit_journal import (
+    begin_journal_op,
+    capture_page_fingerprints,
+    find_stale_pages,
+    get_latest_line_origins,
+    list_journal_ops,
+    rollback_journal_op,
+    snapshot_line_full,
+)
+from typolith.proofread.live_book_safety import (
+    check_homograph_guard,
+    compute_rejected_words,
+    evaluate_word_rule_stats,
+    load_keep_as_is_signals,
+    make_proposal_id,
+)
 
 if TYPE_CHECKING:
     from typolith.storage.project import TypolithProject
@@ -61,6 +77,14 @@ def _pass1_cache_path(project: TypolithProject) -> Path:
 
 def _undo_path(project: TypolithProject) -> Path:
     return project.root / "models" / LIVE_RECALC_UNDO_FILENAME
+
+
+def _has_undo_available(project: TypolithProject) -> bool:
+    has_journal = any(
+        op.get("origin") != "user"
+        for op in list_journal_ops(project, limit=25, include_rolled_back=False)
+    )
+    return has_journal or _undo_path(project).is_file()
 
 
 def _font_profile_path(project: TypolithProject) -> Path:
@@ -265,6 +289,9 @@ def _extract_char_edits_nfd(src: str, dst: str) -> list[tuple[str, str, bool]]:
 
 
 def _find_optical_baseline_text(line: Any) -> str | None:
+    base = getattr(line, "baseline_ocr", None)
+    if isinstance(base, str) and base.strip():
+        return unicodedata.normalize("NFC", base)
     for hyp in getattr(line, "hypotheses", ()) or ():
         if getattr(hyp, "source", None) == "optical" and str(getattr(hyp, "text", "") or "").strip():
             return unicodedata.normalize("NFC", str(hyp.text))
@@ -442,6 +469,8 @@ def _extract_local_book_signals(
     """Extract raw whole-book correction signals purely from local project edits."""
     loaded_pages = list(pages) if pages is not None else [project.get_page(pid) for pid in project.manifest.pages]
     cache = dict(pass1_cache) if pass1_cache is not None else load_pass1_cache(project)
+    journal_origins = get_latest_line_origins(project)
+    keep_as_is = load_keep_as_is_signals(project)
 
     verified_lines = 0
     edited_lines = 0
@@ -449,6 +478,7 @@ def _extract_local_book_signals(
     repl_counts: Counter[tuple[str, str]] = Counter()
     examples_by_pair: dict[tuple[str, str], list[dict[str, str]]] = defaultdict(list)
 
+    verified_vocab: Counter[str] = Counter()
     user_confirmed_words: Counter[str] = Counter()
     book_vocab: Counter[str] = Counter()
     lm_texts: list[str] = []
@@ -468,7 +498,9 @@ def _extract_local_book_signals(
 
                 opt_text = _find_optical_baseline_text(ln)
                 is_verified = ln.status == "verified"
-                is_edited = bool(opt_text is not None and norm_cur != opt_text)
+                eff_origin = getattr(ln, "last_edit_origin", None) or journal_origins.get((page.id, ln.id))
+                is_auto_origin = eff_origin in {"live", "canon", "lexicon", "quick"}
+                is_edited = bool(opt_text is not None and norm_cur != opt_text and not is_auto_origin)
                 if is_verified:
                     verified_lines += 1
                 if is_edited:
@@ -484,6 +516,7 @@ def _extract_local_book_signals(
                             lm_texts.append(norm_cur.strip())
                     if is_verified:
                         for tok in cur_toks:
+                            verified_vocab[tok] += 1
                             user_confirmed_words[tok] += 1
                             book_vocab[tok] += 2
 
@@ -534,6 +567,8 @@ def _extract_local_book_signals(
         "unchanged_counts": unchanged_counts,
         "repl_counts": repl_counts,
         "examples_by_pair": examples_by_pair,
+        "verified_vocab": verified_vocab,
+        "keep_as_is": keep_as_is,
         "user_confirmed_words": user_confirmed_words,
         "book_vocab": book_vocab,
         "lm_texts": lm_texts,
@@ -548,6 +583,10 @@ def _finalize_signals_from_raw(raw: dict[str, Any]) -> dict[str, Any]:
     unchanged_counts: Counter[str] = raw["unchanged_counts"]
     repl_counts: Counter[tuple[str, str]] = raw["repl_counts"]
     examples_by_pair: dict[tuple[str, str], list[dict[str, str]]] = raw["examples_by_pair"]
+    verified_vocab: Counter[str] = raw.get("verified_vocab") or Counter()
+    keep_as_is: dict[str, Any] = raw.get("keep_as_is") or {}
+    dismissed_by_pair = keep_as_is.get("by_pair") or Counter()
+    dismissed_by_orig = keep_as_is.get("by_original") or Counter()
     user_confirmed_words: Counter[str] = raw["user_confirmed_words"]
     book_vocab: Counter[str] = raw["book_vocab"]
     lm_texts: list[str] = raw["lm_texts"]
@@ -565,27 +604,33 @@ def _finalize_signals_from_raw(raw: dict[str, Any]) -> dict[str, Any]:
         best_dst, best_cnt = cands[0]
         total_repl = sum(c for _d, c in cands)
         kept = int(unchanged_counts.get(src, 0))
+        dismissed_cnt = int(dismissed_by_pair.get((src, best_dst), 0))
         seen = kept + total_repl
         if seen <= 0:
             continue
         precision = best_cnt / float(seen)
+        st = evaluate_word_rule_stats(best_cnt, kept, dismissed_cnt)
         word_rules.append(
             {
                 "src": src,
                 "dst": best_dst,
                 "count": best_cnt,
                 "unchanged_count": kept,
+                "dismissed_count": dismissed_cnt,
                 "precision": round(precision, 4),
+                "wilson_lb": st["wilson_lb"],
+                "beta_lb": st["beta_lb"],
+                "is_strong": st["is_strong"],
                 "examples": examples_by_pair[(src, best_dst)],
             }
         )
-    word_rules.sort(key=lambda r: (-r["count"], -r["precision"], r["src"]))
+    word_rules.sort(key=lambda r: (-r["count"], -r["wilson_lb"], -r["precision"], r["src"]))
 
-    user_rejected_words: set[str] = {
-        r["src"]
-        for r in word_rules
-        if r["unchanged_count"] == 0 and (r["count"] >= 2 or user_confirmed_words.get(r["dst"], 0) >= 2)
-    }
+    user_rejected_words = compute_rejected_words(
+        word_rules,
+        verified_vocab=verified_vocab,
+        dismissed_by_src=dismissed_by_orig,
+    )
 
     char_confusions: list[dict[str, Any]] = []
     for (s_sub, d_sub, is_comb), cnt in char_confusion_counts.most_common():
@@ -633,6 +678,8 @@ def _finalize_signals_from_raw(raw: dict[str, Any]) -> dict[str, Any]:
         "edited_lines": raw["edited_lines"],
         "word_rules": word_rules,
         "char_confusions": char_confusions,
+        "verified_vocab": verified_vocab,
+        "keep_as_is": keep_as_is,
         "user_confirmed_words": user_confirmed_words,
         "book_vocab": book_vocab,
         "user_rejected_words": user_rejected_words,
@@ -964,6 +1011,9 @@ def preview_live_book_recalc(
     word_rules: list[dict[str, Any]] = sig["word_rules"]
     char_confusions: list[dict[str, Any]] = sig["char_confusions"]
     confirmed: Counter[str] = sig["user_confirmed_words"]
+    verified_vocab: Counter[str] = sig.get("verified_vocab") or Counter()
+    keep_as_is: dict[str, Any] = sig.get("keep_as_is") or {}
+    dismissed_keys: set[tuple[str, str, str, str]] = keep_as_is.get("dismissed_keys") or set()
     book_vocab: Counter[str] = sig["book_vocab"]
     rejected: set[str] = sig["user_rejected_words"]
     live_lm: CharNgramLM | None = sig["live_lm"]
@@ -974,15 +1024,20 @@ def preview_live_book_recalc(
         r["src"]: r
         for r in word_rules
         if (
-            r["count"] >= 2
-            and r["precision"] >= 0.85
-            and (r["unchanged_count"] == 0 or (r["count"] >= 3 and r["precision"] >= 0.90))
+            bool(r.get("is_strong"))
+            or (
+                r["count"] >= 2
+                and r["unchanged_count"] == 0
+                and r.get("dismissed_count", 0) == 0
+                and float(r.get("beta_lb", 0.0)) >= 0.40
+                and r["precision"] >= 0.85
+            )
         )
     }
     single_word_rules = {
         r["src"]: r
         for r in word_rules
-        if r["count"] == 1 and r["unchanged_count"] == 0
+        if r["count"] == 1 and r["unchanged_count"] == 0 and r.get("dismissed_count", 0) == 0
     }
     confusion_pair_map: dict[tuple[str, str], dict[str, Any]] = {
         (c["src"], c["dst"]): c for c in char_confusions
@@ -1024,10 +1079,11 @@ def preview_live_book_recalc(
                         if chosen_rule is not None:
                             repl = str(chosen_rule["dst"])
                             if _is_clean_candidate(repl, tok, book_cyr):
+                                w_lb = float(chosen_rule.get("wilson_lb", 0.0))
                                 conf_score = min(
-                                    0.99,
-                                    0.86
-                                    + 0.03 * min(3, int(chosen_rule["count"]))
+                                    0.98,
+                                    0.76
+                                    + 0.22 * w_lb
                                     + (0.04 if repl in tok_alts else 0.0),
                                 )
                                 best_prop = {
@@ -1177,6 +1233,16 @@ def preview_live_book_recalc(
                         continue
 
                     repl = str(best_prop["replacement"])
+                    if (page.id, ln.id, tok, repl) in dismissed_keys:
+                        continue
+                    blocked, _guard_reason = check_homograph_guard(
+                        tok,
+                        repl,
+                        verified_vocab=verified_vocab,
+                        context_verified=False,
+                    )
+                    if blocked:
+                        continue
                     line_after = unicodedata.normalize("NFC", norm_text[:start] + repl + norm_text[end:])
                     if line_after == norm_text:
                         continue
@@ -1185,7 +1251,7 @@ def preview_live_book_recalc(
                     )
                     q_pid = quote(page.id, safe="")
                     q_lid = quote(ln.id, safe="")
-                    prop_id = f"{page.id}::{ln.id}::{start}:{end}"
+                    prop_id = make_proposal_id(page.id, ln.id, start, end, tok, repl, norm_text)
                     proposals.append(
                         {
                             "proposal_id": prop_id,
@@ -1240,13 +1306,16 @@ def preview_live_book_recalc(
             "proposals_count": len(proposals),
             "affected_pages": affected_pages,
             "affected_lines": affected_lines,
-            "undo_available": _undo_path(project).is_file(),
+            "undo_available": _has_undo_available(project),
             "attached_profile": sig.get("attached_profile"),
             "by_tier": by_tier,
         },
         "word_rules": word_rules[:30],
         "char_confusions": char_confusions[:20],
         "truncated_proposals": max(0, len(proposals) - len(shown)),
+        "page_fingerprints": capture_page_fingerprints(
+            project, sorted({str(p["page_id"]) for p in shown})
+        ),
         "proposals": shown,
     }
 
@@ -1307,189 +1376,225 @@ def apply_live_book_recalc(
     proposal_ids: list[str] | None = None,
     min_confidence: float = 0.72,
     normalize_utn41_flag: bool = True,
+    expected_fingerprints: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Apply selected live recalculation proposals atomically with 1-click rollback support."""
+    """Apply selected live recalculation proposals atomically with multi-level journal rollback."""
     from typolith.storage.project import _shift_spans_after_replace
 
     t0 = time.perf_counter()
-    preview = preview_live_book_recalc(
-        project,
-        min_confidence=min_confidence,
-        max_proposals=2000,
-    )
-    all_props = preview["proposals"]
-    if proposal_ids is not None:
-        wanted = set(proposal_ids)
-        chosen = [p for p in all_props if p["proposal_id"] in wanted]
-    else:
-        chosen = [p for p in all_props if float(p["confidence"]) >= float(min_confidence)]
+    with project._lock:
+        if expected_fingerprints is not None:
+            stale = find_stale_pages(project, expected_fingerprints)
+            if stale:
+                raise ValueError(f"stale_pages: {', '.join(stale)}")
 
-    if not chosen:
+        preview = preview_live_book_recalc(
+            project,
+            min_confidence=min_confidence,
+            max_proposals=2000,
+        )
+        all_props = preview["proposals"]
+        if proposal_ids is not None:
+            wanted = set(proposal_ids)
+            chosen = [p for p in all_props if p["proposal_id"] in wanted]
+        else:
+            chosen = [p for p in all_props if float(p["confidence"]) >= float(min_confidence)]
+
+        if not chosen:
+            return {
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "op_id": None,
+                "applied_proposals": 0,
+                "pages_changed": 0,
+                "lines_changed": 0,
+                "skipped_verified": 0,
+                "undo_available": _has_undo_available(project),
+                "stats": project.index.get_stats(),
+            }
+
+        by_page_line: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
+        for p in chosen:
+            by_page_line[str(p["page_id"])][str(p["line_id"])].append(p)
+
+        journal_entries: list[dict[str, Any]] = []
+        dirty_pages: list[Any] = []
+        lines_changed = 0
+        applied_proposals = 0
+        skipped_verified = 0
+
+        for pid, line_map in by_page_line.items():
+            page = project.get_page(pid)
+            page_dirty = False
+            for reg in page.regions:
+                for ln in reg.lines:
+                    props = line_map.get(ln.id)
+                    if not props:
+                        continue
+                    if ln.status == "verified":
+                        skipped_verified += len(props)
+                        continue
+                    norm_text = unicodedata.normalize("NFC", ln.text or "")
+                    # Sort descending by start and filter overlapping edits
+                    props_desc = sorted(props, key=lambda item: (int(item["start"]), int(item["end"])), reverse=True)
+                    non_overlapping: list[dict[str, Any]] = []
+                    last_start = len(norm_text) + 1
+                    for item in props_desc:
+                        s_off = int(item["start"])
+                        e_off = int(item["end"])
+                        if e_off > last_start or s_off < 0 or e_off > len(norm_text):
+                            continue
+                        if norm_text[s_off:e_off] != str(item["original"]):
+                            continue
+                        non_overlapping.append(item)
+                        last_start = s_off
+
+                    if not non_overlapping:
+                        continue
+
+                    buf = norm_text
+                    cur_styles = list(ln.styles)
+                    cur_reviews = list(ln.review_spans)
+                    new_edits: list[LexicalEdit] = list(ln.lexical_edits)
+                    for item in non_overlapping:
+                        s_off = int(item["start"])
+                        e_off = int(item["end"])
+                        raw_repl = str(item["replacement"])
+                        repl = (
+                            normalize_utn41(raw_repl, compose_nfc=True)
+                            if normalize_utn41_flag
+                            else unicodedata.normalize("NFC", raw_repl)
+                        )
+                        buf = buf[:s_off] + repl + buf[e_off:]
+                        cur_styles, cur_reviews = _shift_spans_after_replace(
+                            cur_styles,
+                            cur_reviews,
+                            start=s_off,
+                            end=e_off,
+                            replacement_len=len(repl),
+                            drop_span_idx=-1,
+                        )
+                        new_edits.append(
+                            LexicalEdit(
+                                offset=s_off,
+                                length=max(1, len(repl)),
+                                original=str(item["original"]),
+                                replacement=repl,
+                                source="doc_prior",
+                                visual_delta=float(item.get("score_gain", 0.0)),
+                                score_gain=float(item.get("score_gain", 0.0)),
+                            )
+                        )
+                        applied_proposals += 1
+
+                    after_text = unicodedata.normalize("NFC", buf)
+                    journal_entries.append(snapshot_line_full(page.id, ln, after_text=after_text))
+                    if ln.baseline_ocr is None:
+                        ln.baseline_ocr = _find_optical_baseline_text(ln) or norm_text
+                    ln.text = after_text
+                    ln.last_edit_origin = "live"
+                    ln.styles = cur_styles
+                    ln.review_spans = cur_reviews
+                    ln.lexical_edits = new_edits
+                    page_dirty = True
+                    lines_changed += 1
+
+            if page_dirty:
+                dirty_pages.append(page)
+
+        op_id: str | None = None
+        if journal_entries:
+            op_id = begin_journal_op(
+                project,
+                origin="live",
+                entries=journal_entries,
+                label="live_recalc",
+            )
+            for page in dirty_pages:
+                project.save_page(page)
+
         return {
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-            "applied_proposals": 0,
-            "pages_changed": 0,
-            "lines_changed": 0,
-            "skipped_verified": 0,
-            "undo_available": _undo_path(project).is_file(),
+            "op_id": op_id,
+            "applied_proposals": applied_proposals,
+            "pages_changed": len(dirty_pages),
+            "lines_changed": lines_changed,
+            "skipped_verified": skipped_verified,
+            "undo_available": _has_undo_available(project),
             "stats": project.index.get_stats(),
         }
 
-    by_page_line: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
-    for p in chosen:
-        by_page_line[str(p["page_id"])][str(p["line_id"])].append(p)
 
-    undo_entries: list[dict[str, Any]] = []
-    pages_changed = 0
-    lines_changed = 0
-    applied_proposals = 0
-    skipped_verified = 0
+def rollback_live_book_recalc(
+    project: TypolithProject,
+    *,
+    op_id: str | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Restore pre-edit line snapshots via multi-level edit journal or legacy undo file."""
+    active_ops = [
+        op
+        for op in list_journal_ops(project, limit=50, include_rolled_back=False)
+        if op.get("origin") != "user"
+    ]
+    if op_id is not None or active_ops:
+        res = rollback_journal_op(project, op_id=op_id, force=force)
+        undo_avail = bool(res["undo_available"]) or _undo_path(project).is_file()
+        return {
+            "op_id": res["op_id"],
+            "origin": res["origin"],
+            "pages_restored": len(res["pages_restored"]),
+            "restored_page_ids": res["pages_restored"],
+            "lines_restored": res["lines_restored"],
+            "skipped_modified": res["skipped_modified"],
+            "undo_available": undo_avail,
+            "stats": res["stats"],
+        }
 
-    for pid, line_map in by_page_line.items():
-        page = project.get_page(pid)
-        page_dirty = False
-        for reg in page.regions:
-            for ln in reg.lines:
-                props = line_map.get(ln.id)
-                if not props:
-                    continue
-                if ln.status == "verified":
-                    skipped_verified += len(props)
-                    continue
-                norm_text = unicodedata.normalize("NFC", ln.text or "")
-                # Sort descending by start and filter overlapping edits
-                props_desc = sorted(props, key=lambda item: (int(item["start"]), int(item["end"])), reverse=True)
-                non_overlapping: list[dict[str, Any]] = []
-                last_start = len(norm_text) + 1
-                for item in props_desc:
-                    s_off = int(item["start"])
-                    e_off = int(item["end"])
-                    if e_off > last_start or s_off < 0 or e_off > len(norm_text):
+    with project._lock:
+        upath = _undo_path(project)
+        if not upath.is_file():
+            raise FileNotFoundError("No live recalculation snapshot available to roll back")
+        raw = json.loads(upath.read_text(encoding="utf-8"))
+        entries = raw.get("lines") or []
+        by_page: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+        for ent in entries:
+            by_page[str(ent["page_id"])][str(ent["line_id"])] = ent
+
+        pages_restored = 0
+        lines_restored = 0
+        for pid, line_map in by_page.items():
+            if pid not in set(project.manifest.pages):
+                continue
+            page = project.get_page(pid)
+            dirty = False
+            for reg in page.regions:
+                for ln in reg.lines:
+                    snap = line_map.get(ln.id)
+                    if snap is None:
                         continue
-                    if norm_text[s_off:e_off] != str(item["original"]):
-                        continue
-                    non_overlapping.append(item)
-                    last_start = s_off
+                    ln.text = unicodedata.normalize("NFC", str(snap.get("text") or ""))
+                    ln.status = snap.get("status", ln.status)
+                    ln.conf = snap.get("conf", ln.conf)
+                    ln.styles = [ColorSpan.model_validate(s) for s in (snap.get("styles") or [])]
+                    ln.review_spans = [ReviewSpan.model_validate(r) for r in (snap.get("review_spans") or [])]
+                    ln.lexical_edits = [LexicalEdit.model_validate(le) for le in (snap.get("lexical_edits") or [])]
+                    ln.hypotheses = [Hypothesis.model_validate(h) for h in (snap.get("hypotheses") or [])]
+                    dirty = True
+                    lines_restored += 1
+            if dirty:
+                project.save_page(page)
+                pages_restored += 1
 
-                if not non_overlapping:
-                    continue
+        if upath.is_file():
+            upath.unlink()
 
-                undo_entries.append(snapshot_line_for_undo(page.id, ln))
-                if not any(h.source == "optical" for h in ln.hypotheses):
-                    ln.hypotheses.append(
-                        Hypothesis(
-                            source="optical",
-                            text=norm_text,
-                            conf=ln.conf,
-                            model_id=None,
-                        )
-                    )
-
-                buf = norm_text
-                cur_styles = list(ln.styles)
-                cur_reviews = list(ln.review_spans)
-                new_edits: list[LexicalEdit] = list(ln.lexical_edits)
-                for item in non_overlapping:
-                    s_off = int(item["start"])
-                    e_off = int(item["end"])
-                    raw_repl = str(item["replacement"])
-                    repl = (
-                        normalize_utn41(raw_repl, compose_nfc=True)
-                        if normalize_utn41_flag
-                        else unicodedata.normalize("NFC", raw_repl)
-                    )
-                    buf = buf[:s_off] + repl + buf[e_off:]
-                    cur_styles, cur_reviews = _shift_spans_after_replace(
-                        cur_styles,
-                        cur_reviews,
-                        start=s_off,
-                        end=e_off,
-                        replacement_len=len(repl),
-                        drop_span_idx=-1,
-                    )
-                    new_edits.append(
-                        LexicalEdit(
-                            offset=s_off,
-                            length=max(1, len(repl)),
-                            original=str(item["original"]),
-                            replacement=repl,
-                            source="doc_prior",
-                            visual_delta=float(item.get("score_gain", 0.0)),
-                            score_gain=float(item.get("score_gain", 0.0)),
-                        )
-                    )
-                    applied_proposals += 1
-
-                ln.text = unicodedata.normalize("NFC", buf)
-                ln.styles = cur_styles
-                ln.review_spans = cur_reviews
-                ln.lexical_edits = new_edits
-                page_dirty = True
-                lines_changed += 1
-
-        if page_dirty:
-            project.save_page(page)
-            pages_changed += 1
-
-    if undo_entries:
-        write_live_undo_snapshot(project, undo_entries, source="live_recalc")
-
-    return {
-        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-        "applied_proposals": applied_proposals,
-        "pages_changed": pages_changed,
-        "lines_changed": lines_changed,
-        "skipped_verified": skipped_verified,
-        "undo_available": _undo_path(project).is_file(),
-        "stats": project.index.get_stats(),
-    }
-
-
-def rollback_live_book_recalc(project: TypolithProject) -> dict[str, Any]:
-    """Restore exact pre-edit line snapshots from the last live recalculation or canonical fix."""
-    upath = _undo_path(project)
-    if not upath.is_file():
-        raise FileNotFoundError("No live recalculation snapshot available to roll back")
-    raw = json.loads(upath.read_text(encoding="utf-8"))
-    entries = raw.get("lines") or []
-    by_page: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
-    for ent in entries:
-        by_page[str(ent["page_id"])][str(ent["line_id"])] = ent
-
-    pages_restored = 0
-    lines_restored = 0
-    for pid, line_map in by_page.items():
-        if pid not in set(project.manifest.pages):
-            continue
-        page = project.get_page(pid)
-        dirty = False
-        for reg in page.regions:
-            for ln in reg.lines:
-                snap = line_map.get(ln.id)
-                if snap is None:
-                    continue
-                ln.text = unicodedata.normalize("NFC", str(snap.get("text") or ""))
-                ln.status = snap.get("status", ln.status)
-                ln.conf = snap.get("conf", ln.conf)
-                ln.styles = [ColorSpan.model_validate(s) for s in (snap.get("styles") or [])]
-                ln.review_spans = [ReviewSpan.model_validate(r) for r in (snap.get("review_spans") or [])]
-                ln.lexical_edits = [LexicalEdit.model_validate(le) for le in (snap.get("lexical_edits") or [])]
-                ln.hypotheses = [Hypothesis.model_validate(h) for h in (snap.get("hypotheses") or [])]
-                dirty = True
-                lines_restored += 1
-        if dirty:
-            project.save_page(page)
-            pages_restored += 1
-
-    if upath.is_file():
-        upath.unlink()
-
-    return {
-        "pages_restored": pages_restored,
-        "lines_restored": lines_restored,
-        "undo_available": False,
-        "stats": project.index.get_stats(),
-    }
+        return {
+            "pages_restored": pages_restored,
+            "lines_restored": lines_restored,
+            "skipped_modified": [],
+            "undo_available": False,
+            "stats": project.index.get_stats(),
+        }
 
 
 def find_book_anomalies(

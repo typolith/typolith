@@ -27,6 +27,7 @@ from PIL import Image, ImageDraw, ImageSequence
 
 from typolith.ir.models import (
     ColorSpan,
+    EditOrigin,
     Hypothesis,
     LineStatus,
     Page,
@@ -1957,13 +1958,41 @@ class TypolithProject:
         status: LineStatus | None = None,
         styles: list[ColorSpan] | None = None,
         review_spans: list[ReviewSpan] | None = None,
+        origin: EditOrigin | None = "user",
     ):
         page = self.get_page(page_id)
         for region in page.regions:
             for line in region.lines:
                 if line.id == line_id:
                     if text is not None:
-                        line.text = unicodedata.normalize("NFC", text)
+                        norm_new = unicodedata.normalize("NFC", text)
+                        norm_old = unicodedata.normalize("NFC", line.text or "")
+                        if norm_new != norm_old:
+                            if line.baseline_ocr is None:
+                                opt_hyp = next(
+                                    (
+                                        unicodedata.normalize("NFC", h.text)
+                                        for h in line.hypotheses
+                                        if h.source == "optical" and str(h.text or "").strip()
+                                    ),
+                                    None,
+                                )
+                                if opt_hyp is not None:
+                                    line.baseline_ocr = opt_hyp
+                                elif norm_old.strip():
+                                    line.baseline_ocr = norm_old
+                            if origin == "user":
+                                from typolith.proofread.edit_journal import record_user_line_edit
+
+                                record_user_line_edit(
+                                    self,
+                                    page_id=page_id,
+                                    ln_before=line,
+                                    after_text=norm_new,
+                                )
+                            if origin is not None:
+                                line.last_edit_origin = origin
+                        line.text = norm_new
                     if status is not None:
                         line.status = status
                     if styles is not None:
@@ -5128,6 +5157,8 @@ class TypolithProject:
                     matched += 1
                     page_dirty = True
 
+                    if ln.baseline_ocr is None and ln.text.strip():
+                        ln.baseline_ocr = unicodedata.normalize("NFC", ln.text)
                     if source == "vlm" and ln.text.strip() and not any(
                         h.source == "optical" for h in ln.hypotheses
                     ):

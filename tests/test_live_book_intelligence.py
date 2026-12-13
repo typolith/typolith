@@ -144,15 +144,15 @@ def test_live_recalc_three_tiers_verified_protection_spans_and_rollback(tmp_path
     proj = _make_project(tmp_path, n_pages=3)
 
     # Page 1: User edits (1 verified + 2 unverified edits) teaching:
-    # - word rule: миръ -> міръ (2x -> strong_word_rule)
-    # - font confusion: п -> т (2x across благословенъ / святая)
+    # - word rule: славо -> слово (2x -> strong_word_rule)
+    # - font confusion: п -> т (2x across святая)
     # - book vocab & confirmed words: молитва, святъ, благодать
     _set_page_lines(
         proj,
         "p0001",
         [
-            _line("l1", "міръ и молитва", optical="миръ и молитва", status="ok", order=0),
-            _line("l2", "міръ всемъ людямъ", optical="миръ всемъ людямъ", status="ok", order=1),
+            _line("l1", "слово и молитва", optical="славо и молитва", status="ok", order=0),
+            _line("l2", "слово всемъ людямъ", optical="славо всемъ людямъ", status="ok", order=1),
             _line("l3", "святъ святая", optical="свяпъ свяпая", status="verified", conf=0.96, order=2),
             _line("l4", "святая молитва въ домѣ", optical="святая молитва въ домѣ", status="verified", conf=0.96, order=3),
             _line("l5", "святая молитва отцевъ", optical="святая молитва отцевъ", status="verified", conf=0.96, order=4),
@@ -161,17 +161,17 @@ def test_live_recalc_three_tiers_verified_protection_spans_and_rollback(tmp_path
     )
 
     # Page 2: Unverified targets for all 3 tiers + a verified line that must NEVER be touched
-    l2_styles = [ColorSpan(offset=5, length=6, color="rubric")]
-    l2_reviews = [ReviewSpan(offset=0, length=4, reason="low_conf", candidates=["миръ", "тіръ"])]
+    l2_styles = [ColorSpan(offset=6, length=5, color="rubric")]
+    l2_reviews = [ReviewSpan(offset=0, length=5, reason="low_conf", candidates=["славо", "тіръ"])]
     _set_page_lines(
         proj,
         "p0002",
         [
-            # Tier 1 target: "миръ" -> "міръ" (also checks ColorSpan at offset=5 shifts safely)
+            # Tier 1 target: "славо" -> "слово" (also checks ColorSpan at offset=6 shifts safely)
             _line(
                 "l1",
-                "миръ слава",
-                optical="миръ слава",
+                "славо слава",
+                optical="славо слава",
                 status="low_conf",
                 conf=0.78,
                 order=0,
@@ -183,7 +183,7 @@ def test_live_recalc_three_tiers_verified_protection_spans_and_rollback(tmp_path
             # Tier 3 target: systematic п->т confusion turns "свяпая" into confirmed "святая" (no Pass-1 candidate!)
             _line("l3", "чистая свяпая книга", optical="чистая свяпая книга", status="ok", conf=0.80, order=2),
             # Protected verified line (manually entered without optical baseline): must NEVER be touched
-            _line("l4", "миръ неприкосновенъ", optical=None, status="verified", conf=0.99, order=3),
+            _line("l4", "чистая неприкосновенъ", optical=None, status="verified", conf=0.99, order=3),
             # Anti-hallucination guard: Pass-1 Latin homoglyph candidate "cлoвo" or digit mix "сло1во" must be rejected
             _line("l5", "доброе слово здесь", optical="доброе слово здесь", status="disagree", conf=0.70, order=4),
         ],
@@ -205,9 +205,9 @@ def test_live_recalc_three_tiers_verified_protection_spans_and_rollback(tmp_path
     assert by_tier["font_confusion_lexicon"] >= 1
 
     prop_targets = {(p["page_id"], p["line_id"], p["original"]): p for p in preview["proposals"]}
-    assert ("p0002", "l1", "миръ") in prop_targets
-    assert prop_targets[("p0002", "l1", "миръ")]["tier"] == "user_word_rule"
-    assert prop_targets[("p0002", "l1", "миръ")]["replacement"] == "міръ"
+    assert ("p0002", "l1", "славо") in prop_targets
+    assert prop_targets[("p0002", "l1", "славо")]["tier"] == "user_word_rule"
+    assert prop_targets[("p0002", "l1", "славо")]["replacement"] == "слово"
 
     assert ("p0002", "l2", "молишва") in prop_targets
     assert prop_targets[("p0002", "l2", "молишва")]["tier"] == "lattice_rescore"
@@ -223,17 +223,20 @@ def test_live_recalc_three_tiers_verified_protection_spans_and_rollback(tmp_path
 
     # Apply all 3 proposals atomically
     apply_res = apply_live_book_recalc(proj, min_confidence=0.70)
+    assert apply_res["op_id"]
     assert apply_res["applied_proposals"] == 3
     assert apply_res["lines_changed"] == 3
     assert apply_res["undo_available"] is True
 
     pg2_after = proj.get_page("p0002")
     lines_after = {ln.id: ln for ln in pg2_after.regions[0].lines}
-    assert lines_after["l1"].text == "міръ слава"
-    assert lines_after["l1"].styles[0].offset == 5  # same length (4 -> 4)
+    assert lines_after["l1"].text == "слово слава"
+    assert lines_after["l1"].last_edit_origin == "live"
+    assert lines_after["l1"].baseline_ocr == "славо слава"
+    assert lines_after["l1"].styles[0].offset == 6  # same length (5 -> 5)
     assert lines_after["l2"].text == "чистая молитва въ храмѣ"
     assert lines_after["l3"].text == "чистая святая книга"
-    assert lines_after["l4"].text == "миръ неприкосновенъ"
+    assert lines_after["l4"].text == "чистая неприкосновенъ"
     assert any(le.source == "doc_prior" for le in lines_after["l1"].lexical_edits)
 
     # Exact 1-click rollback restores pre-apply lines
@@ -242,7 +245,7 @@ def test_live_recalc_three_tiers_verified_protection_spans_and_rollback(tmp_path
     assert rb["undo_available"] is False
     pg2_restored = proj.get_page("p0002")
     lines_restored = {ln.id: ln for ln in pg2_restored.regions[0].lines}
-    assert lines_restored["l1"].text == "миръ слава"
+    assert lines_restored["l1"].text == "славо слава"
     assert lines_restored["l2"].text == "чистая молишва въ храмѣ"
     assert lines_restored["l3"].text == "чистая свяпая книга"
 
@@ -638,4 +641,121 @@ def test_cross_book_typography_profile_transfer_and_veto(tmp_path: Path) -> None
 
     bad_att = client2.post("/api/project/live-intelligence/profile/attach", json={"word_rules": []})
     assert bad_att.status_code == 400
+
+
+def test_live_safety_guards_dismiss_stale_journal_and_origin_isolation(tmp_path: Path) -> None:
+    proj = _make_project(tmp_path / "safety_full", n_pages=3)
+    _set_page_lines(
+        proj,
+        "p0001",
+        [
+            _line("l1", "міръ и благодать", optical="миръ и благодапь", status="ok", conf=0.90, order=0),
+            _line("l2", "міръ людямъ и благодать", optical="миръ людямъ и благодапь", status="ok", conf=0.90, order=1),
+            _line("l3", "міръ намъ и ѣсть", optical="миръ намъ и есть", status="ok", conf=0.90, order=2),
+            _line("l4", "міръ всемъ и ѣсть", optical="миръ всемъ и есть", status="ok", conf=0.90, order=3),
+            _line("l5", "добрая пѣснь здѣсь", optical="добрая пѣснь здѣсь", status="verified", conf=0.96, order=4),
+        ],
+    )
+    _set_page_lines(
+        proj,
+        "p0002",
+        [
+            _line("l1", "миръ есть благо", optical="миръ есть благо", status="low_conf", conf=0.74, order=0),
+            _line("l2", "чистая благодапь два", optical="чистая благодапь два", status="low_conf", conf=0.74, order=1),
+            _line("l3", "чистая благодапь три", optical="чистая благодапь три", status="low_conf", conf=0.74, order=2),
+            _line("l4", "пѣснь древняя", optical="пѣснь древняя", status="ok", conf=0.80, order=3),
+        ],
+    )
+    _set_page_lines(
+        proj,
+        "p0003",
+        [
+            _line("l1", "чистая благодапь четыре", optical=None, status="low_conf", conf=0.74, order=0),
+        ],
+    )
+
+    client = TestClient(create_app(project_dir=proj.root))
+    prev = client.post("/api/project/live-intelligence/preview", json={"min_confidence": 0.70})
+    assert prev.status_code == 200
+    pdata = prev.json()
+    props = pdata["proposals"]
+    pairs = {(p["original"], p["replacement"]) for p in props}
+
+    assert ("миръ", "міръ") not in pairs
+    assert ("есть", "ѣсть") not in pairs
+    assert ("благодапь", "благодать") in pairs
+    assert all(p["original"] != "пѣснь" for p in props)
+
+    target_p2_l2 = next(p for p in props if p["page_id"] == "p0002" and p["line_id"] == "l2")
+    dism = client.post(
+        "/api/project/live-intelligence/dismiss",
+        json={
+            "page_id": target_p2_l2["page_id"],
+            "line_id": target_p2_l2["line_id"],
+            "original": target_p2_l2["original"],
+            "replacement": target_p2_l2["replacement"],
+        },
+    )
+    assert dism.status_code == 200
+    dismant = dism.json()
+    assert dismant["recorded"] is True
+
+    prev2 = client.post("/api/project/live-intelligence/preview", json={"min_confidence": 0.70})
+    assert prev2.status_code == 200
+    props2 = prev2.json()["proposals"]
+    assert all(not (p["page_id"] == "p0002" and p["line_id"] == "l2") for p in props2)
+
+    fps = prev2.json()["page_fingerprints"]
+    pg_mut = proj.get_page("p0002")
+    pg_mut.regions[0].lines[2].text = "чистая благодапь изменена"
+    proj.save_page(pg_mut)
+
+    stale_res = client.post(
+        "/api/project/live-intelligence/apply",
+        json={"min_confidence": 0.70, "expected_fingerprints": fps},
+    )
+    assert stale_res.status_code == 409
+
+    # Restore p0002 l3 via direct save and preview again cleanly
+    pg_mut.regions[0].lines[2].text = "чистая благодапь три"
+    proj.save_page(pg_mut)
+    prev3 = client.post("/api/project/live-intelligence/preview", json={"min_confidence": 0.70}).json()
+    fps3 = prev3["page_fingerprints"]
+
+    ap = client.post(
+        "/api/project/live-intelligence/apply",
+        json={"min_confidence": 0.70, "expected_fingerprints": fps3},
+    )
+    assert ap.status_code == 200
+    ap_data = ap.json()
+    assert ap_data["applied_proposals"] == 2
+    assert ap_data["op_id"]
+
+    # Strict source=user isolation & no Hypothesis(source="optical") fabrication on p0003 l1
+    pg3_after = proj.get_page("p0003")
+    p3_ln = pg3_after.regions[0].lines[0]
+    assert p3_ln.text == "чистая благодать четыре"
+    assert p3_ln.last_edit_origin == "live"
+    assert p3_ln.baseline_ocr == "чистая благодапь четыре"
+    assert not any(h.source == "optical" for h in p3_ln.hypotheses)
+
+    sig = extract_book_correction_signals(proj)
+    assert sig["edited_lines"] == 4
+    prof = export_typography_profile(proj)
+    assert prof["edited_lines"] == 4
+
+    # Edit p0002 l3 manually after batch apply -> rollback skips it and restores p0003 l1
+    proj.update_line("p0002", "l3", text="ручная правка строки")
+    rb = client.post("/api/project/live-intelligence/rollback", json={"op_id": ap_data["op_id"]})
+    assert rb.status_code == 200
+    rb_data = rb.json()
+    assert rb_data["lines_restored"] == 1
+    assert any(s["page_id"] == "p0002" and s["line_id"] == "l3" for s in rb_data["skipped_modified"])
+    assert proj.get_page("p0003").regions[0].lines[0].text == "чистая благодапь четыре"
+    assert proj.get_page("p0002").regions[0].lines[2].text == "ручная правка строки"
+
+    hist = client.get("/api/project/live-intelligence/history")
+    assert hist.status_code == 200
+    ops = hist.json()["ops"]
+    assert any(o["op_id"] == ap_data["op_id"] and o["rolled_back"] is True for o in ops)
 

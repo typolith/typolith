@@ -12,7 +12,7 @@ import time
 import unicodedata
 import zipfile
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import httpx
 from PIL import Image
@@ -91,6 +91,7 @@ from typolith.proofread.factory import (
     build_book_quality_passport,
     render_quality_audit_html,
 )
+from typolith.proofread.edit_journal import list_journal_ops
 from typolith.proofread.flywheel import export_hard_corrections_dataset
 from typolith.proofread.live_book import (
     apply_live_book_recalc,
@@ -102,6 +103,7 @@ from typolith.proofread.live_book import (
     preview_live_book_recalc,
     rollback_live_book_recalc,
 )
+from typolith.proofread.live_book_safety import record_keep_as_is
 from typolith.storage.packs import (
     PackError,
     export_installed_model_as_pack,
@@ -483,6 +485,20 @@ class LiveRecalcApplyRequest(BaseModel):
     proposal_ids: list[str] | None = None
     min_confidence: float = Field(default=0.72, ge=0.0, le=1.0)
     normalize_utn41: bool = True
+    expected_fingerprints: dict[str, dict[str, Any]] | None = None
+
+
+class LiveRollbackRequest(BaseModel):
+    op_id: str | None = None
+    force: bool = False
+
+
+class LiveDismissRequest(BaseModel):
+    page_id: str
+    line_id: str
+    original: str
+    replacement: str
+    reason: str = "user_keep"
 
 
 class CanonicalCheckRequest(BaseModel):
@@ -1731,19 +1747,45 @@ def create_app(
                 proposal_ids=req.proposal_ids,
                 min_confidence=req.min_confidence,
                 normalize_utn41_flag=req.normalize_utn41,
+                expected_fingerprints=req.expected_fingerprints,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+            msg = _exc_message(exc)
+            code = 409 if msg.startswith("stale_pages:") else 400
+            raise HTTPException(status_code=code, detail=msg) from exc
 
     @app.post("/api/project/live-intelligence/rollback")
-    def live_intelligence_rollback_endpoint() -> dict:
+    def live_intelligence_rollback_endpoint(body: LiveRollbackRequest | None = None) -> dict:
         proj = _project()
+        req = body or LiveRollbackRequest()
         try:
-            return rollback_live_book_recalc(proj)
-        except FileNotFoundError as exc:
+            return rollback_live_book_recalc(proj, op_id=req.op_id, force=req.force)
+        except (FileNotFoundError, KeyError) as exc:
             raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+
+    @app.get("/api/project/live-intelligence/history")
+    def live_intelligence_history_endpoint(
+        limit: int = Query(default=50, ge=1, le=200),
+        include_rolled_back: bool = Query(default=True),
+    ) -> dict:
+        proj = _project()
+        return {"ops": list_journal_ops(proj, limit=limit, include_rolled_back=include_rolled_back)}
+
+    @app.post("/api/project/live-intelligence/dismiss")
+    def live_intelligence_dismiss_endpoint(body: LiveDismissRequest) -> dict:
+        proj = _project()
+        return record_keep_as_is(
+            proj,
+            page_id=body.page_id,
+            line_id=body.line_id,
+            original=body.original,
+            replacement=body.replacement,
+            reason=body.reason,
+        )
 
     @app.get("/api/project/live-intelligence/anomalies")
     def live_intelligence_anomalies_endpoint(
