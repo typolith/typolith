@@ -419,21 +419,41 @@ def compute_structural_penalty(
             seen_marks.clear()
             has_base = not (cat.startswith("Z") or cat.startswith("P") or cat.startswith("C"))
 
-    # Flag multiple combining titlo marks (\u0483) within the same word (including combining marks)
+    # Flag multiple combining titlo marks (\u0483) per word unless they sit in spaced scriptio continua.
     word_chars: list[str] = []
+
+    def _titlo_excess(chars: list[str]) -> int:
+        nfd_w = unicodedata.normalize("NFD", "".join(chars))
+        titlo_positions: list[int] = []
+        base_idx = -1
+        for wch in nfd_w:
+            if unicodedata.combining(wch) == 0 and unicodedata.category(wch).startswith("L"):
+                base_idx += 1
+            elif wch == "\u0483" and base_idx >= 0:
+                titlo_positions.append(base_idx)
+        titlo_cnt = len(titlo_positions)
+        if titlo_cnt <= 1:
+            return 0
+        base_len = base_idx + 1
+        min_gap_ok = all((b - a) >= 2 for a, b in zip(titlo_positions, titlo_positions[1:]))
+        if base_len >= 12 and min_gap_ok:
+            max_titlos = max(2, base_len // 7)
+            return max(0, titlo_cnt - max_titlos)
+        return titlo_cnt - 1
+
     for ch in text:
         cat = unicodedata.category(ch)
         if cat.startswith("L") or cat == "Mn":
             word_chars.append(ch)
         elif word_chars:
-            titlo_cnt = unicodedata.normalize("NFD", "".join(word_chars)).count("\u0483")
-            if titlo_cnt > 1:
-                penalty += bad_diacritic_weight * float(titlo_cnt - 1)
+            excess = _titlo_excess(word_chars)
+            if excess > 0:
+                penalty += bad_diacritic_weight * float(excess)
             word_chars.clear()
     if word_chars:
-        titlo_cnt = unicodedata.normalize("NFD", "".join(word_chars)).count("\u0483")
-        if titlo_cnt > 1:
-            penalty += bad_diacritic_weight * float(titlo_cnt - 1)
+        excess = _titlo_excess(word_chars)
+        if excess > 0:
+            penalty += bad_diacritic_weight * float(excess)
 
     return float(penalty)
 

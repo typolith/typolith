@@ -88,8 +88,13 @@ PRIOR_WEIGHTS_A = np.array([0.24, 0.24, 0.20, 0.16, 0.10, 0.06], dtype=np.float6
 PRIOR_WEIGHTS_B = np.array([0.22, 0.16, 0.24, 0.14, 0.12, 0.12], dtype=np.float64)
 
 
+def _norm_unicode(text: str, normalize_unicode: str = "NFC") -> str:
+    mode = normalize_unicode if normalize_unicode in ("NFC", "NFD") else "NFC"
+    return unicodedata.normalize(mode, text or "")
+
+
 def _norm_nfc(text: str) -> str:
-    return unicodedata.normalize("NFC", text or "")
+    return _norm_unicode(text, "NFC")
 
 
 _RE_DIGIT_LATIN_I = re.compile(r"(?<=\d{2})I(?=$|[^\w])|(?<=\d)I(?=\d)")
@@ -257,8 +262,19 @@ def word_structural_penalty(word: str) -> float:
     nfd = unicodedata.normalize("NFD", word)
     if unicodedata.combining(nfd[0]):
         return 1.0
-    if nfd.count("\u0483") >= 2:
-        return 1.0
+    titlo_positions: list[int] = []
+    base_idx = -1
+    for ch in nfd:
+        if unicodedata.combining(ch) == 0 and unicodedata.category(ch).startswith("L"):
+            base_idx += 1
+        elif ch == "\u0483" and base_idx >= 0:
+            titlo_positions.append(base_idx)
+    if len(titlo_positions) > 1:
+        base_len = base_idx + 1
+        min_gap_ok = all((b - a) >= 2 for a, b in zip(titlo_positions, titlo_positions[1:]))
+        max_titlos = max(2, base_len // 7) if (base_len >= 12 and min_gap_ok) else 1
+        if len(titlo_positions) > max_titlos:
+            return 1.0
     run_mn = 0
     for ch in nfd:
         if unicodedata.category(ch) == "Mn":
@@ -505,6 +521,8 @@ def _span_blank_amb(rec: dict[str, Any], s0: int, s1: int) -> float:
 def align_tier1_words(
     stu_dec: dict[str, Any],
     skep_dec: dict[str, Any],
+    *,
+    normalize_unicode: str = "NFC",
 ) -> list[dict[str, Any]]:
     """Align Student and Skeptic words merging 1<->2 / replace blocks with exact frame bounds."""
     stu_ws = word_spans(stu_dec["text"])
@@ -540,15 +558,19 @@ def align_tier1_words(
             }
         ]
 
-    s_strs = [_norm_nfc(w) for w, _, _ in stu_ws]
-    k_strs = [_norm_nfc(w) for w, _, _ in skep_ws]
+    s_strs = [_norm_unicode(w, normalize_unicode) for w, _, _ in stu_ws]
+    k_strs = [_norm_unicode(w, normalize_unicode) for w, _, _ in skep_ws]
     sm = difflib.SequenceMatcher(a=s_strs, b=k_strs, autojunk=False)
     spans: list[dict[str, Any]] = []
 
     def _span_item(si0: int, si1: int, ki0: int, ki1: int) -> dict[str, Any]:
         st_txt = " ".join(stu_ws[i][0] for i in range(si0, si1))
         sk_txt = " ".join(skep_ws[i][0] for i in range(ki0, ki1))
-        agree = (si1 - si0 == 1) and (ki1 - ki0 == 1) and (_norm_nfc(st_txt) == _norm_nfc(sk_txt))
+        agree = (
+            (si1 - si0 == 1)
+            and (ki1 - ki0 == 1)
+            and (_norm_unicode(st_txt, normalize_unicode) == _norm_unicode(sk_txt, normalize_unicode))
+        )
 
         s_confs: list[float] = []
         s_margs: list[float] = []
@@ -729,6 +751,7 @@ def extract_center_span(
     left_alts: tuple[str, ...] = (),
     right_alts: tuple[str, ...] = (),
     center_alts: tuple[str, ...] = (),
+    normalize_unicode: str = "NFC",
 ) -> str:
     """Extract the center target span from a winning +/-1 context window via 3-segment DP."""
     w_toks = [w for w, _, _ in word_spans(winner_win)]
@@ -755,9 +778,9 @@ def extract_center_span(
 
     def _seg_cost(seg: str, refs: list[str]) -> float:
         ak_seg = _norm_align_key(seg)
-        nfc_seg = _norm_nfc(seg)
+        u_seg = _norm_unicode(seg, normalize_unicode)
         return min(
-            _levenshtein(ak_seg, _norm_align_key(r)) + 0.05 * _levenshtein(nfc_seg, _norm_nfc(r))
+            _levenshtein(ak_seg, _norm_align_key(r)) + 0.05 * _levenshtein(u_seg, _norm_unicode(r, normalize_unicode))
             for r in refs
         )
 
@@ -825,25 +848,25 @@ def extract_center_span(
 
     out_toks = list(w_toks[best_lo:best_hi])
     if has_left and best_lo == 0 and out_toks and center_refs:
-        t_nfc = _norm_nfc(out_toks[0])
-        before_c = _seg_cost(t_nfc, center_refs)
+        t_norm = _norm_unicode(out_toks[0], normalize_unicode)
+        before_c = _seg_cost(t_norm, center_refs)
         for l_ref in left_refs:
-            l_nfc = _norm_nfc(l_ref)
-            kl = _norm_align_key(l_nfc)
-            if kl and len(t_nfc) > len(l_nfc) and _norm_align_key(t_nfc[: len(l_nfc)]) == kl:
-                stripped = t_nfc[len(l_nfc) :].lstrip()
+            l_norm = _norm_unicode(l_ref, normalize_unicode)
+            kl = _norm_align_key(l_norm)
+            if kl and len(t_norm) > len(l_norm) and _norm_align_key(t_norm[: len(l_norm)]) == kl:
+                stripped = t_norm[len(l_norm) :].lstrip()
                 if stripped and _seg_cost(stripped, center_refs) <= before_c - 1.0:
                     out_toks[0] = stripped
                     break
 
     if has_right and best_hi == len(w_toks) and out_toks and center_refs:
-        t_nfc = _norm_nfc(out_toks[-1])
-        before_c = _seg_cost(t_nfc, center_refs)
+        t_norm = _norm_unicode(out_toks[-1], normalize_unicode)
+        before_c = _seg_cost(t_norm, center_refs)
         for r_ref in right_refs:
-            r_nfc = _norm_nfc(r_ref)
-            kr = _norm_align_key(r_nfc)
-            if kr and len(t_nfc) > len(r_nfc) and _norm_align_key(t_nfc[-len(r_nfc) :]) == kr:
-                stripped = t_nfc[: -len(r_nfc)].rstrip()
+            r_norm = _norm_unicode(r_ref, normalize_unicode)
+            kr = _norm_align_key(r_norm)
+            if kr and len(t_norm) > len(r_norm) and _norm_align_key(t_norm[-len(r_norm) :]) == kr:
+                stripped = t_norm[: -len(r_norm)].rstrip()
                 if stripped and _seg_cost(stripped, center_refs) <= before_c - 1.0:
                     out_toks[-1] = stripped
                     break
@@ -865,6 +888,8 @@ def _base_alnum_skeleton(text: str) -> str:
 def extract_center_char_metrics(
     tea_dec: dict[str, Any],
     center_text: str,
+    *,
+    normalize_unicode: str = "NFC",
 ) -> tuple[float, float, list[float], list[float], str]:
     """Slice per-character confidences and margins strictly to the center word span."""
     full_text = str(tea_dec.get("text") or "")
@@ -873,7 +898,7 @@ def extract_center_char_metrics(
     fallback_cc = float(tea_dec.get("min_char_conf", 0.0))
     fallback_m12 = float(min(margins)) if margins else 0.0
 
-    target = _norm_nfc(center_text).strip()
+    target = _norm_unicode(center_text, normalize_unicode).strip()
     if not full_text or len(confs) != len(full_text) or not target:
         return fallback_cc, fallback_m12, confs, margins, full_text
 
@@ -888,14 +913,14 @@ def extract_center_char_metrics(
         min_m = float(min(sub_m)) if sub_m else fallback_m12
         return min_c, min_m, sub_c, sub_m, full_text[s:e]
 
-    # Step A: exact NFC word match closest to window midpoint.
-    exact_ws = [(s, e) for w, s, e in ws if _norm_nfc(w) == target]
+    # Step A: exact normalized word match closest to window midpoint.
+    exact_ws = [(s, e) for w, s, e in ws if _norm_unicode(w, normalize_unicode) == target]
     if exact_ws:
         s, e = min(exact_ws, key=lambda item: abs(((item[0] + item[1]) * 0.5) - mid))
         return _slice(s, e)
 
     # Step B: exact substring match closest to window midpoint.
-    norm_full = _norm_nfc(full_text)
+    norm_full = _norm_unicode(full_text, normalize_unicode)
     if len(norm_full) == len(full_text):
         hits: list[tuple[int, int]] = []
         pos = 0
@@ -1002,14 +1027,16 @@ def collect_review_candidates(
     pred_word: str,
     raw_candidates: Sequence[str],
     max_items: int = 4,
+    *,
+    normalize_unicode: str = "NFC",
 ) -> list[str]:
-    """Return up to ``max_items`` clean NFC candidate alternatives distinct from ``pred_word``."""
-    pred_nfc = _norm_nfc(pred_word).strip()
+    """Return up to ``max_items`` clean normalized candidate alternatives distinct from ``pred_word``."""
+    pred_norm = _norm_unicode(pred_word, normalize_unicode).strip()
     out: list[str] = []
     seen: set[str] = set()
     for raw in raw_candidates:
-        cand = _norm_nfc(raw).strip()
-        if not cand or cand == pred_nfc or cand in seen:
+        cand = _norm_unicode(raw, normalize_unicode).strip()
+        if not cand or cand == pred_norm or cand in seen:
             continue
         seen.add(cand)
         out.append(cand)
@@ -1086,7 +1113,7 @@ def select_best_dual_view(
     return raw_dec, "raw"
 
 
-def build_stratum_a_features(sp: dict[str, Any]) -> list[float]:
+def build_stratum_a_features(sp: dict[str, Any], *, normalize_unicode: str = "NFC") -> list[float]:
     """Build the 6-element Stratum-A conformal risk feature vector for an agreed Tier-1 word."""
     word = str(sp.get("stu_text") or "")
     return [
@@ -1095,7 +1122,7 @@ def build_stratum_a_features(sp: dict[str, Any]) -> list[float]:
         min(1.0, float(sp.get("b_amb", 0.0))),
         max(0.0, 1.0 - min(float(sp.get("m12", 0.0)), 4.0) / 4.0),
         word_structural_penalty(word),
-        1.0 if len(_norm_nfc(word)) <= 2 else 0.0,
+        1.0 if len(_norm_unicode(word, normalize_unicode)) <= 2 else 0.0,
     ]
 
 
@@ -1157,6 +1184,7 @@ def score_arbiter_candidates(
     lexicon: Any = None,
     doc_prior: Any = None,
     use_aed: bool = True,
+    normalize_unicode: str = "NFC",
 ) -> tuple[str, float, list[tuple[float, str]]]:
     """Rank Stratum-B candidates with optional AED, Multi-CTC votes, anti-deletion, and LM/lexicon."""
     if not unique_wins:
@@ -1188,16 +1216,16 @@ def score_arbiter_candidates(
         w_skep = 0.08 if low_contrast else 0.14
     w_stu = 0.06 if low_contrast else 0.10
 
-    len_tea = len(_norm_nfc(tea_win_greedy).strip())
-    len_skep = len(_norm_nfc(skep_win).strip())
-    len_stu = len(_norm_nfc(stu_win).strip())
+    len_tea = len(_norm_unicode(tea_win_greedy, normalize_unicode).strip())
+    len_skep = len(_norm_unicode(skep_win, normalize_unicode).strip())
+    len_stu = len(_norm_unicode(stu_win, normalize_unicode).strip())
     len_agreed = len_tea >= 4 and (len_tea == len_skep or len_tea == len_stu)
 
     tea_norm_lp: float | None = None
     if has_aed:
-        tea_nfc = _norm_nfc(tea_win_greedy)
+        tea_norm = _norm_unicode(tea_win_greedy, normalize_unicode)
         for cand_txt, n_lp in zip(unique_wins, norm_lps):
-            if _norm_nfc(cand_txt) == tea_nfc:
+            if _norm_unicode(cand_txt, normalize_unicode) == tea_norm:
                 tea_norm_lp = n_lp
                 break
 
@@ -1223,7 +1251,7 @@ def score_arbiter_candidates(
 
         anti_del_pen = 0.0
         if len_agreed:
-            len_c = len(_norm_nfc(cand_txt).strip())
+            len_c = len(_norm_unicode(cand_txt, normalize_unicode).strip())
             if len_tea - 2 <= len_c < len_tea:
                 if not has_aed or tea_norm_lp is None or (n_lp - tea_norm_lp) <= 0.25:
                     anti_del_pen = -0.12
