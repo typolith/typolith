@@ -18,6 +18,12 @@ from typolith.engines.geometry_bspline import (
     invert_bspline_points,
     warp_rgb_bspline,
 )
+from typolith.engines.geometry_wave2 import (
+    estimate_gutter_compression,
+    eval_gutter_dx,
+    refine_curved_folio_edges,
+    trace_text_ridges_path_b,
+)
 from typolith.engines.preprocess import assess_page_degradation
 from typolith.ir.models import Page, Point, TextLine, TextRegion
 
@@ -513,11 +519,16 @@ def detect_folio_quad(image: Image.Image) -> dict[str, Any]:
         abs(w_top - w_bot) / max(w_top, w_bot, 1.0),
         abs(h_left - h_right) / max(h_left, h_right, 1.0),
     )
+    edge_curve = refine_curved_folio_edges(mask, orig_w, orig_h)
     return {
         "detected": True,
         "corners": corners,
         "keystone_ratio": round(float(keystone_ratio), 4),
         "area_ratio": round(area_ratio, 4),
+        "curved_edges": bool(edge_curve["curved_edges"]),
+        "top_bow_px": round(float(edge_curve["top_bow_px"]), 2),
+        "bot_bow_px": round(float(edge_curve["bot_bow_px"]), 2),
+        "edge_anchors": edge_curve["edge_anchors"],
     }
 
 
@@ -551,8 +562,10 @@ def _try_fit_bspline_from_page(
     work: Image.Image,
     page: Page | None,
     poly_coeffs: Sequence[float],
+    *,
+    edge_anchors: Sequence[tuple[float, float, float, float, float]] | None = None,
 ) -> tuple[BSplineField | None, dict[str, Any]]:
-    """Fit a 2D B-spline field from baselines, accepted only when it clearly beats the 1D poly fit."""
+    """Fit a 2D B-spline field from baselines or Path B ridges, optionally compensating gutter compression."""
     w, h = work.size
     lines = _page_baselines(page)
     rich_lines = [
@@ -561,23 +574,43 @@ def _try_fit_bspline_from_page(
         if len(ln.baseline) >= 3
         and (max(p[0] for p in ln.baseline) - min(p[0] for p in ln.baseline)) >= 0.20 * float(w)
     ]
-    if len(rich_lines) < 4:
-        return None, {"attempted": False, "reason": "insufficient_baselines", "rich_lines": len(rich_lines)}
+
+    xs_list: list[float] = []
+    mids_list: list[float] = []
+    dys_list: list[float] = []
+    wts_list: list[float] = []
+    ridges_for_gutter: list[list[tuple[float, float]]] | None = None
+
+    if len(rich_lines) >= 4:
+        anchor_source = "baselines"
+        for ln in rich_lines:
+            y_mid = float(np.median([p[1] for p in ln.baseline]))
+            for p in ln.baseline:
+                xs_list.append(float(p[0]))
+                mids_list.append(y_mid)
+                dys_list.append(float(p[1]) - y_mid)
+                wts_list.append(1.0)
+    else:
+        ridge_res = trace_text_ridges_path_b(work)
+        if not ridge_res.get("ok") or not ridge_res.get("anchors"):
+            return None, {
+                "attempted": False,
+                "reason": "insufficient_baselines_and_ridges",
+                "rich_lines": len(rich_lines),
+                "ridge_count": int(ridge_res.get("ridge_count", 0)),
+            }
+        anchor_source = "path_b_ridges"
+        ridges_for_gutter = ridge_res.get("ridges")
+        for ax, ay, _, ady, aw in ridge_res["anchors"]:
+            xs_list.append(float(ax))
+            mids_list.append(float(ay))
+            dys_list.append(float(ady))
+            wts_list.append(float(aw))
 
     cx = 0.5 * float(w - 1)
     cy = 0.5 * float(h - 1)
     hx = max(1.0, 0.5 * float(w - 1))
     hy = max(1.0, 0.5 * float(h - 1))
-
-    xs_list: list[float] = []
-    mids_list: list[float] = []
-    dys_list: list[float] = []
-    for ln in rich_lines:
-        y_mid = float(np.median([p[1] for p in ln.baseline]))
-        for p in ln.baseline:
-            xs_list.append(float(p[0]))
-            mids_list.append(y_mid)
-            dys_list.append(float(p[1]) - y_mid)
 
     xs_arr = np.asarray(xs_list, dtype=np.float64)
     mids_arr = np.asarray(mids_list, dtype=np.float64)
@@ -589,23 +622,71 @@ def _try_fit_bspline_from_page(
     dy_poly = a_u + b_u * v
     poly_rms = float(np.sqrt(np.mean((dy_poly - dys_arr) ** 2)))
 
+    gutter_info = estimate_gutter_compression(work, page=page, ridges=ridges_for_gutter)
+    gutter_detected = bool(gutter_info.get("detected"))
+    gutter_summary = {
+        "detected": gutter_detected,
+        "side": str(gutter_info.get("side", "none")),
+        "ratio": round(float(gutter_info.get("ratio", 1.0)), 4),
+        "confidence": round(float(gutter_info.get("confidence", 0.0)), 3),
+    }
+
+    fit_xs = list(xs_list)
+    fit_ys = list(mids_list)
+    fit_dys = list(dys_list)
+    fit_wts = list(wts_list)
+    used_curved_edges = bool(edge_anchors)
+    if edge_anchors:
+        for ex, ey, _, edy, ew in edge_anchors:
+            fit_xs.append(float(ex))
+            fit_ys.append(float(ey))
+            fit_dys.append(float(edy))
+            fit_wts.append(float(ew))
+
+    dxs_arr = eval_gutter_dx(np.asarray(fit_xs, dtype=np.float64), np.asarray(fit_ys, dtype=np.float64), gutter_info)
     anchors = [
-        (float(x), float(m), 0.0, float(dy), 1.0)
-        for x, m, dy in zip(xs_list, mids_list, dys_list)
+        (float(x), float(m), float(dx), float(dy), float(wt))
+        for x, m, dx, dy, wt in zip(fit_xs, fit_ys, dxs_arr.tolist(), fit_dys, fit_wts)
     ]
     field, fit_info = fit_bspline_displacement_field(anchors, w, h)
     if field is None or not fit_info.get("ok"):
-        return None, {"attempted": True, "accepted": False, "poly_rms_px": round(poly_rms, 3), **fit_info}
+        return None, {
+            "attempted": True,
+            "accepted": False,
+            "anchor_source": anchor_source,
+            "gutter_compression": gutter_summary,
+            "used_curved_edges": used_curved_edges,
+            "poly_rms_px": round(poly_rms, 3),
+            **fit_info,
+        }
 
-    bspline_rms = float(fit_info["rms_px"])
-    if bspline_rms < 0.85 * poly_rms and (poly_rms - bspline_rms) >= 0.4:
-        return field, {"attempted": True, "accepted": True, "poly_rms_px": round(poly_rms, 3), **fit_info}
+    _, pred_y = eval_bspline_points(xs_arr, mids_arr, field)
+    dy_bspline_rms = float(np.sqrt(np.mean((pred_y - mids_arr - dys_arr) ** 2)))
+    accept = (
+        dy_bspline_rms <= max(poly_rms * 1.05, poly_rms + 0.3)
+        if gutter_detected
+        else (dy_bspline_rms < 0.85 * poly_rms and (poly_rms - dy_bspline_rms) >= 0.4)
+    )
+    if accept:
+        return field, {
+            "attempted": True,
+            "accepted": True,
+            "anchor_source": anchor_source,
+            "gutter_compression": gutter_summary,
+            "used_curved_edges": used_curved_edges,
+            "poly_rms_px": round(poly_rms, 3),
+            "dy_bspline_rms_px": round(dy_bspline_rms, 3),
+            **fit_info,
+        }
     return None, {
         "attempted": True,
         "accepted": False,
         "reason": "insufficient_gain_over_poly",
+        "anchor_source": anchor_source,
+        "gutter_compression": gutter_summary,
+        "used_curved_edges": used_curved_edges,
         "poly_rms_px": round(poly_rms, 3),
-        "bspline_rms_px": round(bspline_rms, 3),
+        "bspline_rms_px": round(dy_bspline_rms, 3),
     }
 
 
@@ -1170,7 +1251,17 @@ def dewarp_page_image(
         cand_coeffs = _clamp_warp_coeffs(curl_info["poly_coeffs"], persp_h)
         bspline_field: BSplineField | None = None
         if allow_bspline:
-            bspline_field, bspline_info = _try_fit_bspline_from_page(work, curl_source_page, cand_coeffs)
+            edge_anchors = (
+                quad.get("edge_anchors")
+                if ("perspective" not in applied_ops and "deskew" not in applied_ops)
+                else None
+            )
+            bspline_field, bspline_info = _try_fit_bspline_from_page(
+                work,
+                curl_source_page,
+                cand_coeffs,
+                edge_anchors=edge_anchors,
+            )
         if bspline_field is not None:
             work = warp_rgb_bspline(work, bspline_field, paper_rgb)
             applied_bspline = bspline_field.to_dict()

@@ -10,6 +10,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
 from typolith.engines.geometry import compute_neighbor_aware_polygons
+from typolith.engines.geometry_wave2 import compute_neighbor_bounded_pad_x
 from typolith.ir.models import TextLine
 
 RestoreMode = Literal["off", "auto", "restore", "neural"]
@@ -51,18 +52,36 @@ def compute_adaptive_pad_x(
     return int(min(max_pad_x, max(min_pad_x, round(float(height_ratio) * float(line_h)))))
 
 
-def crop_masked_line(rgb_image: Image.Image, line: TextLine, pad_x: int | None = None) -> Image.Image:
+def _normalize_pad_x(
+    pts: Sequence[tuple[int, int]] | None,
+    pad_x: int | tuple[int, int] | None,
+) -> tuple[int, int]:
+    """Normalize horizontal crop padding into ``(pad_left, pad_right)``."""
+    if pad_x is None:
+        p = compute_adaptive_pad_x(pts)
+        return (p, p)
+    if isinstance(pad_x, tuple):
+        return (max(0, int(pad_x[0])), max(0, int(pad_x[1])))
+    p = max(0, int(pad_x))
+    return (p, p)
+
+
+def crop_masked_line(
+    rgb_image: Image.Image,
+    line: TextLine,
+    pad_x: int | tuple[int, int] | None = None,
+) -> Image.Image:
     """Crop a text line tightly around its polygon and fill outside pixels with paper tone."""
     w, h = rgb_image.size
     pts = line.polygon or line.baseline
     if not pts:
         return rgb_image
-    pad = compute_adaptive_pad_x(pts) if pad_x is None else max(0, int(pad_x))
+    pad_l, pad_r = _normalize_pad_x(pts, pad_x)
     xs = [p[0] for p in pts]
     ys = [p[1] for p in pts]
-    x0 = max(0, min(xs) - pad)
+    x0 = max(0, min(xs) - pad_l)
     y0 = max(0, min(ys))
-    x1 = min(w, max(xs) + 1 + pad)
+    x1 = min(w, max(xs) + 1 + pad_r)
     y1 = min(h, max(ys) + 1)
     cw, ch = max(1, x1 - x0), max(1, y1 - y0)
     region_crop = rgb_image.crop((x0, y0, x0 + cw, y0 + ch))
@@ -73,11 +92,10 @@ def crop_masked_line(rgb_image: Image.Image, line: TextLine, pad_x: int | None =
         shifted: list[tuple[int, int]] = []
         for px, py in line.polygon:
             sx = px - x0
-            if pad > 0:
-                if px <= px_min + 2:
-                    sx = max(0, sx - pad)
-                elif px >= px_max - 2:
-                    sx = min(cw - 1, sx + pad)
+            if px <= px_min + 2 and pad_l > 0:
+                sx = max(0, sx - pad_l)
+            elif px >= px_max - 2 and pad_r > 0:
+                sx = min(cw - 1, sx + pad_r)
             shifted.append((sx, py - y0))
         ImageDraw.Draw(mask).polygon(shifted, fill=255)
         crop_np = np.asarray(region_crop, dtype=np.uint8)
@@ -103,13 +121,14 @@ def dewarp_baseline_crop(
     rgb_image: Image.Image,
     line: TextLine,
     *,
-    pad_x: int | None = None,
+    pad_x: int | tuple[int, int] | None = None,
     min_bend_px: float = 2.0,
 ) -> tuple[Image.Image, bool]:
     """Straighten curved or tilted line crops along their baseline, passing straight lines untouched."""
     pts = line.polygon or line.baseline
-    pad = compute_adaptive_pad_x(pts) if pad_x is None else max(0, int(pad_x))
-    crop = crop_masked_line(rgb_image, line, pad_x=pad)
+    pad_norm = _normalize_pad_x(pts, pad_x)
+    pad_l, pad_r = pad_norm
+    crop = crop_masked_line(rgb_image, line, pad_x=pad_norm)
     if len(line.baseline) < 2:
         return crop, False
 
@@ -120,9 +139,9 @@ def dewarp_baseline_crop(
     xs = [p[0] for p in pts]
     ys = [p[1] for p in pts]
     w, h = rgb_image.size
-    x0 = max(0, min(xs) - pad)
+    x0 = max(0, min(xs) - pad_l)
     y0 = max(0, min(ys))
-    x1 = min(w, max(xs) + 1 + pad)
+    x1 = min(w, max(xs) + 1 + pad_r)
     y1 = min(h, max(ys) + 1)
     cw, ch = crop.size
     if cw < 2 or ch < 2 or x1 <= x0 or y1 <= y0:
@@ -972,7 +991,7 @@ def build_neighbor_aware_crops(
     *,
     only_line_ids: set[str] | None = None,
     dewarp: bool = True,
-    pad_x: int | None = None,
+    pad_x: int | tuple[int, int] | None = None,
     pad_top_ratio: float = 0.07,
     min_pad_top: int = 5,
     pad_bot_ratio: float = 0.04,
@@ -993,7 +1012,11 @@ def build_neighbor_aware_crops(
                 "polygon": list(pinfo["polygon"]),
             }
         )
-        eff_pad_x = compute_adaptive_pad_x(tmp_ln.polygon or tmp_ln.baseline) if pad_x is None else max(0, int(pad_x))
+        eff_pad_x: int | tuple[int, int] = (
+            compute_neighbor_bounded_pad_x(tmp_ln, lines, rgb_image.size[0])
+            if pad_x is None
+            else _normalize_pad_x(tmp_ln.polygon or tmp_ln.baseline, pad_x)
+        )
         if dewarp:
             cropped = dewarp_baseline_crop(rgb_image, tmp_ln, pad_x=eff_pad_x)[0]
         else:
