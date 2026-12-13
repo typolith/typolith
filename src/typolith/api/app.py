@@ -2900,16 +2900,30 @@ def create_app(
         return FileResponse(chosen_path, media_type="image/png", headers={"Cache-Control": "no-store"})
 
     @app.get("/api/pages/{page_id}/thumb")
-    def get_page_thumb(page_id: str, max_width: int = Query(default=180, ge=60, le=400)) -> Response:
+    def get_page_thumb(
+        page_id: str,
+        request: Request,
+        max_width: int = Query(default=180, ge=60, le=400),
+    ) -> Response:
         proj = _project()
         try:
+            eff_path = proj.effective_page_image_path(page_id)
+            st = eff_path.stat()
+            enh_flag = 1 if proj.enhanced_image_path(page_id) is not None else 0
+            etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}-{max_width}-{enh_flag}"'
+            headers = {"Cache-Control": "no-cache", "ETag": etag}
+            if_none_match = request.headers.get("if-none-match", "")
+            if if_none_match:
+                tags = [t.strip() for t in if_none_match.split(",")]
+                if etag in tags or f"W/{etag}" in tags or "*" in tags:
+                    return Response(status_code=304, headers=headers)
             png_bytes = proj.page_thumbnail_png(page_id=page_id, max_width=max_width)
         except (KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         return Response(
             content=png_bytes,
             media_type="image/png",
-            headers={"Cache-Control": "max-age=300"},
+            headers=headers,
         )
 
     @app.get("/api/pages/{page_id}/lines/{line_id}/crop")

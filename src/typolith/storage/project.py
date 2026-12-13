@@ -770,6 +770,7 @@ class TypolithProject:
             "updated_at": None,
             "bg_luma_before": None,
             "bg_luma_after": None,
+            "discrepancy": None,
         }
         if not enh_img.is_file() or not enh_meta.is_file():
             return empty
@@ -777,7 +778,7 @@ class TypolithProject:
             meta = json.loads(enh_meta.read_text(encoding="utf-8"))
         except Exception:
             return empty
-        if not isinstance(meta, dict) or meta.get("mode") not in ("light", "deep"):
+        if not isinstance(meta, dict) or meta.get("mode") not in ("light", "deep", "cleanup"):
             return empty
         src_mtime = meta.get("source_mtime")
         if src_mtime is not None and orig_path.is_file():
@@ -791,6 +792,7 @@ class TypolithProject:
             "updated_at": meta.get("updated_at"),
             "bg_luma_before": meta.get("bg_luma_before"),
             "bg_luma_after": meta.get("bg_luma_after"),
+            "discrepancy": meta.get("discrepancy"),
         }
 
     def enhanced_image_path(self, page_id: str) -> Path | None:
@@ -806,6 +808,35 @@ class TypolithProject:
             if enh is not None:
                 return enh
         return self.page_image_path(page_id)
+
+    def _write_enhanced_layer_atomic(
+        self,
+        page_id: str,
+        out_img: Image.Image,
+        *,
+        mode: str,
+        used_neural: bool,
+        bg_luma_before: float | None,
+        bg_luma_after: float | None,
+        source_mtime: float,
+        discrepancy: dict[str, Any] | None = None,
+    ) -> None:
+        self.enhanced_dir.mkdir(parents=True, exist_ok=True)
+        enh_img_path, enh_meta_path = self._enhanced_paths(page_id)
+        tmp_img = enh_img_path.with_name(f".{enh_img_path.name}.tmp")
+        out_img.save(tmp_img, format="PNG", optimize=True)
+        os.replace(tmp_img, enh_img_path)
+        meta_payload = {
+            "page_id": page_id,
+            "mode": mode,
+            "used_neural": bool(used_neural),
+            "bg_luma_before": bg_luma_before,
+            "bg_luma_after": bg_luma_after,
+            "source_mtime": source_mtime,
+            "discrepancy": discrepancy,
+            "updated_at": round(time.time(), 3),
+        }
+        self._write_json_atomic(enh_meta_path, meta_payload)
 
     def enhance_page(
         self,
@@ -869,22 +900,16 @@ class TypolithProject:
                 return self.page_enhance_info(page_id)
             if actual_mode == "none":
                 return self.clear_page_enhancement(page_id)
-            tmp_img = enh_img_path.with_name(f".{enh_img_path.name}.tmp")
-            out_img.save(tmp_img, format="PNG", optimize=True)
-            os.replace(tmp_img, enh_img_path)
-
-            meta_payload = {
-                "page_id": page_id,
-                "mode": metrics["mode"],
-                "used_neural": bool(metrics["used_neural"]),
-                "bg_luma_before": metrics["bg_luma_before"],
-                "bg_luma_after": metrics["bg_luma_after"],
-                "source_mtime": src_mtime_before,
-                "updated_at": round(time.time(), 3),
-            }
-            tmp_meta = enh_meta_path.with_name(f".{enh_meta_path.name}.tmp")
-            tmp_meta.write_text(json.dumps(meta_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            os.replace(tmp_meta, enh_meta_path)
+            self._write_enhanced_layer_atomic(
+                page_id,
+                out_img,
+                mode=metrics["mode"],
+                used_neural=bool(metrics["used_neural"]),
+                bg_luma_before=metrics["bg_luma_before"],
+                bg_luma_after=metrics["bg_luma_after"],
+                source_mtime=src_mtime_before,
+                discrepancy=metrics.get("discrepancy"),
+            )
 
         self._invalidate_page_thumbs(page_id)
         return self.page_enhance_info(page_id)
@@ -1000,7 +1025,12 @@ class TypolithProject:
         return {**diag, **info}
 
     @staticmethod
-    def _save_image_atomic_same_format(out_img: Image.Image, target_path: Path) -> None:
+    def _save_image_atomic_same_format(
+        out_img: Image.Image,
+        target_path: Path,
+        *,
+        source_save_meta: Mapping[str, Any] | None = None,
+    ) -> None:
         ext = target_path.suffix.lower()
         fmt = "PNG"
         save_kw: dict[str, Any] = {}
@@ -1016,8 +1046,21 @@ class TypolithProject:
             fmt = "BMP"
         else:
             save_kw["optimize"] = True
+        if source_save_meta:
+            for key in ("dpi", "icc_profile"):
+                if key in source_save_meta and source_save_meta[key] is not None:
+                    save_kw[key] = source_save_meta[key]
+            if fmt == "TIFF" and source_save_meta.get("compression"):
+                save_kw["compression"] = source_save_meta["compression"]
         tmp_path = target_path.with_name(f".{target_path.name}.tmp")
-        out_img.save(tmp_path, format=fmt, **save_kw)
+        try:
+            out_img.save(tmp_path, format=fmt, **save_kw)
+        except Exception:
+            if fmt == "TIFF" and "compression" in save_kw:
+                fallback_kw = {k: v for k, v in save_kw.items() if k != "compression"}
+                out_img.save(tmp_path, format=fmt, **fallback_kw)
+            else:
+                raise
         os.replace(tmp_path, target_path)
 
     @staticmethod
@@ -1125,12 +1168,38 @@ class TypolithProject:
         suppress_bleedthrough: bool = False,
     ) -> dict[str, Any]:
         from dataclasses import asdict
-        from typolith.engines.dewarp import dewarp_page_image, remap_page_geometry
+        import numpy as np
+        from typolith.engines.dewarp import (
+            apply_geometry_transform_to_image,
+            dewarp_page_image,
+            remap_page_geometry,
+        )
+        from typolith.engines.enhance_guard import (
+            assess_enhanced_discrepancy,
+            extract_image_save_metadata,
+        )
 
         live_page = self.get_page(page_id)
         orig_path = self.page_image_path(page_id)
         if not orig_path.is_file():
             raise FileNotFoundError(f"Missing page image: {orig_path}")
+
+        prev_enh_info = self.page_enhance_info(page_id)
+        prev_enh_img: Image.Image | None = None
+        prev_enh_meta: dict[str, Any] | None = None
+        if prev_enh_info.get("enhanced"):
+            enh_img_path, enh_meta_path = self._enhanced_paths(page_id)
+            try:
+                if enh_img_path.is_file() and enh_meta_path.is_file():
+                    with Image.open(enh_img_path) as eim:
+                        prev_enh_img = eim.convert("RGB")
+                        prev_enh_img.load()
+                    loaded_em = json.loads(enh_meta_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded_em, dict):
+                        prev_enh_meta = loaded_em
+            except Exception:
+                prev_enh_img = None
+                prev_enh_meta = None
 
         prev_info = self.page_geometry_info(page_id)
         previously_rectified = bool(prev_info.get("rectified"))
@@ -1179,6 +1248,7 @@ class TypolithProject:
                     live_edits = {}
 
         with Image.open(source_img_path) as im:
+            source_save_meta = extract_image_save_metadata(source_img_path, im)
             orig_rgb = im.convert("RGB")
             orig_rgb.load()
 
@@ -1192,8 +1262,17 @@ class TypolithProject:
             perspective=perspective,
             cleanup_shadows=cleanup_shadows,
             suppress_bleedthrough=suppress_bleedthrough,
+            separate_cleanup_layer=True,
         )
         elapsed_sec = time.perf_counter() - t0
+        enhanced_img: Image.Image | None = metrics.pop("enhanced_image", None)
+        applied_ops = list(metrics.get("applied_ops") or [])
+        geo_ops = [op for op in applied_ops if op not in ("spine_shadow", "bleedthrough")]
+
+        def _bg_luma_p90(img: Image.Image) -> float:
+            arr_f = np.asarray(img, dtype=np.float32)
+            lum = 0.299 * arr_f[:, :, 0] + 0.587 * arr_f[:, :, 1] + 0.114 * arr_f[:, :, 2]
+            return round(float(np.percentile(lum, 90.0)), 1)
 
         if not metrics.get("applied"):
             if previously_rectified:
@@ -1203,6 +1282,54 @@ class TypolithProject:
                 "applied": False,
                 "metrics": metrics,
                 **self.analyze_page_geometry(page_id),
+            }
+
+        if not geo_ops and enhanced_img is not None:
+            if previously_rectified:
+                self._revert_page_geometry_unlocked(page_id)
+                live_page = self.get_page(page_id)
+            self._write_enhanced_layer_atomic(
+                page_id,
+                enhanced_img,
+                mode="cleanup",
+                used_neural=False,
+                bg_luma_before=_bg_luma_p90(orig_rgb),
+                bg_luma_after=_bg_luma_p90(enhanced_img),
+                source_mtime=orig_path.stat().st_mtime,
+                discrepancy=(metrics.get("cleanup") or {}).get("discrepancy"),
+            )
+            self._invalidate_page_thumbs(page_id)
+            self._invalidate_pass1_cache_safe(page_id)
+            rt_info = {
+                "backend": "enhance-classical",
+                "model_id": "enhance_cleanup",
+                "model_file": None,
+                "device": "cpu",
+                "providers": ["Classical"],
+            }
+            self.last_runtime_info = rt_info
+            append_processing_log(
+                self.root,
+                make_log_entry(
+                    operation="enhance",
+                    engine="enhance-classical",
+                    elapsed_sec=elapsed_sec,
+                    page_id=page_id,
+                    runtime_info=rt_info,
+                    details={
+                        "action": "cleanup_layer",
+                        "mode": mode,
+                        "applied_steps": applied_ops,
+                    },
+                ),
+            )
+            diag = self.analyze_page_geometry(page_id)
+            return {
+                **diag,
+                "applied": True,
+                "page": live_page.model_dump(),
+                "metrics": metrics,
+                "stats": self.index.get_stats(),
             }
 
         # Transactional order: (1) archival backups, (2) ``pending`` record, (3) replace the image,
@@ -1246,7 +1373,12 @@ class TypolithProject:
             },
         )
 
-        self._save_image_atomic_same_format(out_img, orig_path)
+        self._save_image_atomic_same_format(
+            out_img,
+            orig_path,
+            source_save_meta=source_save_meta,
+        )
+        new_orig_mtime = orig_path.stat().st_mtime
 
         remapped = remap_page_geometry(source_page, transform)
         remapped = self._restore_live_line_edits(remapped, live_edits)
@@ -1254,7 +1386,33 @@ class TypolithProject:
         remapped.height = out_img.height
         saved = self.save_page(remapped)
 
-        self.clear_page_enhancement(page_id)
+        if enhanced_img is not None:
+            self._write_enhanced_layer_atomic(
+                page_id,
+                enhanced_img,
+                mode="cleanup",
+                used_neural=False,
+                bg_luma_before=_bg_luma_p90(out_img),
+                bg_luma_after=_bg_luma_p90(enhanced_img),
+                source_mtime=new_orig_mtime,
+                discrepancy=(metrics.get("cleanup") or {}).get("discrepancy"),
+            )
+        elif prev_enh_img is not None and prev_enh_meta is not None:
+            warped_enh = apply_geometry_transform_to_image(prev_enh_img, transform)
+            discrepancy = assess_enhanced_discrepancy(out_img, warped_enh)
+            self._write_enhanced_layer_atomic(
+                page_id,
+                warped_enh,
+                mode=str(prev_enh_meta.get("mode") or "light"),
+                used_neural=bool(prev_enh_meta.get("used_neural")),
+                bg_luma_before=prev_enh_meta.get("bg_luma_before"),
+                bg_luma_after=prev_enh_meta.get("bg_luma_after"),
+                source_mtime=new_orig_mtime,
+                discrepancy=discrepancy,
+            )
+        else:
+            self.clear_page_enhancement(page_id)
+
         self._invalidate_page_thumbs(page_id)
         self._invalidate_pass1_cache_safe(page_id)
 
@@ -1263,7 +1421,7 @@ class TypolithProject:
             {
                 **meta_base,
                 "status": "applied",
-                "applied_steps": list(metrics.get("applied_ops") or []),
+                "applied_steps": applied_ops,
                 "transform": transform_dict,
                 "metrics": metrics,
                 "updated_at": round(time.time(), 3),
@@ -4012,12 +4170,14 @@ class TypolithProject:
 
     def page_thumbnail_png(self, page_id: str, max_width: int = 180) -> bytes:
         """Return a cached PNG thumbnail for the page sidebar."""
-        img_path = self.effective_page_image_path(page_id)
+        enh_path = self.enhanced_image_path(page_id)
+        img_path = enh_path if enh_path is not None else self.page_image_path(page_id)
         if not img_path.is_file():
             raise FileNotFoundError(f"Missing page image: {img_path}")
         thumbs_dir = self.root / ".thumbs"
         thumbs_dir.mkdir(parents=True, exist_ok=True)
-        thumb_path = thumbs_dir / f"{page_id}_{max_width}.png"
+        variant = "enh" if enh_path is not None else "orig"
+        thumb_path = thumbs_dir / f"{page_id}_{max_width}_{variant}.png"
         src_mtime = img_path.stat().st_mtime
         if thumb_path.is_file() and thumb_path.stat().st_mtime >= src_mtime:
             return thumb_path.read_bytes()

@@ -159,12 +159,23 @@ def detect_and_bind_drop_capitals(
         if rw < 14 or rh < 14:
             continue
         if reg.region_type == "ornament":
-            # Only consider compact square/tall initials (not wide headpieces or dividers)
-            if rw > 0.25 * float(page.width or 1000) or rw / float(max(1, rh)) > 2.1:
+            # Only consider compact square/tall initials (not wide headpieces or narrow column dividers)
+            aspect = rw / float(max(1, rh))
+            if (
+                rw > 0.25 * float(page.width or 1000)
+                or rh < 1.45 * med_h
+                or rw < 0.85 * med_h
+                or aspect < 0.45
+                or aspect > 1.85
+            ):
                 continue
 
         # Find indented or vertically adjacent host paragraph lines to the right of this initial
-        best_host: tuple[TextRegion, list[tuple[TextLine, tuple[int, int, int, int]]]] | None = None
+        best_host: tuple[
+            TextRegion,
+            list[tuple[TextLine, tuple[int, int, int, int]]],
+            list[tuple[TextLine, tuple[int, int, int, int]]],
+        ] | None = None
         best_dist = float("inf")
         for preg, entries in para_lines_info:
             overlapping = [
@@ -176,17 +187,36 @@ def detect_and_bind_drop_capitals(
             if not overlapping:
                 continue
             dx = abs(overlapping[0][1][0] - rbb[2])
+            if reg.region_type == "ornament" and dx > max(2.2 * med_h, 1.2 * rw):
+                continue
             if dx < best_dist:
                 best_dist = float(dx)
-                best_host = (preg, overlapping)
+                best_host = (preg, entries, overlapping)
 
         if reg.region_type == "ornament" and best_host is None:
             continue
 
         vis = _crop_visual_features(image, rbb)
+        if reg.region_type == "ornament" and best_host is not None:
+            _preg, host_entries, ov_lines = best_host
+            ov_ids = {ln.id for ln, _ in ov_lines}
+            non_ov = [(ln, lbb) for ln, lbb in host_entries if ln.id not in ov_ids]
+            ov_x0 = float(np.median([lbb[0] for _, lbb in ov_lines]))
+            has_notch_return = any(
+                lbb[0] <= rbb[0] + 0.55 * rw and lbb[0] <= ov_x0 - max(0.55 * med_h, 0.35 * rw)
+                for _, lbb in non_ov
+            )
+            if not has_notch_return:
+                if not (
+                    len(ov_lines) >= 2
+                    and abs(ov_lines[0][1][0] - rbb[2]) <= 1.2 * med_h
+                    and (vis["is_rubric"] or vis["ink_ratio"] >= 0.14)
+                ):
+                    continue
+
         rec_letter = " ".join((ln.text or "").strip() for ln in reg.lines if (ln.text or "").strip()).strip()
         if best_host is not None:
-            preg, ov_lines = best_host
+            preg, _host_entries, ov_lines = best_host
             host_ln = ov_lines[0][0]
             host_txt = unicodedata.normalize("NFC", host_ln.text or "").strip()
             bindings.append(

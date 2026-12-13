@@ -9,6 +9,11 @@ from typing import Any, Literal
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
+from typolith.engines.enhance_guard import (
+    assess_enhanced_discrepancy,
+    build_cleanup_protection_mask,
+    compute_bleed_threshold,
+)
 from typolith.engines.geometry import compute_neighbor_aware_polygons
 from typolith.engines.geometry_wave2 import compute_neighbor_bounded_pad_x
 from typolith.ir.models import TextLine
@@ -582,7 +587,11 @@ def analyze_page_scan_quality(image: Image.Image) -> dict[str, Any]:
         bleed_fraction = 0.0
 
     deg = assess_page_degradation(rgb_img)
-    bleed_thr = 0.14 if (has_cinnabar and deg["edge_sharpness"] >= 0.50 and deg["ink_contrast"] >= 75.0) else 0.075
+    bleed_thr = compute_bleed_threshold(
+        has_cinnabar=has_cinnabar,
+        edge_sharpness=float(deg["edge_sharpness"]),
+        ink_contrast=float(deg["ink_contrast"]),
+    )
 
     issues: list[str] = []
     if float(bg_p90) < 165.0:
@@ -657,7 +666,11 @@ def assess_page_degradation(image: Image.Image) -> dict[str, Any]:
     else:
         bleed_fraction = 0.0
 
-    bleed_thr = 0.14 if (has_cinnabar and edge_sharpness >= 0.50 and ink_contrast >= 75.0) else 0.085
+    bleed_thr = compute_bleed_threshold(
+        has_cinnabar=has_cinnabar,
+        edge_sharpness=edge_sharpness,
+        ink_contrast=ink_contrast,
+    )
     needs_deep = bool(
         ink_contrast < 60.0
         or edge_sharpness < 0.48
@@ -759,6 +772,12 @@ def enhance_page_image(
                 "bg_luma_before": round(bg_before, 1),
                 "bg_luma_after": round(bg_before, 1),
                 "degradation": degradation,
+                "discrepancy": {
+                    "has_warning": False,
+                    "thin_stroke_loss_ratio": 0.0,
+                    "color_loss_ratio": 0.0,
+                    "flagged_regions": [],
+                },
             }
     else:
         effective_mode = mode
@@ -843,6 +862,7 @@ def enhance_page_image(
         "ink_guard_triggered": ink_guard_triggered,
         "bg_luma_before": round(bg_before, 1),
         "bg_luma_after": round(bg_after, 1),
+        "discrepancy": assess_enhanced_discrepancy(rgb_img, out_img),
     }
     if degradation is not None:
         out_meta["degradation"] = degradation
@@ -860,6 +880,18 @@ def clean_page_bleedthrough_and_shadows(
     """Suppress gutter shadows and verso bleed-through while preserving primary ink and cinnabar."""
     rgb = image.convert("RGB") if image.mode != "RGB" else image
     w, h = rgb.size
+    empty_discrepancy: dict[str, Any] = {
+        "has_warning": False,
+        "thin_stroke_loss_ratio": 0.0,
+        "color_loss_ratio": 0.0,
+        "flagged_regions": [],
+    }
+    empty_protected = {
+        "cinnabar": 0.0,
+        "thin_stroke": 0.0,
+        "marginalia": 0.0,
+        "ornament": 0.0,
+    }
     if w < 16 or h < 16 or (not remove_spine_shadow and not suppress_bleedthrough):
         return rgb.copy(), {
             "applied": False,
@@ -867,6 +899,8 @@ def clean_page_bleedthrough_and_shadows(
             "bleed_suppressed": False,
             "shadow_drop_before": 0.0,
             "bleed_fraction_before": 0.0,
+            "protected_fractions": dict(empty_protected),
+            "discrepancy": dict(empty_discrepancy),
         }
 
     arr_u8 = np.asarray(rgb, dtype=np.uint8)
@@ -917,9 +951,24 @@ def clean_page_bleedthrough_and_shadows(
 
     bleed_fraction_before = 0.0
     bleed_suppressed = False
+    protected_fractions = dict(empty_protected)
     if suppress_bleedthrough and ink_p98 >= 65.0:
         high_thr = float(np.clip(0.36 * ink_p98, 28.0, 68.0))
         low_thr = float(np.clip(0.13 * ink_p98, 10.0, 28.0))
+
+        work_u8 = np.clip(np.rint(work_f), 0, 255).astype(np.uint8)
+        prot = build_cleanup_protection_mask(
+            work_u8,
+            ink_depth,
+            ink_p98,
+            preserve_cinnabar=preserve_cinnabar,
+        )
+        protected_fractions = {
+            "cinnabar": round(float(np.mean(prot["cinnabar_mask"] > 0.2)), 4),
+            "thin_stroke": round(float(np.mean(prot["thin_stroke_mask"] > 0.2)), 4),
+            "marginalia": round(float(np.mean(prot["marginalia_mask"] > 0.2)), 4),
+            "ornament": round(float(np.mean(prot["ornament_mask"] > 0.2)), 4),
+        }
 
         # Protect pixels adjacent to strong primary strokes (thin serifs, diacritics, titlos)
         strong_pil = Image.fromarray(
@@ -939,7 +988,13 @@ def clean_page_bleedthrough_and_shadows(
         if bleed_fraction_before >= 0.025:
             t = np.clip((ink_depth - low_thr) / max(1.0, high_thr - low_thr), 0.0, 1.0)
             smooth = t * t * (3.0 - 2.0 * t)
-            keep = np.maximum(smooth, np.maximum(prot_red, np.maximum(0.85 * near_strong, 0.75 * sharp_stroke)))
+            keep = np.maximum(
+                smooth,
+                np.maximum(
+                    prot_red,
+                    np.maximum(prot["keep_mask"], np.maximum(0.85 * near_strong, 0.75 * sharp_stroke)),
+                ),
+            )
             blend = np.where(ink_depth > 7.0, float(np.clip(bleed_strength, 0.0, 0.95)) * (1.0 - keep), 0.0)
             work_f = work_f * (1.0 - blend[:, :, np.newaxis]) + bg_map * blend[:, :, np.newaxis]
             bleed_suppressed = True
@@ -952,15 +1007,20 @@ def clean_page_bleedthrough_and_shadows(
             "bleed_suppressed": False,
             "shadow_drop_before": round(shadow_drop_before, 1),
             "bleed_fraction_before": round(bleed_fraction_before, 4),
+            "protected_fractions": protected_fractions,
+            "discrepancy": dict(empty_discrepancy),
         }
 
     out_u8 = np.clip(np.rint(work_f), 0, 255).astype(np.uint8)
-    return Image.fromarray(out_u8, mode="RGB"), {
+    out_img = Image.fromarray(out_u8, mode="RGB")
+    return out_img, {
         "applied": True,
         "shadow_removed": shadow_removed,
         "bleed_suppressed": bleed_suppressed,
         "shadow_drop_before": round(shadow_drop_before, 1),
         "bleed_fraction_before": round(bleed_fraction_before, 4),
+        "protected_fractions": protected_fractions,
+        "discrepancy": assess_enhanced_discrepancy(rgb, out_img),
     }
 
 

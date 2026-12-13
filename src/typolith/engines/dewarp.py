@@ -24,6 +24,7 @@ from typolith.engines.geometry_wave2 import (
     refine_curved_folio_edges,
     trace_text_ridges_path_b,
 )
+from typolith.engines.enhance_guard import compute_bleed_threshold
 from typolith.engines.preprocess import assess_page_degradation
 from typolith.ir.models import Page, Point, TextLine, TextRegion
 
@@ -1082,7 +1083,12 @@ def analyze_page_geometry(
     needs_deskew = bool(abs(skew_deg) >= 0.45 and skew_conf >= 0.30)
     curl_gate = max(3.5, 0.0022 * float(h)) if curl.get("source") == "baselines" else max(7.5, 0.0045 * float(h))
     needs_dewarp = bool(max_curl >= curl_gate)
-    needs_cleanup = bool(shadow_drop >= 24.0 or bleed_fraction >= 0.075)
+    bleed_thr = compute_bleed_threshold(
+        has_cinnabar=bool(deg.get("has_cinnabar")),
+        edge_sharpness=float(deg.get("edge_sharpness") or 0.0),
+        ink_contrast=float(deg.get("ink_contrast") or 0.0),
+    )
+    needs_cleanup = bool(shadow_drop >= 24.0 or bleed_fraction >= bleed_thr)
 
     actions: list[str] = []
     if needs_perspective:
@@ -1135,6 +1141,41 @@ def analyze_page_geometry(
     }
 
 
+def apply_geometry_transform_to_image(
+    image: Image.Image,
+    transform: PageGeometryTransform,
+) -> Image.Image:
+    """Apply an existing ``PageGeometryTransform`` cleanly to an arbitrary aligned image."""
+    work = image.convert("RGB") if image.mode != "RGB" else image.copy()
+    paper_rgb = _estimate_paper_rgb(work)
+
+    if transform.homography is not None:
+        try:
+            fwd_h = np.asarray(transform.homography, dtype=np.float64)
+            inv_h = np.linalg.inv(fwd_h)
+            dst_w = int(transform.persp_w or transform.out_w)
+            dst_h = int(transform.persp_h or transform.out_h)
+            if dst_w > 0 and dst_h > 0:
+                work = _warp_homography_rgb(work, inv_h, dst_w, dst_h, paper_rgb)
+        except np.linalg.LinAlgError:
+            pass
+
+    if abs(float(transform.deskew_deg)) > 1e-6:
+        work = work.rotate(
+            float(transform.deskew_deg),
+            resample=Image.Resampling.BILINEAR,
+            expand=False,
+            fillcolor=paper_rgb,
+        )
+
+    if transform.bspline_field is not None:
+        work = warp_rgb_bspline(work, BSplineField.from_dict(transform.bspline_field), paper_rgb)
+    elif any(abs(c) >= 1e-4 for c in transform.poly_coeffs):
+        work = _warp_vertical_poly_rgb(work, transform.poly_coeffs, paper_rgb)
+
+    return work
+
+
 def dewarp_page_image(
     image: Image.Image,
     *,
@@ -1146,6 +1187,7 @@ def dewarp_page_image(
     cleanup_shadows: bool = False,
     suppress_bleedthrough: bool = False,
     allow_bspline: bool = True,
+    separate_cleanup_layer: bool = False,
 ) -> tuple[Image.Image, PageGeometryTransform, dict[str, Any]]:
     """Rectify perspective, skew, line curvature, and optional gutter shadows / bleed-through."""
     if mode not in ("auto", "force"):
@@ -1156,6 +1198,22 @@ def dewarp_page_image(
     paper_rgb = _estimate_paper_rgb(rgb)
 
     diag_before = analyze_page_geometry(rgb, page=page)
+
+    cleanup_report: dict[str, Any] = {}
+    cleaned_raw: Image.Image | None = None
+    if cleanup_shadows or suppress_bleedthrough:
+        from typolith.engines.preprocess import clean_page_bleedthrough_and_shadows
+
+        cand_cleaned, c_rep = clean_page_bleedthrough_and_shadows(
+            rgb,
+            remove_spine_shadow=cleanup_shadows,
+            suppress_bleedthrough=suppress_bleedthrough,
+            preserve_cinnabar=True,
+        )
+        cleanup_report = c_rep
+        if c_rep.get("applied"):
+            cleaned_raw = cand_cleaned
+
     work = rgb.copy()
     applied_ops: list[str] = []
 
@@ -1274,23 +1332,30 @@ def dewarp_page_image(
             applied_ops.append("dewarp")
             dewarp_model = "poly"
 
-    cleanup_report: dict[str, Any] = {}
-    if cleanup_shadows or suppress_bleedthrough:
-        from typolith.engines.preprocess import clean_page_bleedthrough_and_shadows
+    geo_ops = list(applied_ops)
+    geo_transform = PageGeometryTransform(
+        orig_w=orig_w,
+        orig_h=orig_h,
+        out_w=work.width,
+        out_h=work.height,
+        homography=h_list,
+        persp_w=persp_w,
+        persp_h=persp_h,
+        deskew_deg=applied_deskew,
+        poly_coeffs=applied_coeffs,
+        applied_ops=geo_ops,
+        bspline_field=applied_bspline,
+    )
 
-        cleaned_img, c_rep = clean_page_bleedthrough_and_shadows(
-            work,
-            remove_spine_shadow=cleanup_shadows,
-            suppress_bleedthrough=suppress_bleedthrough,
-            preserve_cinnabar=True,
-        )
-        cleanup_report = c_rep
-        if c_rep.get("applied"):
-            work = cleaned_img
-            if c_rep.get("shadow_removed"):
-                applied_ops.append("spine_shadow")
-            if c_rep.get("bleed_suppressed"):
-                applied_ops.append("bleedthrough")
+    cleaned_warped: Image.Image | None = None
+    if cleaned_raw is not None:
+        if cleanup_report.get("shadow_removed"):
+            applied_ops.append("spine_shadow")
+        if cleanup_report.get("bleed_suppressed"):
+            applied_ops.append("bleedthrough")
+        cleaned_warped = apply_geometry_transform_to_image(cleaned_raw, geo_transform) if geo_ops else cleaned_raw
+        if not separate_cleanup_layer:
+            work = cleaned_warped
 
     transform = PageGeometryTransform(
         orig_w=orig_w,
@@ -1319,8 +1384,9 @@ def dewarp_page_image(
         return rgb.copy(), transform, report
 
     remapped_after = remap_page_geometry(page, transform) if page is not None else None
-    diag_after = analyze_page_geometry(work, page=remapped_after)
-    report = {
+    diag_source = cleaned_warped if (cleaned_warped is not None and separate_cleanup_layer) else work
+    diag_after = analyze_page_geometry(diag_source, page=remapped_after)
+    report: dict[str, Any] = {
         "applied": True,
         "applied_ops": applied_ops,
         "before": diag_before,
@@ -1329,6 +1395,8 @@ def dewarp_page_image(
         "dewarp_model": dewarp_model,
         "bspline_info": bspline_info,
     }
+    if separate_cleanup_layer and cleaned_warped is not None:
+        report["enhanced_image"] = cleaned_warped
     return work, transform, report
 
 

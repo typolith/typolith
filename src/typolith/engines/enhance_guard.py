@@ -91,23 +91,25 @@ def _ornament_mask(depth: np.ndarray, cinnabar: np.ndarray, ref: float, h: int, 
     step = max(4, min(h, w) // 96)
     gh = max(1, h // step)
     gw = max(1, w // step)
-    ink = depth[: gh * step, : gw * step] >= max(16.0, 0.20 * ref)
+    # Require clear ink contrast or cinnabar so faint verso bleed-through never forms ornament blocks.
+    ink = depth[: gh * step, : gw * step] >= max(24.0, 0.30 * ref)
     cin = cinnabar[: gh * step, : gw * step] > 0.2
-    coarse = ink.reshape(gh, step, gw, step).max(axis=(1, 3))
+    coarse = ink.reshape(gh, step, gw, step).mean(axis=(1, 3)) >= 0.35
     cinn = cin.reshape(gh, step, gw, step).mean(axis=(1, 3)) > 0.2
     seed = (coarse | cinn).astype(np.float32)
     if seed.size == 0 or float(seed.max()) <= 0.0:
         return np.zeros((h, w), dtype=np.float32)
-    closed = _max_filter_bin(seed, 5)
+    closed = _max_filter_bin(seed, 3)
     win = max(1, int(round(48.0 / step)))
-    dens = _box_mean(closed, win)
-    dense = (closed > 0.5) & (dens >= 0.45)
+    dens = _box_mean(seed, win)
+    dense = (closed > 0.5) & (dens >= 0.35)
     blocks = _keep_large_blocks(dense, max(1, (48 * 48) // (step * step)))
     up = np.repeat(np.repeat(blocks, step, axis=0), step, axis=1)
     if up.shape != (h, w):
         img = Image.fromarray(_as_u8(up * 255.0), mode="L").resize((w, h), Image.Resampling.NEAREST)
         up = np.asarray(img, dtype=np.float32) / 255.0
-    return (up > 0.5).astype(np.float32)
+    # Gate ornament protection on ink presence so enclosed paper stays cleanable.
+    return ((up > 0.5) & ((depth >= max(20.0, 0.24 * ref)) | (cinnabar > 0.2))).astype(np.float32)
 
 
 def build_cleanup_protection_mask(
