@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from typing import Any
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -447,3 +448,172 @@ def coalesce_color_spans(spans: list[ColorSpan], text: str | None = None) -> lis
 
     merged.sort(key=lambda item: (item.offset, item.kind))
     return merged
+
+
+def _line_span_stats(ln: TextLine) -> tuple[float, int, int] | None:
+    pts = ln.baseline or ln.polygon or ln.raw_polygon
+    if not pts:
+        return None
+    xs = [int(p[0]) for p in pts]
+    ys = [float(p[1]) for p in (ln.baseline or pts)]
+    return (float(np.median(ys)), min(xs), max(xs))
+
+
+def _find_x_neighbors(
+    items: list[dict[str, Any]],
+    pos: int,
+    *,
+    min_dy: float = 18.0,
+    min_overlap_ratio: float = 0.20,
+    min_neighbor_width_ratio: float = 0.28,
+    min_neighbor_width_px: int = 60,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Find the vertically-above and vertically-below horizontally-overlapping line entries."""
+    cur = items[pos]
+    cx0 = cur["x0"]
+    cx1 = cur["x1"]
+    cw = max(1, cx1 - cx0 + 1)
+    min_nb_w = max(int(min_neighbor_width_px), int(round(float(min_neighbor_width_ratio) * cw)))
+
+    prev_nb: dict[str, Any] | None = None
+    for j in range(pos - 1, -1, -1):
+        cand = items[j]
+        dy = cur["by"] - cand["by"]
+        nb_w = max(1, cand["x1"] - cand["x0"] + 1)
+        if dy < min_dy or nb_w < min_nb_w:
+            continue
+        ov = min(cx1, cand["x1"]) - max(cx0, cand["x0"]) + 1
+        if ov >= min_overlap_ratio * min(cw, nb_w):
+            prev_nb = cand
+            break
+
+    next_nb: dict[str, Any] | None = None
+    for j in range(pos + 1, len(items)):
+        cand = items[j]
+        dy = cand["by"] - cur["by"]
+        nb_w = max(1, cand["x1"] - cand["x0"] + 1)
+        if dy < min_dy or nb_w < min_nb_w:
+            continue
+        ov = min(cx1, cand["x1"]) - max(cx0, cand["x0"]) + 1
+        if ov >= min_overlap_ratio * min(cw, nb_w):
+            next_nb = cand
+            break
+
+    return prev_nb, next_nb
+
+
+def _estimate_robust_pitch(items: list[dict[str, Any]], fallback_pitch_px: float) -> float:
+    """Estimate page pitch from main (wide) lines, ignoring short interline fragments."""
+    if len(items) < 2:
+        return float(fallback_pitch_px)
+    p85_w = float(np.percentile([it["x1"] - it["x0"] + 1 for it in items], 85))
+    min_main_w = max(60, int(round(0.28 * p85_w)))
+    main_items = [it for it in items if (it["x1"] - it["x0"] + 1) >= min_main_w]
+    pool = main_items if len(main_items) >= 2 else items
+    pitch = estimate_line_pitch_px([it["ln"].baseline for it in pool if it["ln"].baseline])
+    if pitch is not None and pitch >= 16.0:
+        return float(pitch)
+    all_pitch = estimate_line_pitch_px([it["ln"].baseline for it in items if it["ln"].baseline])
+    return float(all_pitch) if all_pitch is not None else float(fallback_pitch_px)
+
+
+def compute_neighbor_aware_polygons(
+    lines: list[TextLine],
+    image_height: int,
+    *,
+    top_pitch_ratio: float = 0.92,
+    max_raise_top_px: int = 128,
+    min_raise_top_px: int = 18,
+    prev_baseline_guard: float = 0.08,
+    next_baseline_guard: float = 0.65,
+    min_descender_ratio: float = 0.18,
+    min_descender_px: int = 4,
+    fallback_pitch_px: float = 75.0,
+) -> list[dict[str, Any]]:
+    """Bound per-line polygon roofs/floors against vertical page neighbors' baselines."""
+    if not lines:
+        return []
+
+    items: list[dict[str, Any]] = []
+    for idx, ln in enumerate(lines):
+        st = _line_span_stats(ln)
+        if st is None:
+            continue
+        items.append({"idx": idx, "ln": ln, "by": st[0], "x0": st[1], "x1": st[2]})
+
+    page_pitch = _estimate_robust_pitch(items, fallback_pitch_px)
+    eff_max_raise = max(int(max_raise_top_px), int(round(1.15 * page_pitch)))
+    min_neighbor_dy = max(18.0, 0.52 * page_pitch)
+
+    ordered = sorted(items, key=lambda it: (it["by"], it["x0"]))
+    max_y = max(0, image_height - 1) if image_height > 0 else None
+
+    by_idx: dict[int, dict[str, Any]] = {}
+    for pos, cur in enumerate(ordered):
+        ln = cur["ln"]
+        prev_nb, next_nb = _find_x_neighbors(ordered, pos, min_dy=min_neighbor_dy)
+
+        dy_above = (cur["by"] - prev_nb["by"]) if prev_nb is not None else page_pitch
+        if dy_above > 2.2 * page_pitch:
+            dy_above = page_pitch
+        dy_below = (next_nb["by"] - cur["by"]) if next_nb is not None else page_pitch
+        if dy_below > 2.2 * page_pitch:
+            dy_below = page_pitch
+
+        cap_above = min(int(eff_max_raise), max(int(min_raise_top_px), int(round(top_pitch_ratio * dy_above))))
+
+        raw_poly = list(ln.raw_polygon or ln.polygon or [])
+        raised = raise_polygon_top(raw_poly, ln.baseline, min_above_baseline_px=cap_above, image_height=image_height)
+
+        cur_bl = ln.baseline or []
+        prev_bl = (prev_nb["ln"].baseline or []) if prev_nb is not None else []
+        next_bl = (next_nb["ln"].baseline or []) if next_nb is not None else []
+        prev_x0 = (prev_nb["x0"] - 24) if prev_nb is not None else 0
+        prev_x1 = (prev_nb["x1"] + 24) if prev_nb is not None else 0
+        next_x0 = (next_nb["x0"] - 24) if next_nb is not None else 0
+        next_x1 = (next_nb["x1"] + 24) if next_nb is not None else 0
+
+        min_body_above = max(float(min_raise_top_px), 0.62 * float(min(dy_above, page_pitch)))
+        desc_floor = max(int(min_descender_px), int(round(min_descender_ratio * dy_below)))
+
+        bounded: list[Point] = []
+        for x, y in raised:
+            ny = float(y)
+            if cur_bl:
+                cby = interpolate_baseline(cur_bl, float(x))
+                if ny < cby and prev_bl and prev_x0 <= x <= prev_x1:
+                    pby = interpolate_baseline(prev_bl, float(x))
+                    top_guard = min(pby + float(prev_baseline_guard) * float(dy_above), cby - min_body_above)
+                    if ny < top_guard:
+                        ny = top_guard
+                elif ny >= cby and next_bl and next_x0 <= x <= next_x1:
+                    nby = interpolate_baseline(next_bl, float(x))
+                    bot_limit = max(nby - float(next_baseline_guard) * float(dy_below), cby + float(desc_floor))
+                    if ny > bot_limit:
+                        ny = bot_limit
+            yi = max(0, int(round(ny)))
+            if max_y is not None:
+                yi = min(max_y, yi)
+            bounded.append((int(x), yi))
+
+        by_idx[cur["idx"]] = {
+            "polygon": bounded,
+            "cap_above": int(cap_above),
+            "dy_above": round(float(dy_above), 2),
+            "dy_below": round(float(dy_below), 2),
+            "page_pitch": round(page_pitch, 2),
+        }
+
+    result: list[dict[str, Any]] = []
+    for idx, ln in enumerate(lines):
+        info = by_idx.get(idx)
+        if info is None:
+            info = {
+                "polygon": list(ln.polygon),
+                "cap_above": int(min_raise_top_px),
+                "dy_above": round(page_pitch, 2),
+                "dy_below": round(page_pitch, 2),
+                "page_pitch": round(page_pitch, 2),
+            }
+        result.append(info)
+    return result

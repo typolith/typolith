@@ -9,6 +9,7 @@ from typing import Any, Literal
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
+from typolith.engines.geometry import compute_neighbor_aware_polygons
 from typolith.ir.models import TextLine
 
 RestoreMode = Literal["off", "auto", "restore", "neural"]
@@ -942,3 +943,66 @@ def clean_page_bleedthrough_and_shadows(
         "shadow_drop_before": round(shadow_drop_before, 1),
         "bleed_fraction_before": round(bleed_fraction_before, 4),
     }
+
+
+def add_vertical_paper_padding(
+    crop: Image.Image,
+    *,
+    pad_top_ratio: float = 0.07,
+    min_pad_top: int = 5,
+    pad_bot_ratio: float = 0.04,
+    min_pad_bot: int = 3,
+) -> Image.Image:
+    """Pad a crop vertically with estimated paper tone so lofts/descenders survive tight cuts."""
+    cw, ch = crop.size
+    pad_top = max(int(min_pad_top), int(round(float(pad_top_ratio) * float(ch))))
+    pad_bot = max(int(min_pad_bot), int(round(float(pad_bot_ratio) * float(ch))))
+    if pad_top <= 0 and pad_bot <= 0:
+        return crop
+    arr = np.asarray(crop.convert("RGB"), dtype=np.uint8)
+    bg = _estimate_mask_bg_rgb(arr, None)
+    out = Image.new("RGB", (cw, ch + pad_top + pad_bot), bg)
+    out.paste(crop.convert("RGB"), (0, pad_top))
+    return out
+
+
+def build_neighbor_aware_crops(
+    rgb_image: Image.Image,
+    lines: Sequence[TextLine],
+    *,
+    only_line_ids: set[str] | None = None,
+    dewarp: bool = True,
+    pad_x: int | None = None,
+    pad_top_ratio: float = 0.07,
+    min_pad_top: int = 5,
+    pad_bot_ratio: float = 0.04,
+    min_pad_bot: int = 3,
+) -> dict[str, Image.Image]:
+    """Crop lines using neighbor-bounded polygons while leaving the input lines untouched."""
+    if not lines:
+        return {}
+
+    poly_infos = compute_neighbor_aware_polygons(list(lines), rgb_image.size[1])
+    result: dict[str, Image.Image] = {}
+    for ln, pinfo in zip(lines, poly_infos):
+        if only_line_ids is not None and ln.id not in only_line_ids:
+            continue
+        tmp_ln = ln.model_copy(
+            update={
+                "raw_polygon": list(ln.raw_polygon) if ln.raw_polygon else list(ln.polygon),
+                "polygon": list(pinfo["polygon"]),
+            }
+        )
+        eff_pad_x = compute_adaptive_pad_x(tmp_ln.polygon or tmp_ln.baseline) if pad_x is None else max(0, int(pad_x))
+        if dewarp:
+            cropped = dewarp_baseline_crop(rgb_image, tmp_ln, pad_x=eff_pad_x)[0]
+        else:
+            cropped = crop_masked_line(rgb_image, tmp_ln, pad_x=eff_pad_x)
+        result[ln.id] = add_vertical_paper_padding(
+            cropped,
+            pad_top_ratio=pad_top_ratio,
+            min_pad_top=min_pad_top,
+            pad_bot_ratio=pad_bot_ratio,
+            min_pad_bot=min_pad_bot,
+        )
+    return result

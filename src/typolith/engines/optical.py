@@ -86,6 +86,7 @@ from typolith.engines.quantize import (
 from typolith.engines.preprocess import (
     DEFAULT_RESTORE_MODE,
     RestoreMode,
+    build_neighbor_aware_crops,
     crop_masked_line,
     dewarp_baseline_crop,
     enhance_cinnabar_crop,
@@ -142,6 +143,7 @@ class OnnxModelMeta(BaseModel):
     lexicon_model: str | None = None
     aux_style_labels: list[str] | None = None
     script_profile: str | None = None
+    crop_mode: Literal["standard", "neighbor_aware_v2"] | None = None
 
 
 _COREML_UNFRIENDLY_OPS = frozenset(
@@ -1386,6 +1388,18 @@ class OnnxCtcOpticalEngine:
 
         outputs = self.session.run([self.output_name], {self.input_name: tensor})
         return np.asarray(outputs[0], dtype=np.float32)
+
+    def _uses_neighbor_aware_crop(self) -> bool:
+        """Return True when the loaded optical pack expects neighbor-aware v2 cropping."""
+        if self.meta.crop_mode == "neighbor_aware_v2":
+            return True
+        if self.meta.crop_mode == "standard":
+            return False
+        profile = (self.meta.script_profile or "").strip().lower()
+        if profile == "cu_early_print":
+            return True
+        model_id = (self.meta.model_id or "").lower()
+        return any(tok in model_id for tok in ("early_cyrillic", "early-cyrillic", "cu_early_print"))
 
     def _has_active_book_adapter(self) -> bool:
         """Return True when a calibrated non-noop book adapter is ready on Teacher enc_feat."""
@@ -4245,6 +4259,12 @@ class OnnxCtcOpticalEngine:
                 pending_items.append((idx, line))
 
         crops_by_id: dict[str, Image.Image] = dict(precomputed_crops) if precomputed_crops is not None else {}
+        if pending_items and self._uses_neighbor_aware_crop():
+            missing_ids = {it[1].id for it in pending_items if it[1].id not in crops_by_id}
+            if missing_ids:
+                crops_by_id.update(
+                    build_neighbor_aware_crops(rgb_img, lines, only_line_ids=missing_ids)
+                )
         if eff_recognition_mode == "quality" and not fast_draft and pending_items and not self._has_active_book_adapter():
             missing_crop_lines = [it[1] for it in pending_items if it[1].id not in crops_by_id]
             if missing_crop_lines:
