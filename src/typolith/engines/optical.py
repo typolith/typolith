@@ -76,6 +76,13 @@ from typolith.engines.lex_checker import (
     DocumentLexiconPrior,
     VisualLexicalChecker,
 )
+from typolith.engines.memory_budget import (
+    bucket_line_width,
+    is_low_ram_host,
+    make_ort_run_options,
+    register_session_cache_clearer,
+    should_allow_dynamic_int8_on_cpu,
+)
 from typolith.engines.quantize import (
     build_ort_provider_specs,
     configure_ort_session_options,
@@ -261,6 +268,8 @@ def _select_auto_cpu_precision(
     requested_device: str,
 ) -> Literal["fp32", "int8"]:
     """Pick ``int8`` on CPU only when a cached micro-benchmark shows >= 5% speedup over ``fp32``."""
+    if not should_allow_dynamic_int8_on_cpu():
+        return "fp32"
     heuristic: Literal["fp32", "int8"] = (
         "int8"
         if (sys.platform == "darwin" and platform.machine().lower() in {"arm64", "aarch64"})
@@ -836,6 +845,19 @@ def clear_optical_session_cache() -> None:
         _COREML_BUCKET_CACHE.clear()
 
 
+def _clear_optical_session_cache_count() -> int:
+    with _OPTICAL_SESSION_CACHE_LOCK:
+        cpu_count = len(_OPTICAL_SESSION_CACHE)
+        _OPTICAL_SESSION_CACHE.clear()
+    with _COREML_BUCKET_CACHE_LOCK:
+        cm_count = len(_COREML_BUCKET_CACHE)
+        _COREML_BUCKET_CACHE.clear()
+    return cpu_count + cm_count
+
+
+register_session_cache_clearer(_clear_optical_session_cache_count)
+
+
 def resolve_model_meta_path(model_path: Path, meta_path: Path | None = None) -> Path:
     """Resolve sidecar `.typolith-model.json` metadata path for an `.onnx` file."""
     if meta_path is not None:
@@ -1386,7 +1408,19 @@ class OnnxCtcOpticalEngine:
                 except Exception:
                     self._coreml_enabled = False
 
-        outputs = self.session.run([self.output_name], {self.input_name: tensor})
+        w_axis = 3 if self.meta.input_layout == "NCHW" else 2
+        ten_w = int(tensor.shape[w_axis]) if tensor.ndim >= 4 else 0
+        if ten_w >= 2048:
+            try:
+                outputs = self.session.run(
+                    [self.output_name],
+                    {self.input_name: tensor},
+                    run_options=make_ort_run_options(shrink_arena=True),
+                )
+            except TypeError:
+                outputs = self.session.run([self.output_name], {self.input_name: tensor})
+        else:
+            outputs = self.session.run([self.output_name], {self.input_name: tensor})
         return np.asarray(outputs[0], dtype=np.float32)
 
     def _uses_neighbor_aware_crop(self) -> bool:
@@ -3853,9 +3887,17 @@ class OnnxCtcOpticalEngine:
                     results[i] = self._run_logits(tensors[i])
                 continue
             orig_ws = [int(t.shape[w_axis]) for t in chunk]
-            batch_w = max(orig_ws)
-            if batch_w % mult:
-                batch_w += mult - batch_w % mult
+            raw_batch_w = max(orig_ws)
+            if raw_batch_w <= 4096 and is_low_ram_host():
+                batch_w = bucket_line_width(
+                    raw_batch_w,
+                    width_multiple=mult,
+                    max_width=max(raw_batch_w, int(self.meta.max_width)),
+                )
+            else:
+                batch_w = raw_batch_w
+                if batch_w % mult:
+                    batch_w += mult - batch_w % mult
             sample_shape = list(chunk[0].shape[1:])
             sample_shape[w_axis - 1] = batch_w
             batch_arr = np.full((len(chunk), *sample_shape), pad_val, dtype=np.float32)
@@ -3865,10 +3907,18 @@ class OnnxCtcOpticalEngine:
                 else:
                     batch_arr[k, :, :ow, :] = ten[0]
             try:
-                raw = np.asarray(
-                    self.session.run([self.output_name], {self.input_name: batch_arr})[0],
-                    dtype=np.float32,
-                )
+                if batch_w >= 2048:
+                    try:
+                        run_out = self.session.run(
+                            [self.output_name],
+                            {self.input_name: batch_arr},
+                            run_options=make_ort_run_options(shrink_arena=True),
+                        )
+                    except TypeError:
+                        run_out = self.session.run([self.output_name], {self.input_name: batch_arr})
+                else:
+                    run_out = self.session.run([self.output_name], {self.input_name: batch_arr})
+                raw = np.asarray(run_out[0], dtype=np.float32)
                 if raw.ndim != 3 or raw.shape[0] != len(chunk):
                     raise ValueError("unexpected batched output shape")
             except Exception:

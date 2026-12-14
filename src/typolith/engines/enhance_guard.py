@@ -8,6 +8,8 @@ from typing import Any
 import numpy as np
 from PIL import Image, ImageFilter
 
+from typolith.engines.memory_budget import downsample_for_analysis
+
 BLEED_THRESHOLD_DEFAULT = 0.080
 BLEED_THRESHOLD_CINNABAR_SHARP = 0.140
 
@@ -198,21 +200,32 @@ def assess_enhanced_discrepancy(
     if orig_rgb is None or enh_rgb is None:
         return _empty_report()
     try:
-        orig = orig_rgb.convert("RGB")
-        enh = enh_rgb.convert("RGB")
+        orig_w, orig_h = orig_rgb.size
+        if orig_w < 8 or orig_h < 8:
+            return _empty_report()
+        orig = downsample_for_analysis(orig_rgb, max_side=1536)
+        if orig.mode != "RGB":
+            orig = orig.convert("RGB")
+        w, h = orig.size
+        enh = enh_rgb if enh_rgb.size == (w, h) else enh_rgb.resize((w, h), Image.Resampling.BILINEAR)
+        if enh.mode != "RGB":
+            enh = enh.convert("RGB")
     except Exception:
         return _empty_report()
 
-    w, h = orig.size
-    if w < 8 or h < 8:
-        return _empty_report()
-    if enh.size != orig.size:
-        enh = enh.resize((w, h), Image.Resampling.BILINEAR)
+    scale_x = float(orig_w) / float(max(1, w))
+    scale_y = float(orig_h) / float(max(1, h))
 
     o = np.asarray(orig, dtype=np.float32)
-    e = np.asarray(enh, dtype=np.float32)
     ink_o, grad_o = _ink_fields(o)
+    chroma_o = o.max(axis=2) - o.min(axis=2)
+    del o
+
+    e = np.asarray(enh, dtype=np.float32)
     ink_e, grad_e = _ink_fields(e)
+    chroma_e = e.max(axis=2) - e.min(axis=2)
+    del e
+
     p98 = float(np.percentile(ink_o, 98)) if ink_o.size else 0.0
 
     thin = (ink_o >= max(18.0, 0.22 * p98)) & (grad_o >= max(10.0, 0.14 * p98))
@@ -220,8 +233,6 @@ def assess_enhanced_discrepancy(
     lost_thin = thin & (ink_e < 0.40 * ink_o) & (grad_e < 0.45 * grad_o)
     thin_ratio = float(int(lost_thin.sum())) / max(1, thin_count)
 
-    chroma_o = o.max(axis=2) - o.min(axis=2)
-    chroma_e = e.max(axis=2) - e.min(axis=2)
     color = (chroma_o >= 28.0) & (ink_o >= 16.0)
     color_count = int(color.sum())
     lost_color = color & (chroma_e < 0.40 * chroma_o)
@@ -253,7 +264,13 @@ def assess_enhanced_discrepancy(
                 kind, sev = "color_loss", c_loss
             if kind is None:
                 continue
-            flagged.append({"bbox": [x0, y0, x1, y1], "kind": kind, "severity": round(float(sev), 4)})
+            bbox = [
+                int(round(x0 * scale_x)),
+                int(round(y0 * scale_y)),
+                int(round(x1 * scale_x)),
+                int(round(y1 * scale_y)),
+            ]
+            flagged.append({"bbox": bbox, "kind": kind, "severity": round(float(sev), 4)})
 
     flagged.sort(key=lambda item: item["severity"], reverse=True)
     flagged = flagged[:_MAX_REGIONS]

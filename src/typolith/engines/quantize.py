@@ -18,6 +18,16 @@ from PIL import Image, ImageDraw
 if TYPE_CHECKING:
     from typolith.engines.optical import PowerMode
 
+from typolith.engines.memory_budget import (
+    MemoryBudgetConfig,
+    configure_low_ram_ort_options,
+    detect_cpu_isa_features,
+    detect_total_ram_gb,
+    is_low_ram_host,
+    read_process_rss_mb,
+    should_allow_dynamic_int8_on_cpu,
+)
+
 _INT8_LOCKS_GUARD = threading.Lock()
 _INT8_LOCKS: dict[str, threading.Lock] = {}
 
@@ -108,6 +118,7 @@ def configure_ort_session_options(
         sess_options.enable_mem_pattern = False
         if hasattr(ort, "ExecutionMode"):
             sess_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    configure_low_ram_ort_options(sess_options, dynamic_shape=True)
 
 
 def detect_hardware_profile() -> dict[str, Any]:
@@ -158,11 +169,20 @@ def detect_hardware_profile() -> dict[str, Any]:
     else:
         kraken_default_device = torch_device
 
+    cpu_isa = detect_cpu_isa_features()
+    total_ram_gb = detect_total_ram_gb()
+    budget_cfg = MemoryBudgetConfig.from_env()
     return {
         "platform": sys.platform,
         "system": platform.system(),
         "machine": platform.machine(),
         "cpu_count": max(1, int(os.cpu_count() or 1)),
+        "cpu_isa": cpu_isa,
+        "total_ram_gb": round(total_ram_gb, 2) if total_ram_gb is not None else None,
+        "low_ram_host": is_low_ram_host(budget_cfg.low_ram_threshold_gb),
+        "memory_budget_mb": budget_cfg.hard_budget_mb,
+        "process_rss_mb": round(read_process_rss_mb(), 1),
+        "dynamic_int8_recommended": should_allow_dynamic_int8_on_cpu(cpu_isa),
         "onnxruntime_available": ort_spec is not None,
         "onnxruntime_version": ort_version,
         "available_providers": available_providers,

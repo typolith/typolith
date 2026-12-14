@@ -1324,9 +1324,9 @@ class TypolithProject:
         geo_ops = [op for op in applied_ops if op not in ("spine_shadow", "bleedthrough")]
 
         def _bg_luma_p90(img: Image.Image) -> float:
-            arr_f = np.asarray(img, dtype=np.float32)
-            lum = 0.299 * arr_f[:, :, 0] + 0.587 * arr_f[:, :, 1] + 0.114 * arr_f[:, :, 2]
-            return round(float(np.percentile(lum, 90.0)), 1)
+            from typolith.engines.memory_budget import compute_downsampled_luma_p90
+
+            return compute_downsampled_luma_p90(img, max_side=1024)
 
         if not metrics.get("applied"):
             if previously_rectified:
