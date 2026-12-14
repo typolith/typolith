@@ -9,6 +9,7 @@ import os
 import re
 import socket
 import sys
+import tempfile
 import threading
 import unicodedata
 import webbrowser
@@ -29,12 +30,14 @@ from typolith.engines.quantize import (
     build_turbo_int8_model,
     detect_hardware_profile,
 )
+from typolith.engines.field_gate import scan_project_field_gate
 from typolith.eval import (
     compare_models_ab,
     evaluate_against_reference,
     evaluate_verified_lines,
 )
 from typolith.exporters import export_project
+from typolith.fonts.registry import verify_bundled_fonts
 from typolith.proofread import (
     VALID_ALPHABET_PROFILES,
     VALID_CLUSTER_FILTERS,
@@ -66,6 +69,7 @@ from typolith.proofread import (
 from typolith.proofread.collab import merge_quire_into_project, split_project_into_quires
 from typolith.proofread.factory import audit_project_quality, render_quality_audit_html, run_factory_batch
 from typolith.storage import packs as _packs
+from typolith.storage.portable import export_portable_backup_zip, restore_portable_backup_zip
 from typolith.storage.project import TypolithProject, parse_page_range
 from typolith.train.metrics import compute_cer
 
@@ -749,6 +753,33 @@ def _cmd_batch(args: argparse.Namespace) -> int:
     if args.source:
         proj.import_source(Path(args.source), dpi=args.dpi)
 
+    field_gate_report: dict[str, object] | None = None
+    field_gate_high_count = 0
+    if getattr(args, "field_gate", False) or getattr(args, "field_gate_strict", False):
+        field_gate_report = scan_project_field_gate(proj)
+        findings = field_gate_report.get("findings") or []
+        field_gate_high_count = sum(
+            1 for item in findings if isinstance(item, dict) and item.get("severity") == "high"
+        )
+        if getattr(args, "field_gate_strict", False) and field_gate_high_count > 0:
+            early_summary = {
+                "pages": len(proj.manifest.pages),
+                "processed": 0,
+                "skipped_verified": [],
+                "skipped_empty": [],
+                "styles_updated_lines": 0,
+                "field_gate": field_gate_report,
+                "field_gate_high_count": field_gate_high_count,
+                "aborted_by_field_gate": True,
+                "stats": proj.index.get_stats(),
+                "exports": {},
+            }
+            if getattr(args, "summary_json", None):
+                _write_json_atomic(Path(args.summary_json), early_summary)
+            if not getattr(args, "quiet", False):
+                print(json.dumps(early_summary, ensure_ascii=False, indent=2))
+            return 2
+
     all_pages = list(proj.manifest.pages)
     if args.scope == "unverified":
         summaries = proj.index.list_pages()
@@ -891,22 +922,93 @@ def _cmd_batch(args: argparse.Namespace) -> int:
         exports["epub3"] = export_project(
             proj, "epub3", Path(args.export_epub3), dehyphenate=args.dehyphenate
         )
+    if getattr(args, "export_pagexml", None):
+        exports["pagexml"] = export_project(proj, "pagexml", Path(args.export_pagexml))
+    if getattr(args, "export_iiif", None):
+        exports["iiif"] = export_project(proj, "iiif", Path(args.export_iiif))
 
-    print(
-        json.dumps(
-            {
-                "pages": len(targets),
-                "processed": len(processed_pages),
-                "skipped_verified": skipped_verified,
-                "skipped_empty": skipped_empty,
-                "styles_updated_lines": styles_updated_lines,
-                "stats": proj.index.get_stats(),
-                "exports": exports,
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
+    summary_payload: dict[str, object] = {
+        "pages": len(targets),
+        "processed": len(processed_pages),
+        "skipped_verified": skipped_verified,
+        "skipped_empty": skipped_empty,
+        "styles_updated_lines": styles_updated_lines,
+        "stats": proj.index.get_stats(),
+        "exports": exports,
+    }
+    if field_gate_report is not None:
+        summary_payload["field_gate"] = field_gate_report
+        summary_payload["field_gate_high_count"] = field_gate_high_count
+
+    if getattr(args, "summary_json", None):
+        _write_json_atomic(Path(args.summary_json), summary_payload)
+    if not getattr(args, "quiet", False):
+        print(json.dumps(summary_payload, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _write_json_atomic(out_path: Path, payload: object) -> None:
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    with tempfile.NamedTemporaryFile(
+        dir=out_path.parent,
+        prefix=f".{out_path.name}.",
+        suffix=".tmp",
+        delete=False,
+    ) as tf:
+        tmp_path = Path(tf.name)
+    try:
+        tmp_path.write_text(text, encoding="utf-8")
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+
+
+def _cmd_field_gate(args: argparse.Namespace) -> int:
+    proj = TypolithProject.open_project(Path(args.project))
+    report = scan_project_field_gate(
+        proj,
+        page_id=getattr(args, "page_id", None),
+        blur_threshold=float(args.blur_threshold),
+        near_dup_hamming=int(args.near_dup_hamming),
     )
+    high_count = sum(
+        1
+        for item in (report.get("findings") or [])
+        if isinstance(item, dict) and item.get("severity") == "high"
+    )
+    report["high_severity_count"] = high_count
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    if getattr(args, "strict", False) and high_count > 0:
+        return 2
+    return 0
+
+
+def _cmd_backup(args: argparse.Namespace) -> int:
+    proj = TypolithProject.open_project(Path(args.project))
+    report = export_portable_backup_zip(proj, Path(args.out_zip))
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_restore(args: argparse.Namespace) -> int:
+    report = restore_portable_backup_zip(
+        Path(args.archive_zip),
+        Path(args.dest_dir),
+        overwrite=bool(getattr(args, "overwrite", False)),
+    )
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_fonts(args: argparse.Namespace) -> int:
+    report = verify_bundled_fonts()
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    if getattr(args, "verify", False) and not report.get("ok"):
+        return 1
     return 0
 
 
@@ -1909,12 +2011,57 @@ def build_parser() -> argparse.ArgumentParser:
     p_bat.add_argument("--export-dict-sqlite", default=None, help="Optional structured dictionary SQLite FTS5 output path")
     p_bat.add_argument("--export-html-reader", default=None, help="Optional Offline HTML Reader .zip output path")
     p_bat.add_argument("--export-epub3", default=None, help="Optional EPUB 3.3 output path")
+    p_bat.add_argument("--export-pagexml", default=None, help="Optional PAGE XML folder or .zip output path")
+    p_bat.add_argument("--export-iiif", default=None, help="Optional IIIF annotations JSON output path")
     p_bat.add_argument(
         "--dehyphenate",
         action="store_true",
         help="Join end-of-line broken words in DOCX, Markdown, TEI, TEI Lex-0, and HTML Reader exports",
     )
+    p_bat.add_argument(
+        "--field-gate",
+        action="store_true",
+        help="Run non-destructive field-photo quality gate before processing and include report in summary",
+    )
+    p_bat.add_argument(
+        "--field-gate-strict",
+        action="store_true",
+        help="Abort batch with exit code 2 (without modifying files) when field-gate finds high-severity issues",
+    )
+    p_bat.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Suppress summary JSON output on stdout",
+    )
+    p_bat.add_argument(
+        "--summary-json",
+        default=None,
+        help="Optional path to atomically write batch JSON summary",
+    )
     p_bat.set_defaults(func=_cmd_batch)
+
+    p_fg = sub.add_parser("field-gate", help="Run non-destructive field-photo quality gate")
+    p_fg.add_argument("project", help="Existing Typolith project directory")
+    p_fg.add_argument("--page-id", default=None, help="Optional single page ID to inspect")
+    p_fg.add_argument("--blur-threshold", type=float, default=45.0, help="Sharpness blur threshold (default: 45.0)")
+    p_fg.add_argument("--near-dup-hamming", type=int, default=4, help="Max dHash Hamming distance for near-duplicates")
+    p_fg.add_argument("--strict", action="store_true", help="Exit with code 2 when high-severity findings exist")
+    p_fg.set_defaults(func=_cmd_field_gate)
+
+    p_bk = sub.add_parser("backup", help="Export integrity-verified portable project zip archive")
+    p_bk.add_argument("project", help="Existing Typolith project directory")
+    p_bk.add_argument("out_zip", help="Output archive path (.zip)")
+    p_bk.set_defaults(func=_cmd_backup)
+
+    p_rs = sub.add_parser("restore", help="Verify and restore a portable project archive to a directory")
+    p_rs.add_argument("archive_zip", help="Portable archive path (.zip)")
+    p_rs.add_argument("dest_dir", help="Destination project directory")
+    p_rs.add_argument("--overwrite", action="store_true", help="Replace non-empty destination directory")
+    p_rs.set_defaults(func=_cmd_restore)
+
+    p_fn = sub.add_parser("fonts", help="Inspect or verify bundled SIL OFL fonts")
+    p_fn.add_argument("--verify", action="store_true", help="Exit with code 1 if required bundled fonts or checksums fail")
+    p_fn.set_defaults(func=_cmd_fonts)
 
     p_qa = sub.add_parser("qa", help="Run document QA checks (homoglyphs, dangling marks, empty/stub lines)")
     p_qa.add_argument("project", help="Existing Typolith project directory")

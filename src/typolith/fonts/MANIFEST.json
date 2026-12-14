@@ -1,0 +1,62 @@
+{
+  "schema_version": "1",
+  "license": "SIL OFL 1.1",
+  "license_file": "OFL-1.1.txt",
+  "fonts": [
+    {
+      "family": "PonomarUnicode",
+      "filename": "PonomarUnicode.ttf",
+      "bundled": true,
+      "license": "SIL OFL 1.1",
+      "sha256": "506904fa39117b6021c04a81008c918de66531d14f2515feb33bb96835a0f28b",
+      "bytes": 225580,
+      "scripts": ["cu", "en-liturgical"]
+    },
+    {
+      "family": "NotoSerif-Regular",
+      "filename": "NotoSerif-Regular.ttf",
+      "bundled": true,
+      "license": "SIL OFL 1.1",
+      "sha256": "df50d63b8b78e6e112a45e29ac092ceab9ac29194614c6efdbe7828d2e2c198f",
+      "bytes": 1466304,
+      "scripts": ["ru", "en", "el", "la"]
+    },
+    {
+      "family": "NotoSerif-Italic",
+      "filename": "NotoSerif-Italic.ttf",
+      "bundled": true,
+      "license": "SIL OFL 1.1",
+      "sha256": "c88f17857d4dff92c0d3dbd6edbed86719bc1669fa89eb06b402ffe0fb050a9e",
+      "bytes": 1903460,
+      "scripts": ["ru", "en", "el", "la"]
+    },
+    {
+      "family": "Fedorovsk",
+      "filename": "FedorovskUnicode.ttf",
+      "bundled": false,
+      "license": "SIL OFL 1.1",
+      "scripts": ["cu", "sk"]
+    },
+    {
+      "family": "Vilnius",
+      "filename": "VilniusUnicode.ttf",
+      "bundled": false,
+      "license": "SIL OFL 1.1",
+      "scripts": ["cu", "sk"]
+    },
+    {
+      "family": "Monomakh",
+      "filename": "MonomakhUnicode.ttf",
+      "bundled": false,
+      "license": "SIL OFL 1.1",
+      "scripts": ["cu", "sk"]
+    },
+    {
+      "family": "Shafarik",
+      "filename": "Shafarik-Regular.ttf",
+      "bundled": false,
+      "license": "SIL OFL 1.1",
+      "scripts": ["cu", "sk"]
+    }
+  ]
+}

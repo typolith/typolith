@@ -1,0 +1,29 @@
+{
+  "app_name": "Typolith",
+  "package_name": "typolith",
+  "version": "0.4.3",
+  "entry_script": "src/typolith/cli.py",
+  "bundled_dirs": [
+    "src/typolith/static",
+    "src/typolith/fonts",
+    "src/typolith/assets"
+  ],
+  "offline_install": true,
+  "macos": {
+    "artifact": "Typolith-0.4.3-macos.dmg",
+    "bundle_id": "org.slovesitsa.typolith",
+    "min_macos": "12.0",
+    "arch": ["arm64", "x86_64"],
+    "codesign_env": "APPLE_CODESIGN_IDENTITY",
+    "notary_profile_env": "APPLE_NOTARY_PROFILE"
+  },
+  "windows": {
+    "artifact": "Typolith-0.4.3-win64-setup.exe",
+    "min_windows": "10",
+    "arch": "x86_64",
+    "target_ram_gb": 8,
+    "ort_profile": "fp32",
+    "signtool_cert_env": "WIN_SIGNTOOL_CERT_SHA1",
+    "timestamp_url_env": "WIN_TIMESTAMP_URL"
+  }
+}
