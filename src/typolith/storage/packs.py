@@ -21,6 +21,12 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from typolith.storage.pack_contract import (
+    plan_recalibration_and_tests,
+    validate_pack_contract,
+    verify_shared_resources,
+)
+
 PACK_SCHEMA = "typolith-pack/1.0"
 PACK_SUFFIX = ".typolith-pack"
 MANIFEST_NAME = "pack.json"
@@ -297,6 +303,10 @@ def _validate_manifest(raw: Any) -> dict[str, Any]:
     for role in ALL_ROLES:
         if roles.count(role) > 1:
             raise PackError(f"Role {role!r} declared more than once")
+    if raw.get("contract") is not None:
+        errs = validate_pack_contract(raw["contract"], declared_files=files)
+        if errs:
+            raise PackError(f"Invalid pack contract: {'; '.join(errs)}")
     return raw
 
 
@@ -387,6 +397,7 @@ def create_pack(
     domain_profile: dict | Path | None = None,
     charlm_bin: Path | None = None,
     runtime_hints: dict[str, Any] | None = None,
+    contract: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a deterministic ``.typolith-pack`` archive and return its manifest."""
     if not PACK_ID_RE.match(pack_id or ""):
@@ -508,6 +519,11 @@ def create_pack(
     if effective_hints:
         _check_runtime_hints(effective_hints)
         manifest["runtime_hints"] = json.loads(json.dumps(effective_hints))
+    if contract is not None:
+        contract_errs = validate_pack_contract(contract, declared_files=manifest["files"])
+        if contract_errs:
+            raise PackError(f"Invalid pack contract: {'; '.join(contract_errs)}")
+        manifest["contract"] = json.loads(json.dumps(contract, allow_nan=False))
     manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
     out_path = Path(out_path)
@@ -545,6 +561,50 @@ def verify_pack(pack_path: Path) -> dict[str, Any]:
     except (OSError, zipfile.BadZipFile, RuntimeError, NotImplementedError) as exc:
         return {"ok": False, "errors": [f"Cannot read pack: {exc}"], "manifest": None, "verified_files": 0}
     return {"ok": True, "errors": [], "manifest": manifest, "verified_files": len(payload)}
+
+
+def verify_pack_with_shared(
+    pack_path: Path,
+    shared_dirs: list[Path] | None = None,
+) -> dict[str, Any]:
+    """Verify a pack archive plus any declared contract and shared resources."""
+    rep = verify_pack(pack_path)
+    if not rep["ok"]:
+        return {
+            **rep,
+            "has_contract": False,
+            "contract_ok": False,
+            "shared_ok": False,
+            "shared_report": None,
+        }
+    manifest = rep["manifest"] or {}
+    contract = manifest.get("contract")
+    if contract is None:
+        return {
+            **rep,
+            "has_contract": False,
+            "contract_ok": True,
+            "shared_ok": True,
+            "shared_report": {"ok": True, "checked": 0, "missing": [], "mismatched": [], "resolved": {}},
+        }
+    default_models_dir = Path(__file__).resolve().parents[1] / "assets" / "models"
+    dirs = list(shared_dirs) if shared_dirs is not None else [default_models_dir]
+    shared_rep = verify_shared_resources(contract, dirs)
+    errors = list(rep["errors"])
+    for item in shared_rep["missing"]:
+        errors.append(f"Missing shared resource: {item}")
+    for item in shared_rep["mismatched"]:
+        errors.append(f"Mismatched shared resource: {item}")
+    return {
+        "ok": bool(shared_rep["ok"]),
+        "errors": errors,
+        "manifest": manifest,
+        "verified_files": rep["verified_files"],
+        "has_contract": True,
+        "contract_ok": True,
+        "shared_ok": bool(shared_rep["ok"]),
+        "shared_report": shared_rep,
+    }
 
 
 # ------------------------------------------------------------------ install

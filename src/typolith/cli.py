@@ -69,6 +69,7 @@ from typolith.proofread import (
 from typolith.proofread.collab import merge_quire_into_project, split_project_into_quires
 from typolith.proofread.factory import audit_project_quality, render_quality_audit_html, run_factory_batch
 from typolith.storage import packs as _packs
+from typolith.storage.pack_contract import plan_recalibration_and_tests
 from typolith.storage.portable import export_portable_backup_zip, restore_portable_backup_zip
 from typolith.storage.project import TypolithProject, parse_page_range
 from typolith.train.metrics import compute_cer
@@ -1425,6 +1426,58 @@ def _cmd_pack(args: argparse.Namespace) -> int:
                 description=args.description,
             )
             _print_json({"exported": str(args.out), "manifest": manifest})
+        elif action == "contract":
+            default_shared = [Path(__file__).resolve().parent / "assets" / "models"]
+            shared_dirs = [Path(d) for d in args.shared_dir] if args.shared_dir else default_shared
+            try:
+                report = _packs.verify_pack_with_shared(Path(args.pack), shared_dirs=shared_dirs)
+            except _packs.PackError as exc:
+                err_payload = {"ok": False, "has_contract": False, "errors": [str(exc)]}
+                if args.json:
+                    _print_json(err_payload)
+                else:
+                    print(f"Contract error: {exc}", file=sys.stderr)
+                return 2
+            manifest = report.get("manifest") or {}
+            contract_obj = manifest.get("contract")
+            if not report.get("ok") or not report.get("has_contract") or contract_obj is None:
+                if not report.get("has_contract") and report.get("ok"):
+                    report["errors"] = list(report.get("errors") or []) + ["Pack manifest declares no contract"]
+                    report["ok"] = False
+                if args.json:
+                    _print_json(report)
+                else:
+                    print("; ".join(report.get("errors") or ["Contract verification failed"]), file=sys.stderr)
+                return 2
+            payload: dict[str, object] = {
+                "ok": True,
+                "pack_id": manifest.get("id"),
+                "version": manifest.get("version"),
+                "has_contract": True,
+                "contract": contract_obj,
+                "shared_report": report.get("shared_report"),
+            }
+            if args.diff_against:
+                other_path = Path(args.diff_against)
+                if other_path.suffix == _packs.PACK_SUFFIX:
+                    other_manifest = _packs.inspect_pack(other_path)
+                    other_contract = other_manifest.get("contract")
+                    if not isinstance(other_contract, dict):
+                        raise _packs.PackError(f"Comparison pack declares no contract: {other_path}")
+                else:
+                    raw_other = json.loads(other_path.read_text(encoding="utf-8"))
+                    other_contract = raw_other.get("contract") if isinstance(raw_other, dict) and "contract" in raw_other else raw_other
+                    if not isinstance(other_contract, dict):
+                        raise _packs.PackError(f"Comparison file is not a valid contract JSON: {other_path}")
+                payload["plan"] = plan_recalibration_and_tests(other_contract, contract_obj)
+            if args.json:
+                _print_json(payload)
+            else:
+                print(
+                    f"Contract OK: {payload['pack_id']} v{payload['version']} "
+                    f"(shared checked={report['shared_report']['checked']})"
+                )
+            return 0
         else:  # pragma: no cover - argparse enforces choices
             raise ValueError(f"Unknown pack action: {action}")
     except _packs.PackError as exc:
@@ -2459,6 +2512,13 @@ def build_parser() -> argparse.ArgumentParser:
     pk_ex.add_argument("--license", default="")
     _models_flags(pk_ex, packs=False)
     pk_ex.set_defaults(func=_cmd_pack)
+
+    pk_ct = pk_sub.add_parser("contract", help="Verify pack contract, shared resources, and recalibration plan")
+    pk_ct.add_argument("pack", help=".typolith-pack file")
+    pk_ct.add_argument("--shared-dir", action="append", default=None, help="Shared model directory (repeatable)")
+    pk_ct.add_argument("--diff-against", default=None, help="Older .typolith-pack or contract JSON for impact planning")
+    pk_ct.add_argument("--json", action="store_true", help="Output result as JSON")
+    pk_ct.set_defaults(func=_cmd_pack)
 
     p_au = sub.add_parser("audit", help="Book-wide quality audit (metrics, flagged ranges, review queue)")
     p_au.add_argument("project", help="Existing Typolith project directory")
