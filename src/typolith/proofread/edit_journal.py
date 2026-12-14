@@ -107,6 +107,16 @@ def begin_journal_op(
     now = datetime.now(timezone.utc)
     op_id = f"{origin}_{now.strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:8]}"
     iso_utc = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    state_db = getattr(project, "state_db", None)
+    if state_db is not None:
+        state_db.import_legacy_jsonl(journal_path(project))
+        state_db.record_journal_op(
+            op_id,
+            origin=origin,
+            entries=entries,
+            label=label,
+            created_at=iso_utc,
+        )
     _atomic_append_line(
         journal_path(project),
         {
@@ -169,6 +179,13 @@ def list_journal_ops(
     limit: int = 50,
     include_rolled_back: bool = True,
 ) -> list[dict[str, Any]]:
+    state_db = getattr(project, "state_db", None)
+    if state_db is not None:
+        state_db.import_legacy_jsonl(journal_path(project))
+        return state_db.list_journal_ops(
+            limit=limit,
+            include_rolled_back=include_rolled_back,
+        )
     records = _read_journal_records(journal_path(project))
     rolled_back = _rolled_back_ids(records)
     summaries: list[dict[str, Any]] = []
@@ -201,6 +218,10 @@ def list_journal_ops(
 def get_latest_line_origins(
     project: TypolithProject,
 ) -> dict[tuple[str, str], str]:
+    state_db = getattr(project, "state_db", None)
+    if state_db is not None:
+        state_db.import_legacy_jsonl(journal_path(project))
+        return state_db.get_latest_line_origins()
     records = _read_journal_records(journal_path(project))
     rolled_back = _rolled_back_ids(records)
     origins: dict[tuple[str, str], str] = {}
@@ -226,48 +247,62 @@ def rollback_journal_op(
     force: bool = False,
 ) -> dict[str, Any]:
     with project._lock:
-        records = _read_journal_records(journal_path(project))
-        rolled_back = _rolled_back_ids(records)
-
+        state_db = getattr(project, "state_db", None)
         target: dict[str, Any] | None = None
-        if op_id is not None:
-            for rec in records:
-                if rec.get("event") == "op" and rec.get("op_id") == op_id:
+        if state_db is not None:
+            state_db.import_legacy_jsonl(journal_path(project))
+            target, rolled_back = state_db.get_journal_op(op_id)
+            if op_id is not None:
+                if target is None:
+                    raise KeyError(op_id)
+                if op_id in rolled_back:
+                    raise ValueError(f"op already rolled back: {op_id}")
+            elif target is None:
+                raise FileNotFoundError("no active operation to roll back")
+        else:
+            records = _read_journal_records(journal_path(project))
+            rolled_back = _rolled_back_ids(records)
+            if op_id is not None:
+                for rec in records:
+                    if rec.get("event") == "op" and rec.get("op_id") == op_id:
+                        target = rec
+                        break
+                if target is None:
+                    raise KeyError(op_id)
+                if op_id in rolled_back:
+                    raise ValueError(f"op already rolled back: {op_id}")
+            else:
+                for rec in reversed(records):
+                    if rec.get("event") != "op":
+                        continue
+                    rid = rec.get("op_id")
+                    if not rid or rid in rolled_back:
+                        continue
+                    if rec.get("origin") == "user":
+                        continue
                     target = rec
                     break
-            if target is None:
-                raise KeyError(op_id)
-            if op_id in rolled_back:
-                raise ValueError(f"op already rolled back: {op_id}")
-        else:
-            for rec in reversed(records):
-                if rec.get("event") != "op":
-                    continue
-                rid = rec.get("op_id")
-                if not rid or rid in rolled_back:
-                    continue
-                if rec.get("origin") == "user":
-                    continue
-                target = rec
-                break
-            if target is None:
-                raise FileNotFoundError("no active operation to roll back")
+                if target is None:
+                    raise FileNotFoundError("no active operation to roll back")
 
         target_id = str(target.get("op_id"))
         target_origin = target.get("origin")
 
+        orig_pages: dict[str, Any] = {}
         page_cache: dict[str, Any] = {}
         pages_changed: set[str] = set()
         lines_restored = 0
         skipped_modified: list[dict[str, Any]] = []
 
-        for entry in target.get("lines") or []:
+        for entry in target.get("lines") or target.get("entries") or []:
             pid = entry.get("page_id")
             if not pid or pid not in project.manifest.pages:
                 continue
             page = page_cache.get(pid)
             if page is None:
-                page = read_page_xml(_page_xml_path(project, pid), page_id=pid)
+                loaded = project.get_page(pid)
+                orig_pages[pid] = loaded.model_copy(deep=True)
+                page = loaded.model_copy(deep=True)
                 page_cache[pid] = page
             matched = None
             for region in page.regions:
@@ -309,33 +344,51 @@ def rollback_journal_op(
             pages_changed.add(pid)
 
         pages_restored = sorted(pages_changed)
-        for pid in pages_restored:
-            project.save_page(page_cache[pid])
+        saved_pids: list[str] = []
+        try:
+            for pid in pages_restored:
+                project.save_page(page_cache[pid])
+                saved_pids.append(pid)
+        except BaseException:
+            for prev_pid in reversed(saved_pids):
+                try:
+                    project.save_page(orig_pages[prev_pid])
+                except BaseException:
+                    pass
+            raise
 
         iso_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        _atomic_append_line(
-            journal_path(project),
-            {
-                "event": "rollback",
-                "target_op_id": target_id,
-                "created_at": iso_utc,
-                "lines_restored": lines_restored,
-                "skipped_modified": skipped_modified,
-            },
-        )
+        rb_payload = {
+            "event": "rollback",
+            "target_op_id": target_id,
+            "created_at": iso_utc,
+            "lines_restored": lines_restored,
+            "skipped_modified": skipped_modified,
+        }
+        if state_db is not None:
+            state_db.record_journal_rollback(
+                target_id,
+                created_at=iso_utc,
+                payload=rb_payload,
+            )
+        _atomic_append_line(journal_path(project), rb_payload)
 
-        remaining = _read_journal_records(journal_path(project))
-        remaining_rb = _rolled_back_ids(remaining)
-        undo_available = False
-        for rec in remaining:
-            if rec.get("event") != "op":
-                continue
-            rid = rec.get("op_id")
-            if not rid or rid in remaining_rb:
-                continue
-            if rec.get("origin") != "user":
-                undo_available = True
-                break
+        if state_db is not None:
+            next_op, _ = state_db.get_journal_op(None)
+            undo_available = next_op is not None
+        else:
+            remaining = _read_journal_records(journal_path(project))
+            remaining_rb = _rolled_back_ids(remaining)
+            undo_available = False
+            for rec in remaining:
+                if rec.get("event") != "op":
+                    continue
+                rid = rec.get("op_id")
+                if not rid or rid in remaining_rb:
+                    continue
+                if rec.get("origin") != "user":
+                    undo_available = True
+                    break
 
         return {
             "op_id": target_id,

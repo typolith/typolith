@@ -10,11 +10,13 @@ import shutil
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from typolith.ir.models import ColorSpan, Hypothesis, TextLine
 from typolith.storage.pagexml import read_page_xml
-from typolith.storage.project import TypolithProject
+
+if TYPE_CHECKING:
+    from typolith.storage.project import TypolithProject
 
 _VALID_MERGE_STRATEGIES = {"three-way", "ours", "theirs"}
 _SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")

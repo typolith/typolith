@@ -46,6 +46,10 @@ from typolith.storage.alto_import import is_alto_xml, read_alto_xml
 from typolith.storage.iiif import fetch_iiif_image_rgb, load_iiif_manifest
 from typolith.storage.index import ProjectIndex
 from typolith.storage.pagexml import read_page_xml, write_page_xml
+from typolith.storage.state_db import (
+    ProjectStateDB,
+    merge_ocr_preserving_verified,
+)
 from typolith.storage.processing_log import (
     append_processing_log,
     make_log_entry,
@@ -424,6 +428,7 @@ class TypolithProject:
         self._manifest: ProjectManifest | None = None
         self._lock = _project_lock(self.root)
         self.index = ProjectIndex(self.db_path)
+        self.state_db = ProjectStateDB(self.db_path)
         self.last_arbitration_report: dict[str, Any] | None = None
         self.last_routing_report: dict[str, Any] | None = None
         self.last_runtime_info: dict[str, Any] | None = None
@@ -2079,10 +2084,33 @@ class TypolithProject:
         manifest = self.manifest
         if page_id not in manifest.pages:
             raise KeyError(f"Unknown page_id: {page_id}")
+        page_index = manifest.pages.index(page_id)
         xml_path = self.page_xml_dir / f"{page_id}.xml"
+        snap = self.state_db.load_page_snapshot(page_id)
+        if snap is not None:
+            snap_page, meta = snap
+            snap_page.index = page_index
+            if meta.get("xml_synced") == 0 or not xml_path.is_file():
+                try:
+                    write_page_xml(snap_page, xml_path)
+                    xml_sha = hashlib.sha256(xml_path.read_bytes()).hexdigest()
+                    self.state_db.mark_xml_synced(page_id, xml_sha)
+                except OSError:
+                    pass
+                return snap_page
+            try:
+                return read_page_xml(xml_path, page_id=page_id, index=page_index)
+            except Exception:
+                try:
+                    write_page_xml(snap_page, xml_path)
+                    xml_sha = hashlib.sha256(xml_path.read_bytes()).hexdigest()
+                    self.state_db.mark_xml_synced(page_id, xml_sha)
+                except OSError:
+                    pass
+                return snap_page
         if not xml_path.is_file():
             raise FileNotFoundError(f"Missing PAGE XML file: {xml_path}")
-        return read_page_xml(xml_path, page_id=page_id, index=manifest.pages.index(page_id))
+        return read_page_xml(xml_path, page_id=page_id, index=page_index)
 
     @_locked
     def save_page(self, page: Page) -> Page:
@@ -2092,13 +2120,64 @@ class TypolithProject:
             self._write_manifest(manifest)
         page.index = manifest.pages.index(page.id)
         xml_path = self.page_xml_dir / f"{page.id}.xml"
-        write_page_xml(page, xml_path)
+        prev_snap = self.state_db.load_page_snapshot(page.id)
+        self.state_db.save_page_snapshot(page, xml_synced=False)
+        try:
+            write_page_xml(page, xml_path)
+        except OSError:
+            if prev_snap is not None:
+                prev_page, prev_meta = prev_snap
+                try:
+                    self.state_db.save_page_snapshot(
+                        prev_page,
+                        xml_sha256=prev_meta.get("xml_sha256"),
+                        xml_synced=bool(prev_meta.get("xml_synced")),
+                    )
+                except Exception:
+                    pass
+            else:
+                try:
+                    self.state_db.delete_page_snapshots([page.id])
+                except Exception:
+                    pass
+            raise
+        xml_sha = hashlib.sha256(xml_path.read_bytes()).hexdigest()
+        self.state_db.mark_xml_synced(page.id, xml_sha)
         self.index.upsert_page(
             page,
             xml_mtime=xml_path.stat().st_mtime,
             script_profile=manifest.script_profile,
         )
         return page
+
+    def sqlite_diagnostics(self) -> dict[str, Any]:
+        """Return SQLite runtime safety, journal mode, synchronous, and integrity diagnostics."""
+        return self.state_db.diagnostics()
+
+    @_locked
+    def backup_project(self, dst_dir: Path) -> dict[str, Any]:
+        """Create a portable copy of the project using the SQLite online backup API."""
+        dst = Path(dst_dir).resolve()
+        if dst == self.root or dst.is_relative_to(self.root):
+            raise ValueError("backup destination must be outside the source project directory")
+        dst.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(self.manifest_path, dst / self.manifest_path.name)
+        for rel_dir in ("pages", "page", "models"):
+            src_sub = self.root / rel_dir
+            if src_sub.is_dir():
+                shutil.copytree(
+                    src_sub,
+                    dst / rel_dir,
+                    dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("*.tmp", ".*.tmp"),
+                )
+        db_report = self.state_db.backup_to(dst / self.db_path.name)
+        return {
+            "ok": True,
+            "dst_dir": str(dst),
+            "pages_count": len(self.manifest.pages),
+            "db_backup": db_report,
+        }
 
     @_locked
     def delete_pages(self, page_ids: list[str]) -> dict[str, Any]:
@@ -2162,6 +2241,7 @@ class TypolithProject:
             self._cleanup_geometry_backup(pid)
             self._invalidate_page_thumbs(pid)
 
+        self.state_db.delete_page_snapshots(unique_ids)
         self._invalidate_pass1_cache_pages_safe(unique_ids)
         self.reindex()
         return {
@@ -2646,40 +2726,23 @@ class TypolithProject:
         snapshot: dict[str, tuple[Any, ...]],
     ) -> Page:
         """Save OCR output, keeping lines that were verified or edited on disk during inference."""
+        _ = xml_mtime_before
         with self._lock:
-            if self._xml_mtime(page.id) > xml_mtime_before:
-                disk_page = self.get_page(page.id)
-                fresh = {ln.id: ln for r in page.regions for ln in r.lines}
-                disk_snap = _line_snapshot(disk_page)
-                for region in disk_page.regions:
-                    merged: list[TextLine] = []
-                    for dline in region.lines:
-                        new_line = fresh.get(dline.id)
-                        concurrent = dline.status == "verified" or disk_snap[dline.id] != snapshot.get(dline.id)
-                        if concurrent or new_line is None:
-                            merged.append(dline)
-                            continue
-                        # Geometry (baseline / polygon / raw_polygon, reading order) stays as it is on
-                        # disk now (it may have been re-rectified or re-cut meanwhile); only the
-                        # recognition output of the finished OCR run is carried over.
-                        merged.append(
-                            dline.model_copy(
-                                update={
-                                    "text": new_line.text,
-                                    "conf": new_line.conf,
-                                    "status": new_line.status,
-                                    "hypotheses": new_line.hypotheses,
-                                    "styles": new_line.styles,
-                                    "lexical_edits": new_line.lexical_edits,
-                                    "review_spans": new_line.review_spans,
-                                    "char_positions": new_line.char_positions,
-                                }
-                            )
-                        )
-                    region.lines = merged
-                page = disk_page
-            all_verified = all(ln.status == "verified" for r in page.regions for ln in r.lines)
-            page.status = "verified" if all_verified else "ocr"
+            disk_page = self.get_page(page.id)
+            has_disk_lines = any(len(r.lines) > 0 for r in disk_page.regions)
+            if has_disk_lines:
+                page, _merge_stats = merge_ocr_preserving_verified(
+                    disk_page,
+                    page,
+                    base_snapshot=snapshot,
+                    overwrite_verified=False,
+                )
+            else:
+                has_lines = any(len(r.lines) > 0 for r in page.regions)
+                all_verified = has_lines and all(
+                    ln.status == "verified" for r in page.regions for ln in r.lines
+                )
+                page.status = "verified" if all_verified else "ocr"
             return self.save_page(page)
 
     def recognize_page(

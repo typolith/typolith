@@ -337,16 +337,19 @@ def write_page_xml(page: Page, path: Path) -> None:
         pretty_print=True,
     )
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
-    ) as tf:
-        tmp_path = Path(tf.name)
+    tmp_path: Path | None = None
     try:
-        tmp_path.write_bytes(xml_bytes)
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
+        ) as tf:
+            tmp_path = Path(tf.name)
+            tf.write(xml_bytes)
+            tf.flush()
+            os.fsync(tf.fileno())
         os.replace(tmp_path, path)
     except BaseException:
-        if tmp_path.exists():
-            tmp_path.unlink()
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
         raise
 
 

@@ -8,10 +8,12 @@ import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from typolith.proofread import clusters as _clusters_mod
-from typolith.storage.project import TypolithProject
+
+if TYPE_CHECKING:
+    from typolith.storage.project import TypolithProject
 
 _SLUG_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -644,6 +646,8 @@ def run_factory_batch(
     low_conf_threshold: float = 0.78,
 ) -> dict[str, Any]:
     """Process multiple volumes (existing projects or raw image folders) with checkpoint resume."""
+    from typolith.storage.project import TypolithProject
+
     out_root_resolved = Path(out_root).resolve()
     out_root_resolved.mkdir(parents=True, exist_ok=True)
     projects_root = out_root_resolved / "projects"
