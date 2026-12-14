@@ -35,6 +35,7 @@ from typolith.api.missed_text_service import (
 )
 from typolith.engines import export_onnx as export_onnx_engine
 from typolith.engines.base import OpenAIVLMConfig
+from typolith.engines.field_gate import scan_project_field_gate
 from typolith.engines.layout import available_layout_backends
 from typolith.engines.layout_onnx import discover_layout_models
 from typolith.engines.optical import OnnxModelMeta, available_optical_backends
@@ -396,6 +397,13 @@ class MissedTextScanRequest(BaseModel):
     page_id: str | None = None
     force: bool = True
     is_dictionary: bool | None = None
+
+
+class FieldGateScanRequest(BaseModel):
+    page_id: str | None = None
+    blur_threshold: float = 45.0
+    near_dup_hamming: int = 4
+    max_side: int = 1024
 
 
 class MissedTextActionRequest(BaseModel):
@@ -3738,6 +3746,44 @@ def create_app(
             return get_project_completeness(proj, include_scan=scan)
         except (KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+
+    @app.get("/api/project/field-gate")
+    def project_field_gate_endpoint(
+        page_id: str | None = Query(default=None),
+        blur_threshold: float = Query(default=45.0),
+        near_dup_hamming: int = Query(default=4, ge=0),
+        max_side: int = Query(default=1024, ge=64),
+    ) -> dict:
+        proj = _project()
+        try:
+            return scan_project_field_gate(
+                proj,
+                page_id=page_id,
+                blur_threshold=blur_threshold,
+                near_dup_hamming=near_dup_hamming,
+                max_side=max_side,
+            )
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+
+    @app.post("/api/project/field-gate/scan")
+    def scan_field_gate_endpoint(body: FieldGateScanRequest | None = None) -> dict:
+        proj = _project()
+        req = body or FieldGateScanRequest()
+        try:
+            return scan_project_field_gate(
+                proj,
+                page_id=req.page_id,
+                blur_threshold=req.blur_threshold,
+                near_dup_hamming=req.near_dup_hamming,
+                max_side=req.max_side,
+            )
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
 
     # ------------------------------------------------- quality audit, quires
 
