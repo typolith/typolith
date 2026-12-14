@@ -1518,7 +1518,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument(
         "--profile",
         default="cu-synodal",
-        help="Script profile (e.g. cu-synodal, pre-1918, belarusian-hist, polytonic)",
+        help="Script profile (e.g. cu-synodal, pre-1918, belarusian-hist, polytonic, en-liturgical)",
     )
     p_init.add_argument("--raise-top", type=int, default=52, help="Default raise_top polygon shift in px")
     p_init.add_argument(
@@ -2330,7 +2330,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_fa.add_argument("--backend", default=None, choices=["auto", "onnx-layout", "eynollah", "projection", "blla"], help="Layout backend; given alone, only segments")
     p_fa.add_argument("--layout-model", default=None, help="Optional custom ONNX layout model path")
     p_fa.add_argument("--device", default="auto", help="Compute device: auto, cuda, mps, or cpu")
-    p_fa.add_argument("--script-profile", default="cu-synodal", help="Script profile for newly created projects")
+    p_fa.add_argument(
+        "--script-profile",
+        default="cu-synodal",
+        help="Script profile for newly created projects (e.g. cu-synodal, pre-1918, belarusian-hist, polytonic, en-liturgical)",
+    )
     p_fa.add_argument("--low-conf-threshold", type=float, default=0.78)
     p_fa.add_argument("--detect-styles", action="store_true", help="Detect inline styles after processing")
     p_fa.add_argument("--resume", dest="resume", action="store_true", default=True, help="Skip finished volumes (default)")

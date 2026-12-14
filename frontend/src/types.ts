@@ -9,7 +9,8 @@ export type ScriptProfile =
   | "cu-early-print"
   | "pre-1918"
   | "belarusian-hist"
-  | "polytonic";
+  | "polytonic"
+  | "en-liturgical";
 export type FlaggedSortMode = "order" | "worst";
 export type WorkspaceMode = "studio" | "reading";
 export type CanvasTool = "select" | "edit" | "draw";

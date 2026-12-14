@@ -249,6 +249,11 @@
   --font-archival: "Gentium Plus", "Noto Serif", "Ponomar Marks", "Cardo", "Palatino Linotype", "Times New Roman", "Lucida Grande", "Ponomar Unicode", Georgia, serif;
 }
 
+:root:not([data-font])[data-script="en-liturgical"],
+:root[data-font="auto"][data-script="en-liturgical"] {
+  --font-archival: "Noto Serif", "EB Garamond", Georgia, "Ponomar Unicode", "Times New Roman", serif;
+}
+
 :root[data-font="sans"] {
   --font-archival: var(--font-ui);
 }
@@ -3090,6 +3095,10 @@ button:disabled {
 
 .palette-grid-greek .glyph-btn {
   font-family: "Gentium Plus", "Noto Serif", "Palatino Linotype", "Palatino", "Times New Roman", "DejaVu Serif", "Lucida Grande", serif;
+}
+
+.palette-grid-typikon .glyph-btn {
+  font-family: "Ponomar Unicode", "Noto Serif", Georgia, serif;
 }
 
 .glyph-btn:hover:not(:disabled) {

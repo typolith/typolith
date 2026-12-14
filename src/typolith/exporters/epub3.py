@@ -99,6 +99,8 @@ def language_for_profile(script_profile: str) -> str:
         return "el"
     if p.startswith("la") or "latin" in p:
         return "la"
+    if p.startswith("en") or "english" in p:
+        return "en"
     if p.startswith("ru") or "1918" in p or "russian" in p:
         return "ru"
     return "und"
@@ -113,7 +115,8 @@ def _font_paths(script_profile: str = "cu-synodal", *, include_cs_font: bool = F
         names.extend([CIVIL_FONT_FILE, CIVIL_ITALIC_FONT_FILE])
     else:
         names.extend([CIVIL_FONT_FILE, CIVIL_ITALIC_FONT_FILE])
-        if include_cs_font:
+        low_prof = (script_profile or "").lower()
+        if include_cs_font or low_prof.startswith("en") or "english" in low_prof:
             names.append(FONT_FILE)
     out = [fonts_dir / fn for fn in names if (fonts_dir / fn).is_file()]
     if not out and (fonts_dir / FONT_FILE).is_file():
@@ -750,7 +753,10 @@ def _css(embed_fonts: list[Path] | bool, script_profile: str = "cu-synodal") -> 
     if is_church_slavonic_profile(script_profile) and FONT_FILE in embedded_names:
         body_font = '"Ponomar Unicode", "Noto Serif", Georgia, "Times New Roman", serif'
     elif CIVIL_FONT_FILE in embedded_names:
-        body_font = '"Noto Serif", Georgia, "Times New Roman", serif'
+        if FONT_FILE in embedded_names:
+            body_font = '"Noto Serif", "Ponomar Unicode", Georgia, "Times New Roman", serif'
+        else:
+            body_font = '"Noto Serif", Georgia, "Times New Roman", serif'
     else:
         body_font = 'Georgia, "Times New Roman", serif'
 

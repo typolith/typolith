@@ -252,6 +252,30 @@ const PALETTE_GROUPS: Record<string, GraphemeItem[]> = {
     { icon: "perispomeni_gr", insert: "\u0342", title: "Периспомена (U+0342)", titleEn: "Perispomeni (U+0342)" },
     { icon: "iota_sub_gr", insert: "\u0345", title: "Подписная йота (U+0345)", titleEn: "Iota subscript (U+0345)" },
   ],
+  "Типикон": [
+    { label: "\u{1F540}", insert: "\u{1F540}", title: "Всенощное бдение (U+1F540)", titleEn: "All-Night Vigil — circled cross pommee (U+1F540)" },
+    { label: "\u{1F541}", insert: "\u{1F541}", title: "Полиелей (U+1F541)", titleEn: "Polyeleos — cross pommee with half-circle (U+1F541)" },
+    { label: "\u{1F542}", insert: "\u{1F542}", title: "Великое славословие (U+1F542)", titleEn: "Great Doxology — cross pommee (U+1F542)" },
+    { label: "\u{1F543}", insert: "\u{1F543}", title: "Шестеричная служба (U+1F543)", titleEn: "Six-Stichera — notched left semicircle (U+1F543)" },
+    { label: "\u{1F544}", insert: "\u{1F544}", title: "Вседневная / без знака (U+1F544)", titleEn: "Daily service — notched right semicircle (U+1F544)" },
+    { label: "\u{1F545}", insert: "\u{1F545}", title: "Марковы главы (U+1F545)", titleEn: "Mark's chapters (U+1F545)" },
+    { label: "—", insert: "—", title: "Длинное тире (U+2014)", titleEn: "Em dash (U+2014)" },
+    { label: "–", insert: "–", title: "Короткое тире (U+2013)", titleEn: "En dash (U+2013)" },
+    { label: "…", insert: "…", title: "Многоточие (U+2026)", titleEn: "Horizontal ellipsis (U+2026)" },
+    { label: "’", insert: "’", title: "Апостроф типографский (U+2019)", titleEn: "Right single quote / apostrophe (U+2019)" },
+    { label: "“", insert: "“", title: "Открывающая кавычка (U+201C)", titleEn: "Left double quotation mark (U+201C)" },
+    { label: "”", insert: "”", title: "Закрывающая кавычка (U+201D)", titleEn: "Right double quotation mark (U+201D)" },
+    { label: "†", insert: "†", title: "Крест / даггер (U+2020)", titleEn: "Dagger (U+2020)" },
+    { label: "‡", insert: "‡", title: "Двойной крест (U+2021)", titleEn: "Double dagger (U+2021)" },
+    { label: "§", insert: "§", title: "Параграф (U+00A7)", titleEn: "Section sign (U+00A7)" },
+    { label: "æ", insert: "æ", title: "Лигатура æ (U+00E6)", titleEn: "Latin small letter ae (U+00E6)" },
+    { label: "Æ", insert: "Æ", title: "Лигатура Æ (U+00C6)", titleEn: "Latin capital letter AE (U+00C6)" },
+    { label: "œ", insert: "œ", title: "Лигатура œ (U+0153)", titleEn: "Latin small ligature oe (U+0153)" },
+    { label: "Œ", insert: "Œ", title: "Лигатура Œ (U+0152)", titleEn: "Latin capital ligature OE (U+0152)" },
+    { label: "ï", insert: "ï", title: "i с тремой (U+00EF)", titleEn: "Latin small letter i with diaeresis (U+00EF)" },
+    { label: "ë", insert: "ë", title: "e с тремой (U+00EB)", titleEn: "Latin small letter e with diaeresis (U+00EB)" },
+    { label: "é", insert: "é", title: "e с акутом (U+00E9)", titleEn: "Latin small letter e with acute (U+00E9)" },
+  ],
 };
 
 const TABS = Object.keys(PALETTE_GROUPS);
@@ -263,12 +287,14 @@ const TAB_LABELS_EN: Record<string, string> = {
   "Дорев.": "Pre-1918",
   "Бел./Ист.": "Bel./Hist.",
   "Греч.": "Greek",
+  "Типикон": "Typikon",
 };
 
 function defaultTabForProfile(profile?: string): string {
   if (profile === "polytonic") return "Греч.";
   if (profile === "pre-1918") return "Дорев.";
   if (profile === "belarusian-hist") return "Бел./Ист.";
+  if (profile === "en-liturgical") return "Типикон";
   return "ЦС / СК";
 }
 
@@ -348,7 +374,15 @@ export function GraphemePalette({ scriptProfile, lang = "en", compact = false, o
           </button>
         ))}
       </div>
-      <div className={activeTab === "Греч." ? "palette-grid palette-grid-greek" : "palette-grid"}>
+      <div
+        className={
+          activeTab === "Греч."
+            ? "palette-grid palette-grid-greek"
+            : activeTab === "Типикон"
+              ? "palette-grid palette-grid-typikon"
+              : "palette-grid"
+        }
+      >
         {items.map((item) => (
           <button
             key={`${activeTab}-${item.title}`}

@@ -58,7 +58,7 @@ from typolith.storage.processing_log import (
 )
 
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
-_VALID_SCRIPT_PROFILES = {"cu-synodal", "pre-1918", "belarusian-hist", "polytonic"}
+_VALID_SCRIPT_PROFILES = {"cu-synodal", "pre-1918", "belarusian-hist", "polytonic", "en-liturgical"}
 _EDITABLE_REGION_TYPES: tuple[str, ...] = (
     "paragraph",
     "heading",
@@ -79,6 +79,23 @@ _PROFILE_KEY_CHARS: dict[str, list[str]] = {
     "pre-1918": ["ѣ", "і", "ѳ", "ѵ", "ъ"],
     "belarusian-hist": ["ў", "і", "ѣ", "ꙋ", "ѿ", "ѡ", "ѧ", "ꙗ", "ˢ", "\u0483", "ł", "◊"],
     "polytonic": ["ἀ", "ἁ", "ἐ", "ἡ", "ῖ", "ῦ", "ῶ", "ς", "\u0314", "\u0313", "\u0342"],
+    "en-liturgical": [
+        "\U0001f540",
+        "\U0001f541",
+        "\U0001f542",
+        "\U0001f543",
+        "\U0001f544",
+        "\U0001f545",
+        "—",
+        "–",
+        "…",
+        "’",
+        "“",
+        "”",
+        "†",
+        "æ",
+        "œ",
+    ],
 }
 
 _LATIN_CONFUSABLES = set("aceopxyABCEHKMOPTX")

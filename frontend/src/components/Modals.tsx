@@ -1218,6 +1218,7 @@ export function SettingsDrawer({
       { value: "pre-1918", label: t.profilePre1918Title, description: t.profilePre1918Desc },
       { value: "belarusian-hist", label: t.profileBelTitle, description: t.profileBelDesc },
       { value: "polytonic", label: t.profilePolyTitle, description: t.profilePolyDesc },
+      { value: "en-liturgical", label: t.profileEnLitTitle, description: t.profileEnLitDesc },
     ],
     [t]
   );
@@ -2387,6 +2388,8 @@ function formatProfileLabel(profile: string, t: Messages): string {
       return t.catalogProfilePre1918;
     case "polytonic":
       return t.catalogProfilePoly;
+    case "en-liturgical":
+      return t.catalogProfileEnLit;
     default:
       return profile;
   }

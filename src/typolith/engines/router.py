@@ -35,6 +35,10 @@ SCRIPT_KEY_ALIASES: dict[str, str] = {
     "la": "la",
     "latin": "la",
     "la-classical": "la",
+    "en": "en",
+    "english": "en",
+    "en-liturgical": "en",
+    "english-liturgical": "en",
     "hy": "hy",
     "grabar": "hy",
     "old-armenian": "hy",
@@ -97,6 +101,11 @@ PACK_FAMILIES: dict[str, dict[str, str]] = {
         "title": "Classical Latin & Antiqua",
         "title_ru": "Классическая латынь и антиква",
     },
+    "en_liturgical": {
+        "script": "en",
+        "title": "English Orthodox Liturgical",
+        "title_ru": "Английские богослужебные издания",
+    },
 }
 
 DEFAULT_FAMILY_BY_SCRIPT: dict[str, str] = {
@@ -104,6 +113,7 @@ DEFAULT_FAMILY_BY_SCRIPT: dict[str, str] = {
     "ru": "ru_prereform",
     "el": "el_polytonic",
     "la": "la_classical",
+    "en": "en_liturgical",
 }
 
 
@@ -133,6 +143,10 @@ def infer_pack_family(profile: str, filename: str) -> str | None:
         tok in low for tok in ("latin", "la_")
     ):
         return "la_classical"
+    if prof in {"en-liturgical", "english-liturgical", "en", "english"} or any(
+        tok in low for tok in ("en_liturgical", "en-liturgical")
+    ):
+        return "en_liturgical"
     if prof in {"cu-synodal", "cu", "cs"} or prof.startswith("cu") or any(
         tok in low for tok in ("cu_synodal", "synodal", "slavonic")
     ):
@@ -192,12 +206,16 @@ def _infer_script_from_profile_or_name(profile: str, fname: str) -> str | None:
             return "el"
         if prof in {"latin"} or prof.startswith("la"):
             return "la"
+        if prof in {"en-liturgical", "english-liturgical", "english"} or prof == "en" or prof.startswith("en-"):
+            return "en"
     if any(tok in low for tok in ("prereform", "ru_civil", "ru_prereform", "pre1918")):
         return "ru"
     if any(tok in low for tok in ("cu_synodal", "cu_prenikon", "hsbm")):
         return "cu"
     if any(tok in low for tok in ("greek", "el_polytonic")):
         return "el"
+    if any(tok in low for tok in ("en_liturgical", "en-liturgical")):
+        return "en"
     if any(tok in low for tok in ("latin", "la_")):
         return "la"
     return None
