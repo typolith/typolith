@@ -191,6 +191,35 @@ class RegionTypeUpdateRequest(BaseModel):
     region_type: EditableRegionType
 
 
+class RegionUpdateRequest(BaseModel):
+    polygon: list[tuple[int, int]] | None = None
+    region_type: EditableRegionType | None = None
+
+
+class ReorderRegionsRequest(BaseModel):
+    region_order: list[str] = Field(min_length=1)
+
+
+class LayoutPatchRegionUpdate(BaseModel):
+    region_id: str
+    polygon: list[tuple[int, int]] | None = None
+    region_type: EditableRegionType | None = None
+
+
+class LayoutPatchLineUpdate(BaseModel):
+    line_id: str
+    polygon: list[tuple[int, int]] | None = None
+    baseline: list[tuple[int, int]] | None = None
+    region_id: str | None = None
+
+
+class LayoutPatchRequest(BaseModel):
+    region_updates: list[LayoutPatchRegionUpdate] | None = None
+    line_updates: list[LayoutPatchLineUpdate] | None = None
+    region_order: list[str] | None = None
+    line_order: list[str] | None = None
+
+
 class VerifyAllRequest(BaseModel):
     include_flagged: bool = False
 
@@ -242,6 +271,7 @@ class SegmentRequest(BaseModel):
     raise_top_px: int | None = None
     auto_raise_top: bool | None = None
     overwrite_verified: bool = False
+    preserve_proofread: bool = False
     layout_model_path: str | None = None
     device: str = "auto"
 
@@ -991,6 +1021,7 @@ def create_app(
                 raise_top_px=req.raise_top_px,
                 auto_raise_top=req.auto_raise_top,
                 overwrite_verified=req.overwrite_verified,
+                preserve_proofread=req.preserve_proofread,
                 layout_model_path=Path(req.layout_model_path) if req.layout_model_path else None,
                 device=req.device,
             )
@@ -2922,6 +2953,82 @@ def create_app(
         return {
             "page": page.model_dump(),
             "line": line.model_dump(),
+            "stats": proj.index.get_stats(),
+        }
+
+    @app.put("/api/pages/{page_id}/regions/{region_id}")
+    def update_region_endpoint(
+        page_id: str,
+        region_id: str,
+        body: RegionUpdateRequest,
+    ) -> dict:
+        proj = _project()
+        try:
+            page, region = proj.update_region(
+                page_id=page_id,
+                region_id=region_id,
+                polygon=body.polygon,
+                region_type=body.region_type,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+        return {
+            "page": page.model_dump(),
+            "region": region.model_dump(),
+            "stats": proj.index.get_stats(),
+        }
+
+    @app.post("/api/pages/{page_id}/regions/reorder")
+    def reorder_regions_endpoint(
+        page_id: str,
+        body: ReorderRegionsRequest,
+    ) -> dict:
+        proj = _project()
+        try:
+            page = proj.reorder_regions(
+                page_id=page_id,
+                region_order=body.region_order,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+        return {
+            "page": page.model_dump(),
+            "stats": proj.index.get_stats(),
+        }
+
+    @app.put("/api/pages/{page_id}/layout")
+    def apply_layout_patch_endpoint(
+        page_id: str,
+        body: LayoutPatchRequest,
+    ) -> dict:
+        proj = _project()
+        try:
+            page, summary = proj.apply_layout_patch(
+                page_id=page_id,
+                region_updates=(
+                    [u.model_dump() for u in body.region_updates]
+                    if body.region_updates is not None
+                    else None
+                ),
+                line_updates=(
+                    [u.model_dump() for u in body.line_updates]
+                    if body.line_updates is not None
+                    else None
+                ),
+                region_order=body.region_order,
+                line_order=body.line_order,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+        return {
+            "page": page.model_dump(),
+            "summary": summary,
             "stats": proj.index.get_stats(),
         }
 

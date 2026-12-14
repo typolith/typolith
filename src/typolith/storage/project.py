@@ -2452,12 +2452,14 @@ class TypolithProject:
         raise_top_px: int | None = None,
         auto_raise_top: bool | None = None,
         overwrite_verified: bool = False,
+        preserve_proofread: bool = False,
         layout_model_path: Path | None = None,
         eynollah_models_dir: Path | None = None,
         device: str = "auto",
     ) -> tuple[Page, str]:
         """Run layout segmentation on a page and persist updated PAGE XML + index."""
         from typolith.engines.layout import get_layout_engine
+        from typolith.engines.layout_editor import match_lines_preserve_text
 
         page = self.get_page(page_id)
         has_verified = any(
@@ -2465,7 +2467,7 @@ class TypolithProject:
             for region in page.regions
             for line in region.lines
         )
-        if has_verified and not overwrite_verified:
+        if has_verified and not overwrite_verified and not preserve_proofread:
             raise ValueError("Page contains verified lines; pass overwrite_verified=True to re-segment")
 
         effective_raise = self.manifest.raise_top_px if raise_top_px is None else raise_top_px
@@ -2497,6 +2499,12 @@ class TypolithProject:
             "providers": [],
         }
         self.last_runtime_info = rt_info
+        if preserve_proofread and page.regions:
+            regions, _preserve_summary = match_lines_preserve_text(
+                page,
+                regions,
+                protect_verified=True,
+            )
         page.regions = regions
         page.status = "segmented"
         saved = self.save_page(page)
@@ -4790,6 +4798,65 @@ class TypolithProject:
                 return saved, target_line
 
         raise KeyError(f"Line {line_id} not found on page {page_id}")
+
+    def update_region(
+        self,
+        page_id: str,
+        region_id: str,
+        *,
+        polygon: list[Point] | None = None,
+        region_type: str | None = None,
+    ) -> tuple[Page, TextRegion]:
+        """Update a region polygon or type on a page without altering line text."""
+        page, _summary = self.apply_layout_patch(
+            page_id,
+            region_updates=[
+                {
+                    "region_id": region_id,
+                    "polygon": polygon,
+                    "region_type": region_type,
+                }
+            ],
+        )
+        for region in page.regions:
+            if region.id == region_id:
+                return page, region
+        raise KeyError(f"Region {region_id} not found on page {page_id}")
+
+    def reorder_regions(
+        self,
+        page_id: str,
+        region_order: list[str],
+    ) -> Page:
+        """Reorder regions on a page while preserving all lines and proofread text."""
+        page, _summary = self.apply_layout_patch(
+            page_id,
+            region_order=region_order,
+        )
+        return page
+
+    def apply_layout_patch(
+        self,
+        page_id: str,
+        *,
+        region_updates: list[dict[str, Any]] | None = None,
+        line_updates: list[dict[str, Any]] | None = None,
+        region_order: list[str] | None = None,
+        line_order: list[str] | None = None,
+    ) -> tuple[Page, dict[str, Any]]:
+        """Apply manual layout updates atomically while keeping proofread text intact."""
+        from typolith.engines.layout_editor import apply_layout_patch as _apply_patch
+
+        page = self.get_page(page_id)
+        patched, summary = _apply_patch(
+            page,
+            region_updates=region_updates,
+            line_updates=line_updates,
+            region_order=region_order,
+            line_order=line_order,
+        )
+        saved = self.save_page(patched)
+        return saved, summary
 
     def verify_page_lines(self, page_id: str, include_flagged: bool = False) -> tuple[Page, int]:
         """Mark eligible non-empty lines on a page as verified."""
