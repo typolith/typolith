@@ -14,6 +14,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  ScanSearch,
   Search,
   Sparkles,
   StickyNote,
@@ -58,6 +59,7 @@ import type {
 } from "../types";
 import { CustomSelect, type SelectOption } from "./CustomSelect";
 import { GeometryQuadEditor } from "./GeometryQuadEditor";
+import MissedTextPanel from "./MissedTextPanel";
 import { ModalFrame } from "./Modals";
 
 export type StructureTab =
@@ -68,6 +70,7 @@ export type StructureTab =
   | "lexicon"
   | "spreads"
   | "geometry"
+  | "missed"
   | "medieval"
   | "notes"
   | "collate";
@@ -1148,6 +1151,16 @@ export function StructureModal({
             >
               <Compass size={15} />
               <span>{t.structTabGeometry}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "missed"}
+              className={tab === "missed" ? "struct-nav-btn active" : "struct-nav-btn"}
+              onClick={() => setTab("missed")}
+            >
+              <ScanSearch size={15} />
+              <span>{t.structTabMissed}</span>
             </button>
             <button
               type="button"
@@ -3167,6 +3180,21 @@ export function StructureModal({
             </>
           )}
         </div>
+      )}
+
+      {tab === "missed" && (
+        <MissedTextPanel
+          t={t}
+          lang={lang}
+          activePageId={activePageId}
+          imageVersion={imageVersion}
+          selectedModel={selectedModel}
+          computeDevice={computeDevice}
+          powerMode={powerMode}
+          onJumpLine={onJumpLine}
+          onRefreshPage={onRefreshPage}
+          onClose={onClose}
+        />
       )}
 
         </div>

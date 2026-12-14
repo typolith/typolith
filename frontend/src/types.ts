@@ -1879,3 +1879,90 @@ export interface PromoteTableResponse {
   table: ReconstructedTable;
   stats: ProjectStats;
 }
+
+export type MissedTextKind =
+  | "missed_line"
+  | "marginalia"
+  | "cinnabar"
+  | "empty_block"
+  | "baseline_gap"
+  | "clipped_edge"
+  | "dict_cross_page"
+  | "dict_chain_break";
+
+export type MissedTextStatus = "open" | "unclear" | "resolved" | "graphics" | "excluded";
+
+export type MissedTextAction = "add_line" | "expand" | "graphics" | "exclude" | "unclear";
+
+export interface MissedTextCard {
+  card_id: string;
+  page_id: string;
+  kind: MissedTextKind;
+  status: MissedTextStatus;
+  is_cinnabar: boolean;
+  bbox: [number, number, number, number];
+  polygon: Array<[number, number]>;
+  expand_polygon?: Array<[number, number]> | null;
+  target_line_id?: string | null;
+  region_id?: string | null;
+  reason: string;
+  area_px?: number;
+  repeat_group_id?: string | null;
+  repeat_pages_count?: number;
+}
+
+export interface VolumeCompleteness {
+  pages_total: number;
+  lines_total: number;
+  verified_lines: number;
+  open_missed_count: number;
+  unclear_count: number;
+  resolved_count: number;
+  graphics_count: number;
+  excluded_count: number;
+  completeness_pct: number;
+  ready_for_handover: boolean;
+}
+
+export interface MissedTextRepeatGroup {
+  repeat_group_id: string;
+  pages_count: number;
+  card_ids: string[];
+  sample_bbox: [number, number, number, number];
+}
+
+export interface MissedTextReport {
+  cards: MissedTextCard[];
+  pages_count?: number;
+  total_lines?: number;
+  verified_lines?: number;
+  summary: {
+    cards_total: number;
+    by_kind?: Record<string, number>;
+    by_status?: Record<string, number>;
+  };
+  completeness: VolumeCompleteness;
+  repeat_groups: MissedTextRepeatGroup[];
+  is_dictionary: boolean;
+  scanned_pages: number;
+  cached?: boolean;
+}
+
+export interface MissedTextActionResponse {
+  action: MissedTextAction;
+  card_id: string;
+  affected_card_ids: string[];
+  affected_page_ids: string[];
+  page_id?: string | null;
+  line_id?: string | null;
+  ocr_result?: {
+    ok: boolean;
+    line_id: string;
+    text: string;
+    conf: number | null;
+    status: LineStatus;
+  } | null;
+  completeness: VolumeCompleteness;
+  cards?: MissedTextCard[];
+  page?: Page | null;
+}

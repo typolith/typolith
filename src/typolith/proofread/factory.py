@@ -322,6 +322,14 @@ def audit_project_quality(
         else 0.0
     )
 
+    completeness: dict[str, Any] | None = None
+    try:
+        from typolith.api.missed_text_service import get_project_completeness
+
+        completeness = get_project_completeness(project, include_scan=True)
+    except Exception:
+        completeness = None
+
     return {
         "kind": "project_audit",
         "project_name": project.manifest.name,
@@ -337,6 +345,7 @@ def audit_project_quality(
         "empty_lines": empty_lines,
         "disagree_lines": disagree_lines,
         "book_typo_count": book_typo_count,
+        "completeness": completeness,
         "per_page": per_page,
         "flagged_ranges": flagged_ranges,
         "review_queue_total": len(queue_candidates),
@@ -389,6 +398,28 @@ def _render_single_project_html(report: dict[str, Any]) -> str:
         ("Empty Lines", str(report.get("empty_lines", 0))),
         ("Book Typos", str(report.get("book_typo_count", 0))),
     ]
+    comp = report.get("completeness")
+    comp_html = ""
+    if isinstance(comp, dict) and comp.get("completeness_pct") is not None:
+        cards.append(
+            (
+                "Completeness",
+                f"{float(comp['completeness_pct']):.1f}% ({int(comp.get('open_missed_count', 0))} open)",
+            )
+        )
+        ready_badge = (
+            '<span class="badge badge-ok">Ready for handover</span>'
+            if comp.get("ready_for_handover")
+            else '<span class="badge badge-warn">Needs review</span>'
+        )
+        comp_html = (
+            "<h2>Volume Completeness</h2>"
+            f"<p>{ready_badge} &middot; Open: {_esc(comp.get('open_missed_count', 0))}, "
+            f"Unclear: {_esc(comp.get('unclear_count', 0))}, "
+            f"Resolved: {_esc(comp.get('resolved_count', 0))}, "
+            f"Graphics: {_esc(comp.get('graphics_count', 0))}, "
+            f"Excluded: {_esc(comp.get('excluded_count', 0))}</p>"
+        )
     cards_html = "".join(
         f'<div class="card"><div class="label">{_esc(lbl)}</div><div class="value">{_esc(val)}</div></div>'
         for lbl, val in cards
@@ -467,6 +498,7 @@ def _render_single_project_html(report: dict[str, Any]) -> str:
         f'<div class="meta">Profile: {_esc(report.get("script_profile", ""))} · '
         f'Low-confidence threshold: {_esc(report.get("low_conf_threshold", 0.78))}</div>'
         f'<div class="cards">{cards_html}</div>'
+        f"{comp_html}"
         f"<h2>Flagged Page Ranges ({len(flagged)})</h2>{flagged_html}"
         f"<h2>Review Queue ({len(queue)})</h2>{queue_html}"
         f"<h2>Per-Page Summary ({len(per_page)})</h2>{pages_html}"
@@ -486,6 +518,28 @@ def _render_factory_batch_html(report: dict[str, Any]) -> str:
         ("Est. Accuracy", f"{float(report.get('estimated_accuracy_pct', 0.0)):.2f}%"),
         ("Book Typos", str(report.get("book_typo_count", 0))),
     ]
+    comp = report.get("completeness")
+    comp_html = ""
+    if isinstance(comp, dict) and comp.get("completeness_pct") is not None:
+        cards.append(
+            (
+                "Completeness",
+                f"{float(comp['completeness_pct']):.1f}% ({int(comp.get('open_missed_count', 0))} open)",
+            )
+        )
+        ready_badge = (
+            '<span class="badge badge-ok">Ready for handover</span>'
+            if comp.get("ready_for_handover")
+            else '<span class="badge badge-warn">Needs review</span>'
+        )
+        comp_html = (
+            "<h2>Volume Completeness</h2>"
+            f"<p>{ready_badge} &middot; Open: {_esc(comp.get('open_missed_count', 0))}, "
+            f"Unclear: {_esc(comp.get('unclear_count', 0))}, "
+            f"Resolved: {_esc(comp.get('resolved_count', 0))}, "
+            f"Graphics: {_esc(comp.get('graphics_count', 0))}, "
+            f"Excluded: {_esc(comp.get('excluded_count', 0))}</p>"
+        )
     cards_html = "".join(
         f'<div class="card"><div class="label">{_esc(lbl)}</div><div class="value">{_esc(val)}</div></div>'
         for lbl, val in cards

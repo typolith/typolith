@@ -27,6 +27,12 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from typolith import __version__
 from typolith.api.geometry_jobs import GeometryJobManager
+from typolith.api.missed_text_service import (
+    apply_missed_text_decision,
+    get_project_completeness,
+    render_missed_text_crop_png,
+    scan_project_missed_text,
+)
 from typolith.engines import export_onnx as export_onnx_engine
 from typolith.engines.base import OpenAIVLMConfig
 from typolith.engines.layout import available_layout_backends
@@ -354,6 +360,23 @@ class VerifyHardSpansRequest(BaseModel):
     min_risk: float = 0.25
     batch_size: int = 16
     apply_changes: bool = True
+
+
+class MissedTextScanRequest(BaseModel):
+    page_id: str | None = None
+    force: bool = True
+    is_dictionary: bool | None = None
+
+
+class MissedTextActionRequest(BaseModel):
+    card_id: str | None = None
+    card: dict[str, Any] | None = None
+    action: Literal["add_line", "expand", "graphics", "exclude", "unclear"]
+    apply_to_group: bool = False
+    run_ocr: bool = False
+    model_path: str | None = None
+    device: str = "auto"
+    power_mode: Literal["quiet", "normal", "max"] = "normal"
 
 
 class ExportRequest(BaseModel):
@@ -1172,9 +1195,19 @@ def create_app(
                 raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
             except (ValueError, RuntimeError) as exc:
                 raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+            comp_info: dict[str, Any] | None = None
+            try:
+                comp_info = get_project_completeness(proj, include_scan=False)
+            except Exception:
+                comp_info = None
             return Response(
                 content=json.dumps(
-                    {"format": fmt, "out_path": str(out_file), "summary": summary},
+                    {
+                        "format": fmt,
+                        "out_path": str(out_file),
+                        "summary": summary,
+                        "completeness": comp_info,
+                    },
                     ensure_ascii=False,
                 ),
                 media_type="application/json",
@@ -3514,6 +3547,90 @@ def create_app(
             msg = _exc_message(exc)
             raise HTTPException(status_code=404 if "not installed" in msg.lower() else 400, detail=msg) from exc
         return {"uninstalled": res, "scope": scope, "local_models": _discover_local_models()}
+
+    # ------------------------------------------------- missed text & completeness
+
+    @app.get("/api/project/missed-text")
+    def project_missed_text_endpoint(
+        page_id: str | None = Query(default=None),
+        force: bool = Query(default=False),
+        is_dictionary: bool | None = Query(default=None),
+    ) -> dict:
+        proj = _project()
+        try:
+            return scan_project_missed_text(
+                proj, page_id=page_id, force=force, is_dictionary=is_dictionary
+            )
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+
+    @app.post("/api/project/missed-text/scan")
+    def scan_missed_text_endpoint(body: MissedTextScanRequest | None = None) -> dict:
+        proj = _project()
+        req = body or MissedTextScanRequest()
+        try:
+            return scan_project_missed_text(
+                proj, page_id=req.page_id, force=req.force, is_dictionary=req.is_dictionary
+            )
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+
+    @app.get("/api/pages/{page_id}/missed-text/crop")
+    def missed_text_crop_endpoint(
+        page_id: str,
+        x0: int = Query(...),
+        y0: int = Query(...),
+        x1: int = Query(...),
+        y1: int = Query(...),
+        pad: int = Query(default=18, ge=0, le=120),
+    ) -> Response:
+        proj = _project()
+        try:
+            png = render_missed_text_crop_png(proj, page_id, (x0, y0, x1, y1), pad=pad)
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+        return Response(
+            content=png, media_type="image/png", headers={"Cache-Control": "no-store"}
+        )
+
+    @app.post("/api/project/missed-text/action")
+    def missed_text_action_endpoint(body: MissedTextActionRequest) -> dict:
+        proj = _project()
+        model_path_resolved = (
+            str(_resolve_installed_model(body.model_path))
+            if body.model_path and body.run_ocr
+            else body.model_path
+        )
+        try:
+            return apply_missed_text_decision(
+                proj,
+                card_id=body.card_id,
+                card=body.card,
+                action=body.action,
+                apply_to_group=body.apply_to_group,
+                run_ocr=body.run_ocr,
+                model_path=model_path_resolved,
+                device=body.device,
+                power_mode=body.power_mode,
+            )
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+
+    @app.get("/api/project/completeness")
+    def project_completeness_endpoint(scan: bool = Query(default=True)) -> dict:
+        proj = _project()
+        try:
+            return get_project_completeness(proj, include_scan=scan)
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
 
     # ------------------------------------------------- quality audit, quires
 
