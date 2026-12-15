@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 from PIL import Image, ImageDraw
 
+from typolith import __version__
 from typolith.cli import main
 from typolith.fonts import (
     FONTS_DIR,
@@ -902,7 +903,7 @@ def test_packaging_spec_and_scripts() -> None:
     spec_path = packaging_dir / "build_spec.json"
     assert spec_path.is_file()
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
-    assert spec["version"] == "0.4.3"
+    assert spec["version"] == __version__
     assert spec["offline_install"] is True
     assert spec["windows"]["target_ram_gb"] == 8
 
