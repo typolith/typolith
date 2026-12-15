@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import math
 import threading
 import time
 from pathlib import Path
@@ -990,3 +991,182 @@ def test_wave2_jobs_auto_build_examples_and_attached_profile(tmp_path: Path) -> 
         assert _job_status(shadow_done) == "completed"
         assert shadow_done["result"]["profile_source"] == "attached"
         assert shadow_done["result"]["status"] in {"shadow_only", "accepted", "rejected"}
+
+
+def test_m7_blocks_word_splitting_and_large_opt_drop() -> None:
+    from typolith.proofread.book_state import _book_support
+
+    pages = {
+        "p0001": [
+            _line("l001", "неповиннаго", baseline="неповиннаго", status="draft"),
+            _line("l002", "alpha gamma", baseline="alpha gamma", status="draft"),
+            _line("l003", "alpha delta", baseline="alpha delta", status="draft"),
+        ],
+        "p0002": [
+            _line(
+                "l001",
+                "не повиннаго alpha beta",
+                baseline="не повиннаго alpha beta",
+                status="verified",
+            )
+        ],
+        "p0003": [
+            _line(
+                "l001",
+                "не повиннаго alpha beta",
+                baseline="не повиннаго alpha beta",
+                status="verified",
+            )
+        ],
+        "p0004": [
+            _line(
+                "l001",
+                "не повиннаго alpha beta",
+                baseline="не повиннаго alpha beta",
+                status="verified",
+            )
+        ],
+    }
+    pass1_cache = {
+        "p0001::l001": {
+            "opt_score": 0.0,
+            "lm_score": 0.0,
+            "nbest_patches": _patches("неповиннаго", "не повиннаго", 0.0, 0.8),
+        },
+        "p0001::l002": {
+            "opt_score": 0.0,
+            "lm_score": 0.0,
+            "nbest_patches": _patches("alpha gamma", "alpha beta", -0.15, 0.4),
+        },
+        "p0001::l003": {
+            "opt_score": 0.0,
+            "lm_score": 0.0,
+            "nbest_patches": _patches("alpha delta", "alpha beta", -0.02, 0.3),
+        },
+    }
+    state = BookState.from_pages(pages, pass1_cache=pass1_cache)
+
+    sup_split, _ = _book_support("не повиннаго", state, 2, base_text="неповиннаго")
+    sup_pair, _ = _book_support("alpha beta", state, 2, base_text="alpha gamma")
+    # Mean-normalized per token: split must not be inflated vs a 2-token line.
+    assert sup_split == pytest.approx(math.log1p(3))
+    assert sup_pair == pytest.approx((math.log1p(4) + math.log1p(3)) / 2.0)
+    assert sup_split <= sup_pair
+
+    res = single_pass_m7_rerank(state, min_distinct_pages=2, min_score_gain=0.10)
+    assert {p["line_id"] for p in res["proposals"]} == {"l003"}
+    assert res["proposals"][0]["proposed_text"] == "alpha beta"
+
+
+def test_active_review_prioritizes_uncertain_over_long_clean_line() -> None:
+    pages = {
+        "p0001": [
+            _line("l001", "c1 c2 c3 c4 c5 c6 c7 c8", status="draft", conf=0.995),
+            _line("l002", "rareword", status="draft", conf=0.82),
+        ],
+        "p0002": [
+            _line(
+                "l001",
+                "c1 c2 c3 c4 c5 c6 c7 c8",
+                status="verified",
+                conf=0.99,
+            )
+        ],
+        "p0003": [
+            _line(
+                "l001",
+                "c1 c2 c3 c4 c5 c6 c7 c8",
+                status="verified",
+                conf=0.99,
+            )
+        ],
+    }
+    pass1_cache = {
+        "p0001::l001": {
+            "opt_score": -0.005,
+            "lm_score": 0.0,
+            "nbest_patches": _patches(
+                "c1 c2 c3 c4 c5 c6 c7 c8",
+                "c1 c2 c3 c4 c5 c6 c7 alt8",
+                -0.30,
+                -0.2,
+            ),
+        },
+        "p0001::l002": {
+            "opt_score": -0.20,
+            "lm_score": -0.10,
+            "nbest_patches": _patches("rareword", "otherword", -0.21, 0.0),
+        },
+    }
+    state = BookState.from_pages(pages, pass1_cache=pass1_cache)
+
+    selected = select_active_review_lines(state, limit=5)
+    assert selected[0]["line_id"] == "l002"
+
+
+def test_build_pairwise_examples_no_oracle_injection_by_default() -> None:
+    from typolith.proofread.book_intel_wave2 import build_pairwise_examples_from_state
+
+    pages = {
+        "p0001": [
+            _line(
+                "l001",
+                "alpha fixed",
+                baseline="alpha broken",
+                status="verified",
+                locked=True,
+            )
+        ]
+    }
+    pass1_cache = {
+        "p0001::l001": _pass1_record("alpha broken", "alpha alt", -0.1, 0.0)
+    }
+    state = BookState.from_pages(pages, pass1_cache=pass1_cache)
+
+    ex_default = build_pairwise_examples_from_state(state)
+    assert len(ex_default) == 1
+    default_candidates = ex_default[0]["candidates"]
+    default_texts = {c["text"] for c in default_candidates}
+    assert "alpha broken" in default_texts
+    assert "alpha alt" in default_texts
+    assert "alpha fixed" not in default_texts
+    assert not any(c.get("source") == "verified" for c in default_candidates)
+
+    ex_fallback = build_pairwise_examples_from_state(
+        state, include_gold_fallback=True
+    )
+    fallback = {c["text"]: c for c in ex_fallback[0]["candidates"]}
+    assert "alpha fixed" in fallback
+    assert fallback["alpha fixed"]["source"] == "verified"
+
+
+def test_evaluate_reranker_group_cv_isolates_test_fold_state() -> None:
+    from typolith.proofread.book_intel_wave2 import extract_candidate_features
+
+    pages = {
+        "p0001": [_line("l001", "common", status="verified")],
+        "p0002": [
+            _line(
+                "l001",
+                "sharedtok",
+                baseline="wrongtok",
+                status="verified",
+                origin="user",
+            )
+        ],
+        "p0003": [_line("l001", "sharedtok", baseline="sharedtok", status="verified")],
+    }
+    state = BookState.from_pages(pages)
+
+    cand = {"text": "sharedtok oovtok", "opt_score": 0.0, "lm_score": 0.0}
+    base_cand = {"text": "wrongtok oovtok", "opt_score": 0.0, "lm_score": 0.0}
+
+    f_all = extract_candidate_features(cand, base_cand, state)
+    assert f_all[2] == pytest.approx(math.log1p(2) / 2.0)
+    assert f_all[3] == pytest.approx(math.log1p(1))
+
+    f_iso = extract_candidate_features(
+        cand, base_cand, state, exclude_pages={"p0002"}
+    )
+    assert f_iso[2] == pytest.approx(0.0)
+    assert f_iso[3] == pytest.approx(0.0)

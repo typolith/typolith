@@ -538,7 +538,6 @@ def select_active_review_lines(
     target = min(max(1, int(limit)), len(candidates))
     scored: dict[tuple[str, str], dict[str, Any]] = {}
     for s in candidates:
-        u = max(0.0, 1.0 - float(s.confidence))
         base_for_cands = s.base_text or s.text
         cands = reconstruct_nbest_candidates(
             base_for_cands,
@@ -546,60 +545,73 @@ def select_active_review_lines(
             base_opt_score=s.opt_score,
             base_lm_score=s.lm_score,
         )
-        alts_texts = [s.text] + [
-            str(c["text"]) for c in cands if c.get("text") and str(c["text"]) != s.text
+        conf_u = min(1.0, max(0.0, -math.log(max(1e-4, min(1.0, float(s.confidence))))))
+        other_opts = [
+            float(c.get("opt_score", 0.0) or 0.0)
+            for c in cands
+            if c.get("text") and str(c.get("text")) != s.text
         ]
-        opt_list: list[float] = [float(c.get("opt_score", 0.0) or 0.0) for c in cands]
-        if len(alts_texts) > 1 and len(opt_list) > 1:
-            opt_sorted = sorted(opt_list, reverse=True)
-            top1 = opt_sorted[0]
-            top2 = opt_sorted[1]
-            margin = 1.0 / (1.0 + math.exp(max(0.0, top1 - top2)))
-            u = max(u, margin)
-        tokens = _norm_tokens(s.text)
-        alt_tokens: set[str] = set(tokens)
-        for alt in alts_texts[1:]:
-            alt_tokens.update(_norm_tokens(alt))
+        margin_u = (
+            math.exp(-15.0 * max(0.0, float(s.opt_score) - max(other_opts)))
+            if other_opts
+            else 0.0
+        )
+        lm_rival = 0.0
+        for c in cands:
+            c_text = str(c.get("text") or "")
+            if not c_text or c_text == s.text:
+                continue
+            d_opt = float(c.get("opt_score", 0.0) or 0.0) - float(s.opt_score)
+            d_lm = float(c.get("lm_score", 0.0) or 0.0) - float(s.lm_score)
+            if d_opt > -0.10 and d_lm > 0.0:
+                lm_rival = max(
+                    lm_rival,
+                    min(1.0, d_lm * 2.0) * math.exp(-10.0 * max(0.0, -d_opt)),
+                )
+        raw_u = conf_u * 4.0 + margin_u * 1.5 + lm_rival * 0.8
+        display_u = float(raw_u / (1.0 + raw_u))
+        tok_set = set(_norm_tokens(s.text))
         contested: set[str] = set()
-        impact = 0.0
-        for tok in alt_tokens:
-            pages = state.word_pages.get(tok, set())
-            count = len(pages)
-            is_contested = tok not in tokens or any(tok not in _norm_tokens(alt) for alt in alts_texts[1:])
-            if is_contested:
-                contested.add(tok)
-            impact += math.log1p(count) * (1.5 if is_contested else 0.5)
-        impact += 0.25 * len(alts_texts[1:])
+        for c in cands:
+            c_text = str(c.get("text") or "")
+            if not c_text or c_text == s.text:
+                continue
+            contested.update(tok_set ^ set(_norm_tokens(c_text)))
+        if contested:
+            c_impact = min(
+                3.0,
+                sum(
+                    math.log1p(len(state.word_pages.get(tok, set())))
+                    for tok in contested
+                    if len(state.word_pages.get(tok, set())) >= 2
+                ) / max(1.0, float(len(contested))),
+            )
+        else:
+            c_impact = 0.0
         scored[(s.page_id, s.line_id)] = {
             "line": s,
-            "uncertainty": u,
-            "base_impact": impact,
-            "tokens": alt_tokens,
+            "raw_u": raw_u,
+            "uncertainty": display_u,
+            "base_impact": c_impact,
             "contested": contested,
         }
     chosen: list[dict[str, Any]] = []
     remaining = dict(scored)
     page_picks: dict[str, int] = {}
-    selected_tokens: set[str] = set()
+    seen_contested: set[str] = set()
     while len(chosen) < target and remaining:
         best_key = None
         best_score = -1.0
         best_novel = 0.0
         for key, rec in remaining.items():
-            toks = rec["tokens"]
-            novel_tokens = toks - selected_tokens
-            if not selected_tokens:
-                novel_impact = rec["base_impact"]
-            else:
-                novel_impact = 0.0
-                for tok in novel_tokens:
-                    count = len(state.word_pages.get(tok, set()))
-                    is_c = tok in rec["contested"]
-                    novel_impact += math.log1p(count) * (1.5 if is_c else 0.5)
-                novel_impact += 0.25
+            cont = rec["contested"]
+            novel_frac = (
+                len(cont - seen_contested) / max(1.0, float(len(cont))) if cont else 0.0
+            )
+            novel_impact = rec["base_impact"] * novel_frac
             page_id = rec["line"].page_id
-            denom = 1.0 + 0.35 * page_picks.get(page_id, 0)
-            score = (rec["uncertainty"] + 0.15) * (1.0 + novel_impact) / denom
+            denom = 1.0 + 0.15 * page_picks.get(page_id, 0)
+            score = (rec["raw_u"] + 0.01) * (1.0 + 0.25 * novel_impact) / denom
             if score > best_score:
                 best_score = score
                 best_key = key
@@ -609,7 +621,7 @@ def select_active_review_lines(
         rec = remaining.pop(best_key)
         s: LineState = rec["line"]
         page_picks[s.page_id] = page_picks.get(s.page_id, 0) + 1
-        selected_tokens.update(rec["tokens"])
+        seen_contested.update(rec["contested"])
         contested_sorted = sorted(rec["contested"])[:4]
         reason = "uncertain"
         if rec["uncertainty"] > 0.5:
@@ -637,22 +649,32 @@ def _book_support(
     min_distinct_pages: int,
     base_text: str | None = None,
 ) -> tuple[float, list[str]]:
-    support = 0.0
+    toks = _norm_tokens(text)
+    if not toks:
+        return 0.0, []
+    total = 0.0
     distinct: list[str] = []
-    for tok in _norm_tokens(text):
+    for tok in toks:
         pages = state.word_pages.get(tok, set())
         if len(pages) >= min_distinct_pages:
-            support += math.log1p(len(pages))
+            total += math.log1p(len(pages))
             if tok not in distinct:
                 distinct.append(tok)
+    mean_sup = total / float(len(toks))
+    pair_bonus = 0.0
     if base_text is not None:
         bt = _norm_tokens(base_text)
-        ct = _norm_tokens(text)
-        if len(bt) == len(ct):
-            for b, c in zip(bt, ct):
+        if len(bt) == len(toks):
+            changed = sum(1 for b, c in zip(bt, toks) if b != c)
+            pair_sum = 0.0
+            for b, c in zip(bt, toks):
                 if b != c:
-                    support += 0.5 * math.log1p(state.confirmed_pairs.get((b, c), 0))
-    return support, distinct
+                    cnt = state.confirmed_pairs.get((b, c), 0)
+                    if cnt > 0:
+                        pair_sum += math.log1p(cnt)
+            if changed > 0:
+                pair_bonus = 0.5 * (pair_sum / float(changed))
+    return mean_sup + pair_bonus, distinct
 
 
 def single_pass_m7_rerank(
@@ -663,6 +685,9 @@ def single_pass_m7_rerank(
     beta_lm: float = 0.25,
     gamma_book: float = 0.35,
     min_score_gain: float = 0.15,
+    max_opt_drop: float = 0.05,
+    min_lm_delta: float = -0.05,
+    require_same_token_count: bool = True,
 ) -> dict[str, Any]:
     proposals: list[dict[str, Any]] = []
     evaluated = 0
@@ -676,6 +701,7 @@ def single_pass_m7_rerank(
             continue
         evaluated += 1
         base_text = line.base_text or line.text
+        cur_tokens = _norm_tokens(line.text)
         candidates = reconstruct_nbest_candidates(
             base_text, line.nbest_patches,
             base_opt_score=line.opt_score, base_lm_score=line.lm_score,
@@ -687,17 +713,27 @@ def single_pass_m7_rerank(
         best_support = 0.0
         best_distinct: list[str] = []
         for cand in candidates:
+            if cand["text"] == line.text:
+                continue
+            if require_same_token_count and len(_norm_tokens(cand["text"])) != len(cur_tokens):
+                continue
+            if float(cand["opt_score"]) - float(line.opt_score) < -float(max_opt_drop):
+                continue
+            if float(cand["lm_score"]) - float(line.lm_score) < float(min_lm_delta):
+                continue
             c_support, c_distinct = _book_support(cand["text"], state, min_distinct_pages, base_text=base_text)
+            if c_support <= current_support + 1e-6:
+                continue
             c_score = alpha_opt * cand["opt_score"] + beta_lm * cand["lm_score"] + gamma_book * c_support
-            if c_score > best_score or (best is None and cand["text"] == line.text):
+            if c_score > best_score:
                 best = cand
                 best_score = c_score
                 best_support = c_support
-                best_distinct = c_distinct if c_score > current_score else []
+                best_distinct = c_distinct
         if best is None:
             continue
         gain = best_score - current_score
-        if best["text"] != line.text and gain >= min_score_gain:
+        if gain >= min_score_gain:
             proposals.append({
                 "page_id": line.page_id,
                 "line_id": line.line_id,

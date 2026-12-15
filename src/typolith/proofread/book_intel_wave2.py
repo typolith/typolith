@@ -61,6 +61,8 @@ def extract_candidate_features(
     cand: Mapping[str, Any],
     base_cand: Mapping[str, Any],
     state: BookState | None = None,
+    *,
+    exclude_pages: set[str] | None = None,
 ) -> np.ndarray:
     c_text = _nfc(cand.get("text", ""))
     b_text = _nfc(base_cand.get("text", ""))
@@ -69,9 +71,13 @@ def extract_candidate_features(
     mean_pages = 0.0
     if state is not None:
         toks = _norm_tokens(c_text)
-        vals = [math.log1p(len(state.word_pages.get(t, set())))
-                for t in toks if len(state.word_pages.get(t, set())) >= 2]
-        if vals:
+        if toks:
+            vals: list[float] = []
+            for t in toks:
+                pgs = state.word_pages.get(t, set())
+                if exclude_pages:
+                    pgs = pgs - exclude_pages
+                vals.append(math.log1p(len(pgs)) if len(pgs) >= 2 else 0.0)
             mean_pages = float(sum(vals) / len(vals))
     pair_bonus = 0.0
     if state is not None:
@@ -80,7 +86,12 @@ def extract_candidate_features(
         if len(bt) == len(ct):
             for b, c in zip(bt, ct):
                 if b != c:
-                    pair_bonus += math.log1p(state.confirmed_pairs.get((b, c), 0))
+                    cnt = state.confirmed_pairs.get((b, c), 0)
+                    if exclude_pages:
+                        for ep in exclude_pages:
+                            cnt -= state._page_pairs.get(ep, {}).get((b, c), 0)
+                    if cnt > 0:
+                        pair_bonus += math.log1p(cnt)
     len_diff = abs(len(c_text) - len(b_text)) / max(1.0, float(len(b_text)))
     dom = _dominant_script(b_text)
     alpha = [ch for ch in c_text if ch.isalpha()]
@@ -152,7 +163,13 @@ class PairwiseBeamReranker:
     def score_candidate(self, features: np.ndarray) -> float:
         return float(np.dot(self.weights, features))
 
-    def _build_pairs(self, examples: Sequence[Any], state: BookState | None) -> np.ndarray:
+    def _build_pairs(
+        self,
+        examples: Sequence[Any],
+        state: BookState | None,
+        *,
+        exclude_pages: set[str] | None = None,
+    ) -> np.ndarray:
         rows: list[np.ndarray] = []
         for raw in examples:
             ex = _as_example(raw)
@@ -163,12 +180,24 @@ class PairwiseBeamReranker:
                     gold = c
                 else:
                     negatives.append(c)
+            if gold is None and len(ex.candidates) >= 2:
+                scored = [
+                    (_levenshtein(_nfc(c.get("text", "")), ex.gold_text), c)
+                    for c in ex.candidates
+                ]
+                min_ed = min(ed for ed, _ in scored)
+                best_cs = [c for ed, c in scored if ed == min_ed]
+                negatives = [c for ed, c in scored if ed > min_ed]
+                if negatives:
+                    gold = best_cs[0]
             if gold is None or not negatives:
                 continue
             base = _base_cand_for_example(ex)
-            gold_feat = extract_candidate_features(gold, base, state)
+            gold_feat = extract_candidate_features(gold, base, state, exclude_pages=exclude_pages)
             for neg in negatives:
-                neg_feat = extract_candidate_features(neg, base, state)
+                if neg is gold:
+                    continue
+                neg_feat = extract_candidate_features(neg, base, state, exclude_pages=exclude_pages)
                 rows.append(gold_feat - neg_feat)
         if not rows:
             return np.zeros((0, 7), dtype=np.float64)
@@ -181,9 +210,10 @@ class PairwiseBeamReranker:
         *,
         l2: float = 1.0,
         max_iter: int = 120,
+        exclude_pages: set[str] | None = None,
     ) -> dict[str, Any]:
         self.l2 = float(l2)
-        diffs = self._build_pairs(examples, state)
+        diffs = self._build_pairs(examples, state, exclude_pages=exclude_pages)
         n = int(diffs.shape[0])
         if n == 0:
             self.weights = np.zeros(7, dtype=np.float64)
@@ -247,6 +277,8 @@ def _eval_ranking_counts(
     examples: Sequence[PairwiseExample],
     weights: np.ndarray,
     state: BookState | None,
+    *,
+    exclude_pages: set[str] | None = None,
 ) -> tuple[int, int, int, int]:
     if not examples:
         return 0, 0, 0, 0
@@ -260,7 +292,7 @@ def _eval_ranking_counts(
         best_c = None
         best_s = -float("inf")
         for c in ex.candidates:
-            f = extract_candidate_features(c, base, state)
+            f = extract_candidate_features(c, base, state, exclude_pages=exclude_pages)
             s = float(np.dot(weights, f))
             if s > best_s:
                 best_s = s
@@ -361,10 +393,15 @@ def evaluate_reranker_group_cv(
                 target.append(exs[i])
         if not test:
             continue
+        test_pages = {ex.page_id for ex in test if ex.page_id}
         reranker = PairwiseBeamReranker(l2=l2)
-        reranker.fit(train, state, l2=l2)
-        b_hits, b_lines, b_edits, b_chars = _eval_ranking_counts(test, _BASE_WEIGHTS, state)
-        r_hits, r_lines, r_edits, r_chars = _eval_ranking_counts(test, reranker.weights, state)
+        reranker.fit(train, state, l2=l2, exclude_pages=test_pages)
+        b_hits, b_lines, b_edits, b_chars = _eval_ranking_counts(
+            test, _BASE_WEIGHTS, state, exclude_pages=test_pages
+        )
+        r_hits, r_lines, r_edits, r_chars = _eval_ranking_counts(
+            test, reranker.weights, state, exclude_pages=test_pages
+        )
         baseline_hits += b_hits
         reranked_hits += r_hits
         base_edits += b_edits
@@ -397,7 +434,11 @@ def evaluate_reranker_group_cv(
     }
 
 
-def build_pairwise_examples_from_state(state: BookState) -> list[dict[str, Any]]:
+def build_pairwise_examples_from_state(
+    state: BookState,
+    *,
+    include_gold_fallback: bool = False,
+) -> list[dict[str, Any]]:
     """Build pairwise reranking examples from confirmed or user-edited lines in BookState."""
     examples: list[dict[str, Any]] = []
     for key in sorted(state.lines.keys()):
@@ -418,7 +459,7 @@ def build_pairwise_examples_from_state(state: BookState) -> list[dict[str, Any]]
         )
         gold_norm = _nfc(line.text)
         seen = {_nfc(c.get("text", "")) for c in cands if c.get("text")}
-        if gold_norm not in seen:
+        if include_gold_fallback and gold_norm not in seen:
             cands.append({
                 "text": gold_norm,
                 "opt_score": float(line.opt_score),
