@@ -33,7 +33,7 @@ jobs:
           pip install -e ".[all,dev]" "pyinstaller>=6.10"
 
       - name: Run packaging and launcher tests
-        run: pytest -q --tb=short tests/test_desktop_launcher.py tests/test_stage24_packaging_cli_fonts.py
+        run: pytest -q --tb=short tests/test_desktop_launcher.py tests/test_stage24_packaging_cli_fonts.py tests/test_app_updater.py
 
       - name: Build macOS DMG
         run: |
@@ -70,11 +70,27 @@ jobs:
 
       - name: Run packaging and launcher tests
         shell: pwsh
-        run: pytest -q --tb=short tests/test_desktop_launcher.py tests/test_stage24_packaging_cli_fonts.py
+        run: pytest -q --tb=short tests/test_desktop_launcher.py tests/test_stage24_packaging_cli_fonts.py tests/test_app_updater.py
+
+      - name: Ensure Inno Setup 6 is available
+        shell: pwsh
+        run: |
+          $iscc = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+          if (-not $iscc -and -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
 
       - name: Build Windows installer and portable zip
         shell: pwsh
         run: ./packaging/build_windows_exe.ps1
+
+      - name: Verify Windows release archives exist
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem -Path dist -Filter "*-win64-setup.exe"
+          $portable = Get-ChildItem -Path dist -Filter "*-win64-portable.zip"
+          if (-not $setup) { throw "Missing *-win64-setup.exe in dist/" }
+          if (-not $portable) { throw "Missing *-win64-portable.zip in dist/" }
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
@@ -101,7 +117,7 @@ jobs:
           mkdir -p release_assets
           cp artifacts/typolith-macos-arm64/* release_assets/
           cp artifacts/typolith-windows-x64/* release_assets/
-          cat release_assets/*.sha256 > release_assets/SHA256SUMS.txt
+          cat release_assets/*.sha256 | tr -d '\r' > release_assets/SHA256SUMS.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

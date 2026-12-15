@@ -4,6 +4,7 @@
 [![Models: CC BY-NC-SA 4.0](https://img.shields.io/badge/Models-CC%20BY--NC--SA%204.0-teal.svg)](MODELS_LICENSE.md)
 [![Python 3.11–3.13](https://img.shields.io/badge/Python-3.11%E2%80%933.13-3776AB.svg)](pyproject.toml)
 [![Hugging Face](https://img.shields.io/badge/Hugging%20Face-Typolith-FFD21E.svg)](https://huggingface.co/Typolith)
+[![GitHub Release](https://img.shields.io/github/v/release/typolith/typolith?label=Download)](https://github.com/typolith/typolith/releases/latest)
 
 Compact open-source (`AGPL-3.0`) local OCR/HTR studio and batch pipeline for historical, Early Cyrillic (XV–XVIII c.), Church Slavonic, Old Belarusian, pre-1918 Cyrillic, English liturgical, and polytonic Greek books and dictionaries. Built for 100% local and portable archival workflows — no Docker, PostgreSQL, or cloud lock-in required.
 
@@ -42,11 +43,26 @@ Core layout, style, and scan-restoration models ship directly inside the Python 
 - **Training readiness at a glance:** Built-in `page-disjoint` train/validation bundle export (`typolith-train-bundle.zip`) with per-character alphabet coverage diagnostics flagging rare (`< 10`) and missing profile glyphs prior to fine-tuning.
 - **14 Archival, Publishing & Lexicographic Exports:** Two-layer `Searchable PDF` (`/ActualText` + subsetted Unicode fonts), `Reprint PDF 1:1`, `EPUB 3.3`, `Offline HTML Reader`, `DOCX`, `Markdown`, `ALTO 4.4`, `TEI P5 XML`, `TEI Lex-0 XML`, `Dictionary JSON`, `Dictionary SQLite`, `Dual-Layer Text`, `PAGE XML 2019-07-15`, and `Train Bundle ZIP`. Accepts `PNG`/`JPG`/`TIFF`, `PDF`, `DjVu`, and Transkribus/Kraken `PAGE XML 2013/2019` ZIP imports.
 
-## 30-Second Quick Start (`v0.4.3`)
+## Download & Quick Start (`v0.4.3`)
+
+### Desktop App (macOS & Windows — Recommended)
+
+Download ready-to-run offline installers from [GitHub Releases](https://github.com/typolith/typolith/releases/latest):
+
+- **macOS (Apple Silicon):** `Typolith-*-macos-arm64.dmg` — open the disk image, drag **Typolith** into **Applications**, and double-click to launch.
+- **Windows (64-bit):** `Typolith-*-win64-setup.exe` (standard installer with Start Menu & optional desktop shortcut) or `Typolith-*-win64-portable.zip` (portable folder, no installation needed).
+
+No Python, Git, or terminal setup is required. Launching **Typolith** starts the local studio in your browser, recognition model packs (`HSBM`, `Church Slavonic Synodal`, `Early-Print Cyrillic`, `English Liturgical`) install in one click inside the app, and future app updates can be downloaded from the built-in update dialog (`v0.4.3` in the top bar or Settings) with automatic SHA-256 verification.
+
+> **First-launch note (unsigned open-source build):**
+> - **macOS:** Right-click **Typolith.app** -> **Open** on first run (or allow it in **System Settings -> Privacy & Security**).
+> - **Windows:** If SmartScreen displays a warning, click **More info -> Run anyway**.
+
+### From Source (Python 3.11–3.13)
 
 Requires Python `3.11–3.13` (for prebuilt `onnxruntime` and `pymupdf` wheels). No Node.js required — the web studio is bundled directly inside the Python package, and `typolith serve` automatically initializes a new project folder if it does not exist yet.
 
-### macOS / Linux
+#### macOS / Linux
 ```bash
 git clone https://github.com/typolith/typolith.git
 cd typolith
@@ -59,7 +75,7 @@ pip install -e ".[all]"
 typolith serve ./my-book --open
 ```
 
-### Windows (PowerShell)
+#### Windows (PowerShell)
 ```powershell
 git clone https://github.com/typolith/typolith.git
 cd typolith
@@ -130,6 +146,7 @@ npm run build   # or npm run dev
 
 - [Architecture & Data Formats](docs/ARCHITECTURE.md) — on-disk project structure, `PAGE XML 2019-07-15` mapping, engine contracts, and exporters
 - [Standalone Models, 12-in-1 & Eynollah](docs/STANDALONE_MODELS.md) — running `.onnx` / `.safetensors` models outside Typolith, `--device`, `processing_log.jsonl`, and Eynollah integration
+- [Desktop Packaging Guide](packaging/README.md) — standalone macOS/Windows build scripts and release workflow
 - [Model Weights License](MODELS_LICENSE.md) — `CC BY-NC-SA 4.0` open-weights terms and institutional waivers
 - [Citation Metadata](CITATION.cff) — BibTeX/CFF citation details for scholarly publications
 - [Third-Party Notices](NOTICE) — font and open-standard attributions

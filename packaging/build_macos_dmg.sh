@@ -76,5 +76,5 @@ if [[ -n "${APPLE_NOTARY_PROFILE:-}" ]]; then
   xcrun stapler staple "${DMG_PATH}"
 fi
 
-shasum -a 256 "${DMG_PATH}" > "${DMG_PATH}.sha256"
+(cd "${DIST_DIR}" && shasum -a 256 "$(basename "${DMG_PATH}")") > "${DMG_PATH}.sha256"
 echo "[typolith] Done: ${DMG_PATH}"

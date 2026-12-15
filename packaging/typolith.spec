@@ -28,6 +28,7 @@ datas = [
 ]
 datas += collect_data_files("onnxruntime")
 datas += collect_data_files("fontTools")
+datas += collect_data_files("certifi")
 
 binaries = []
 binaries += collect_dynamic_libs("onnxruntime")
@@ -51,6 +52,7 @@ hiddenimports = [
     "pikepdf",
     "docx",
     "httpx",
+    "certifi",
     "PIL",
 ]
 
