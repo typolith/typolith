@@ -103,6 +103,7 @@ from typolith.engines.preprocess import (
     restore_line_crop,
 )
 from typolith.ir.models import ColorSpan, Hypothesis, LexicalEdit, Page, ReviewSpan, SpanKind, TextLine, TextRegion
+from typolith.proofread.book_state import build_pass1_wave2_fields
 from typolith.storage.pagexml import read_page_xml, write_page_xml
 
 PowerMode = Literal["quiet", "normal", "max"]
@@ -2225,6 +2226,14 @@ class OnnxCtcOpticalEngine:
                 "tea_min_char_conf": min_cc_val,
                 "conf": round(max(0.0, min(1.0, float(updated.conf or 0.0))), 4),
                 "status": updated.status,
+                **build_pass1_wave2_fields(
+                    updated.text,
+                    conf=float(updated.conf or 0.0),
+                    hypotheses=updated.hypotheses,
+                    review_spans=updated.review_spans,
+                    lexical_edits=updated.lexical_edits,
+                    char_lm=char_lm_override or self.char_lm,
+                ),
             }
             out[orig_idx] = updated
 
@@ -3165,6 +3174,18 @@ class OnnxCtcOpticalEngine:
                     "skep_min_char_conf": float(skep_dec.get("min_char_conf", 0.0)),
                     "conf": round(max(0.0, min(1.0, float(updated.conf or 0.0))), 4),
                     "status": updated.status,
+                    **build_pass1_wave2_fields(
+                        updated.text,
+                        conf=float(updated.conf or 0.0),
+                        hypotheses=updated.hypotheses,
+                        review_spans=updated.review_spans,
+                        lexical_edits=updated.lexical_edits,
+                        stu_pred=str(stu_dec.get("text") or ""),
+                        skep_pred=str(skep_dec.get("text") or ""),
+                        stu_min_char_conf=float(stu_dec.get("min_char_conf", 0.0)),
+                        skep_min_char_conf=float(skep_dec.get("min_char_conf", 0.0)),
+                        char_lm=char_lm_override or self.char_lm,
+                    ),
                 }
                 out[orig_idx] = updated
                 continue
@@ -3719,6 +3740,18 @@ class OnnxCtcOpticalEngine:
                 "skep_min_char_conf": float(skep_dec.get("min_char_conf", 0.0)),
                 "conf": round(max(0.0, min(1.0, mean_conf)), 4),
                 "status": updated.status,
+                **build_pass1_wave2_fields(
+                    line_text,
+                    conf=mean_conf,
+                    hypotheses=updated.hypotheses,
+                    review_spans=updated.review_spans,
+                    lexical_edits=updated.lexical_edits,
+                    stu_pred=str(stu_dec.get("text") or ""),
+                    skep_pred=str(skep_dec.get("text") or ""),
+                    stu_min_char_conf=float(stu_dec.get("min_char_conf", 0.0)),
+                    skep_min_char_conf=float(skep_dec.get("min_char_conf", 0.0)),
+                    char_lm=char_lm_override or self.char_lm,
+                ),
             }
             out[orig_idx] = updated
 

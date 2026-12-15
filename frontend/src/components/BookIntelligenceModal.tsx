@@ -33,9 +33,10 @@ import type {
   LiveRecalcRollbackResponse,
   LiveRecalcTier,
 } from "../types";
+import { BookIntelWave2Panel } from "./BookIntelWave2Panel";
 import { ModalFrame } from "./Modals";
 
-type IntelTab = "recalc" | "anomalies" | "canonical";
+type IntelTab = "recalc" | "anomalies" | "canonical" | "wave2";
 type TierFilter = "all" | LiveRecalcTier;
 
 interface BookIntelligenceModalProps {
@@ -669,6 +670,14 @@ export function BookIntelligenceModal({
             >
               <BookOpenCheck size={14} />
               <span>{t.intelTabCanonical}</span>
+            </button>
+            <button
+              type="button"
+              className={tab === "wave2" ? "bi-tab active" : "bi-tab"}
+              onClick={() => setTab("wave2")}
+            >
+              <Sparkles size={14} />
+              <span>{t.intelTabWave2}</span>
             </button>
           </div>
 
@@ -1430,6 +1439,15 @@ export function BookIntelligenceModal({
               </>
             )}
           </div>
+        )}
+
+        {tab === "wave2" && (
+          <BookIntelWave2Panel
+            lang={lang}
+            onJumpLine={onJumpLine}
+            onClose={onClose}
+            onError={setError}
+          />
         )}
       </div>
     </ModalFrame>

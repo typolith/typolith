@@ -108,6 +108,7 @@ from typolith.proofread.live_book import (
     export_typography_profile,
     find_book_anomalies,
     get_live_intelligence_status,
+    load_attached_typography_profile,
     preview_live_book_recalc,
     rollback_live_book_recalc,
 )
@@ -115,6 +116,7 @@ from typolith.proofread.live_book_safety import record_keep_as_is
 from typolith.proofread.book_intel_wave2 import (
     BookIntelJobManager,
     bayesian_profile_transfer,
+    build_pairwise_examples_from_state,
     evaluate_reranker_group_cv,
 )
 from typolith.proofread.book_state import (
@@ -1978,18 +1980,23 @@ def create_app(
                     min_score_gain=body.min_score_gain,
                 )
             elif body.kind == "train_reranker":
+                examples = body.examples if body.examples else build_pairwise_examples_from_state(state)
                 res = evaluate_reranker_group_cv(
-                    body.examples or [],
+                    examples,
                     state=state,
                     n_folds=body.n_folds,
                     l2=body.l2,
                 )
+                res["examples_used"] = len(examples)
+                res["examples_source"] = "request" if body.examples else "book_state"
             else:
+                donor = body.donor_profile if body.donor_profile else (load_attached_typography_profile(proj) or {})
                 res = bayesian_profile_transfer(
-                    body.donor_profile or {},
+                    donor,
                     state=state,
                     shadow_sample_size=body.shadow_sample_size,
                 )
+                res["profile_source"] = "request" if body.donor_profile else ("attached" if donor else "none")
             progress(2, 2, "Done")
             return res
 

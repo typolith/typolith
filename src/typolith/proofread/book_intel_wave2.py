@@ -12,7 +12,7 @@ from typing import Any, Callable, Mapping, Sequence
 import numpy as np
 from PIL import Image
 
-from typolith.proofread.book_state import BookState, _norm_tokens
+from typolith.proofread.book_state import BookState, _norm_tokens, reconstruct_nbest_candidates
 
 
 FEATURE_NAMES = (
@@ -397,8 +397,54 @@ def evaluate_reranker_group_cv(
     }
 
 
+def build_pairwise_examples_from_state(state: BookState) -> list[dict[str, Any]]:
+    """Build pairwise reranking examples from confirmed or user-edited lines in BookState."""
+    examples: list[dict[str, Any]] = []
+    for key in sorted(state.lines.keys()):
+        line = state.lines[key]
+        is_confirmed = bool(
+            line.locked
+            or line.status in ("verified", "confirmed", "manual", "edited")
+            or (line.base_text and line.text != line.base_text)
+        )
+        if not is_confirmed or not line.text.strip():
+            continue
+        base_text = line.base_text or line.text
+        cands = reconstruct_nbest_candidates(
+            base_text,
+            line.nbest_patches,
+            base_opt_score=line.opt_score,
+            base_lm_score=line.lm_score,
+        )
+        gold_norm = _nfc(line.text)
+        seen = {_nfc(c.get("text", "")) for c in cands if c.get("text")}
+        if gold_norm not in seen:
+            cands.append({
+                "text": gold_norm,
+                "opt_score": float(line.opt_score),
+                "lm_score": float(line.lm_score),
+                "source": "verified",
+            })
+            seen.add(gold_norm)
+        if len(seen) >= 2:
+            examples.append({
+                "page_id": line.page_id,
+                "line_id": line.line_id,
+                "base_text": base_text,
+                "gold_text": gold_norm,
+                "candidates": cands,
+            })
+    return examples
+
+
 def _extract_rules(donor_profile: Mapping[str, Any]) -> list[tuple[str, str, float, int]]:
-    raw = donor_profile.get("rules") or donor_profile.get("confusions") or donor_profile.get("replacements") or []
+    raw = (
+        donor_profile.get("rules")
+        or donor_profile.get("word_rules")
+        or donor_profile.get("confusions")
+        or donor_profile.get("replacements")
+        or []
+    )
     rules: list[tuple[str, str, float, int]] = []
     if isinstance(raw, Mapping):
         items: list[Any] = []

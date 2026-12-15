@@ -101,6 +101,114 @@ def encode_nbest_patches(
     return out
 
 
+def build_pass1_wave2_fields(
+    base_text: str,
+    *,
+    conf: float = 0.0,
+    hypotheses: Sequence[Any] | None = None,
+    review_spans: Sequence[Any] | None = None,
+    lexical_edits: Sequence[Any] | None = None,
+    stu_pred: str = "",
+    skep_pred: str = "",
+    stu_min_char_conf: float = 0.0,
+    skep_min_char_conf: float = 0.0,
+    char_lm: Any | None = None,
+    max_k: int = 8,
+) -> dict[str, Any]:
+    """Compute opt_score, lm_score and compact nbest_patches for Pass-1 cache."""
+    base = _nfc(base_text)
+    score_fn = getattr(char_lm, "score_text", None) if char_lm is not None else None
+
+    def _lm_norm(text: str) -> float:
+        if not callable(score_fn) or not text.strip():
+            return 0.0
+        try:
+            return round(float(score_fn(text)) / max(1, len(text)), 5)
+        except Exception:
+            return 0.0
+
+    base_conf = max(1e-4, min(1.0, float(conf or 0.0)))
+    base_opt = round(math.log(base_conf), 5)
+    base_lm = _lm_norm(base)
+    candidates: list[dict[str, Any]] = []
+
+    for h in hypotheses or ():
+        txt = _nfc(_field(h, "text", ""))
+        if not txt or txt == base:
+            continue
+        h_conf = _field(h, "conf", None)
+        opt = math.log(max(1e-4, min(1.0, float(h_conf)))) if h_conf is not None else (base_opt - 0.15)
+        candidates.append({
+            "text": txt,
+            "opt_score": round(opt, 5),
+            "lm_score": _lm_norm(txt),
+            "source": str(_field(h, "source", "hyp")),
+        })
+
+    for pred_text, min_cc, src_name in (
+        (stu_pred, stu_min_char_conf, "student"),
+        (skep_pred, skep_min_char_conf, "skeptic"),
+    ):
+        txt = _nfc(pred_text)
+        if not txt or txt == base:
+            continue
+        eff_conf = float(min_cc) if float(min_cc or 0.0) > 0.0 else base_conf * 0.9
+        opt = math.log(max(1e-4, min(1.0, eff_conf)))
+        candidates.append({
+            "text": txt,
+            "opt_score": round(opt, 5),
+            "lm_score": _lm_norm(txt),
+            "source": src_name,
+        })
+
+    for sp in review_spans or ():
+        try:
+            off = int(_field(sp, "offset", 0))
+            length = int(_field(sp, "length", 0))
+        except (TypeError, ValueError):
+            continue
+        if off < 0 or length <= 0 or off + length > len(base):
+            continue
+        risk = float(_field(sp, "risk", 0.2) or 0.2)
+        cands = list(_field(sp, "candidates", None) or ())[:3]
+        span_opt = round(base_opt - max(0.05, 0.35 * (1.0 - min(1.0, risk))), 5)
+        for cand in cands:
+            alt = _nfc(base[:off] + str(cand) + base[off + length:])
+            if alt and alt != base:
+                candidates.append({
+                    "text": alt,
+                    "opt_score": span_opt,
+                    "lm_score": _lm_norm(alt),
+                    "source": "review_span",
+                })
+
+    for ed in lexical_edits or ():
+        try:
+            off = int(_field(ed, "offset", 0))
+            length = int(_field(ed, "length", 0))
+        except (TypeError, ValueError):
+            continue
+        orig = str(_field(ed, "original", "") or "")
+        if not orig or off < 0 or length <= 0 or off + length > len(base):
+            continue
+        v_delta = float(_field(ed, "visual_delta", 0.0) or 0.0)
+        alt = _nfc(base[:off] + orig + base[off + length:])
+        if alt and alt != base:
+            candidates.append({
+                "text": alt,
+                "opt_score": round(base_opt + v_delta, 5),
+                "lm_score": _lm_norm(alt),
+                "source": "pre_lexical",
+            })
+
+    patches = encode_nbest_patches(base, candidates, max_k=max_k)
+    return {
+        "opt_score": base_opt,
+        "lm_score": base_lm,
+        "nbest_patches": patches,
+    }
+
+
 def reconstruct_nbest_candidates(
     base_text: str,
     patches: Sequence[Mapping[str, Any]],

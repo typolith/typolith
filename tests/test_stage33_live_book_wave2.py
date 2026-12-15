@@ -892,3 +892,101 @@ def test_wave2_api_endpoints(tmp_path: Path) -> None:
 
         final = _poll_api_job(client, base, second_id)
         assert _job_status(final) in _TERMINAL_STATUSES
+
+
+def test_build_pass1_wave2_fields_extracts_opt_lm_and_patches(tmp_path: Path) -> None:
+    from typolith.ir.models import Hypothesis, LexicalEdit, ReviewSpan
+    from typolith.proofread.book_state import build_pass1_wave2_fields
+
+    class _MockLM:
+        def score_text(self, text: str) -> float:
+            return -2.5 if "wrong" in text else -0.5
+
+    fields = build_pass1_wave2_fields(
+        "alpha wrong",
+        conf=0.82,
+        hypotheses=[Hypothesis(source="optical_alt", text="alpha common", conf=0.79)],
+        review_spans=[ReviewSpan(offset=6, length=5, severity="letter", risk=0.4, candidates=["right"])],
+        lexical_edits=[LexicalEdit(offset=6, length=5, original="wronq", replacement="wrong", visual_delta=-0.1)],
+        stu_pred="alpha wrung",
+        skep_pred="alpha wrong",
+        stu_min_char_conf=0.71,
+        skep_min_char_conf=0.80,
+        char_lm=_MockLM(),
+    )
+    assert fields["opt_score"] < 0.0
+    assert fields["lm_score"] < 0.0
+    assert len(fields["nbest_patches"]) >= 3
+
+    proj = _new_project(tmp_path, name="Wave2Fields")
+    img = tmp_path / "p1.png"
+    Image.new("RGB", (100, 60), "white").save(img)
+    proj.import_source(img)
+    line = proj.add_line("p0001", polygon=[(5, 5), (90, 5), (90, 30), (5, 30)], text="alpha wrong")
+    save_pass1_cache(
+        proj,
+        "p0001",
+        {
+            line.id: {
+                "cascade_pred": "alpha wrong",
+                "conf": 0.82,
+                "status": "ok",
+                **fields,
+            }
+        },
+    )
+    state = BookState.from_project(proj)
+    ls = state.lines[("p0001", line.id)]
+    assert ls.opt_score == pytest.approx(fields["opt_score"])
+    assert ls.lm_score == pytest.approx(fields["lm_score"])
+    assert len(ls.nbest_patches) == len(fields["nbest_patches"])
+
+
+def test_wave2_jobs_auto_build_examples_and_attached_profile(tmp_path: Path) -> None:
+    from typolith.proofread.live_book import attach_typography_profile
+
+    proj = _api_project(tmp_path)
+    p1_lines = proj.get_page("p0001").regions[0].lines
+    p2_lines = proj.get_page("p0002").regions[0].lines
+
+    # Attach pass1 nbest patches + confirm corrections across 2 pages so auto examples exist
+    save_pass1_cache(
+        proj,
+        "p0001",
+        {
+            p1_lines[2].id: _pass1_record("alpha word2", "alpha common", -0.2, 0.0),
+        },
+    )
+    save_pass1_cache(
+        proj,
+        "p0002",
+        {
+            p2_lines[2].id: _pass1_record("alpha word2", "alpha common", -0.2, 0.0),
+        },
+    )
+    proj.update_line("p0001", p1_lines[2].id, text="alpha common", status="verified")
+    proj.update_line("p0002", p2_lines[2].id, text="alpha common", status="verified")
+
+    attach_typography_profile(
+        proj,
+        {
+            "version": 1,
+            "word_rules": [{"src": "wronq", "dst": "common", "precision": 0.92, "count": 5}],
+        },
+    )
+
+    base = "/api/project/live-intelligence/wave2"
+    with TestClient(create_app(proj.root)) as client:
+        train_resp = client.post(f"{base}/jobs", json={"kind": "train_reranker", "n_folds": 2})
+        assert train_resp.status_code in (200, 201, 202)
+        train_done = _poll_api_job(client, base, _job_id(train_resp.json()))
+        assert _job_status(train_done) == "completed"
+        assert train_done["result"]["examples_source"] == "book_state"
+        assert train_done["result"]["examples_used"] >= 2
+
+        shadow_resp = client.post(f"{base}/jobs", json={"kind": "shadow_profile", "shadow_sample_size": 20})
+        assert shadow_resp.status_code in (200, 201, 202)
+        shadow_done = _poll_api_job(client, base, _job_id(shadow_resp.json()))
+        assert _job_status(shadow_done) == "completed"
+        assert shadow_done["result"]["profile_source"] == "attached"
+        assert shadow_done["result"]["status"] in {"shadow_only", "accepted", "rejected"}
