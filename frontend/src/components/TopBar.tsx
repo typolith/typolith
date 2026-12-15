@@ -25,6 +25,7 @@ import {
   ScanText,
   Settings2,
   Sparkles,
+  SpellCheck2,
   Sun,
   Target,
   Type,
@@ -39,7 +40,6 @@ import {
   formatDuration,
 } from "../runtimeEstimate";
 import type {
-  ComputeDevice,
   EnginesInfo,
   FontPreset,
   LangCode,
@@ -49,7 +49,6 @@ import type {
   PowerMode,
   ProjectInfo,
   RecognitionMode,
-  RestoreScanMode,
   ReviewStrictness,
   RuntimeInfo,
   ScanEnhanceMode,
@@ -70,7 +69,6 @@ interface TopBarProps {
   pageHasLines: boolean;
   layoutBackend: LayoutBackend;
   selectedLayoutModel: string;
-  computeDevice: ComputeDevice;
   lastRuntime: RuntimeInfo | null;
   selectedModel: string;
   dualModelEnabled: boolean;
@@ -79,7 +77,6 @@ interface TopBarProps {
   autoRouteScripts: boolean;
   powerMode: PowerMode;
   recognitionMode: RecognitionMode;
-  restoreScan: RestoreScanMode;
   reviewStrictness: ReviewStrictness;
   activeScanStatus: PageScanStatus | null;
   busyAction: string | null;
@@ -94,15 +91,12 @@ interface TopBarProps {
   t: Messages;
   onChangeLayoutBackend: (b: LayoutBackend) => void;
   onChangeSelectedLayoutModel: (path: string) => void;
-  onChangeComputeDevice: (device: ComputeDevice) => void;
   onChangeSelectedModel: (m: string) => void;
   onChangeDualModelEnabled: (enabled: boolean) => void;
   onChangeSecondaryModel: (m: string) => void;
   onChangeAutoVerifyAgree: (enabled: boolean) => void;
   onChangeAutoRouteScripts: (enabled: boolean) => void;
-  onChangePowerMode: (mode: PowerMode) => void;
   onChangeRecognitionMode: (mode: RecognitionMode) => void;
-  onChangeRestoreScan: (mode: RestoreScanMode) => void;
   onChangeReviewStrictness: (mode: ReviewStrictness) => void;
   onEnhancePages: (scope: ScanScope, mode: ScanEnhanceMode) => void;
   onRectifyCurrentPage: () => void;
@@ -125,6 +119,8 @@ interface TopBarProps {
   onOpenAccuracy: () => void;
   onOpenShortcuts: () => void;
   onOpenQuickReview: () => void;
+  onOpenIntelligence: () => void;
+  onOpenClusters: () => void;
   onChangeWorkspaceMode: (m: WorkspaceMode) => void;
   onUndo: () => void;
   onRedo: () => void;
@@ -144,7 +140,6 @@ export function TopBar({
   pageHasLines,
   layoutBackend,
   selectedLayoutModel,
-  computeDevice,
   lastRuntime,
   selectedModel,
   dualModelEnabled,
@@ -153,7 +148,6 @@ export function TopBar({
   autoRouteScripts,
   powerMode,
   recognitionMode,
-  restoreScan,
   reviewStrictness,
   activeScanStatus,
   busyAction,
@@ -168,15 +162,12 @@ export function TopBar({
   t,
   onChangeLayoutBackend,
   onChangeSelectedLayoutModel,
-  onChangeComputeDevice,
   onChangeSelectedModel,
   onChangeDualModelEnabled,
   onChangeSecondaryModel,
   onChangeAutoVerifyAgree,
   onChangeAutoRouteScripts,
-  onChangePowerMode,
   onChangeRecognitionMode,
-  onChangeRestoreScan,
   onChangeReviewStrictness,
   onEnhancePages,
   onRectifyCurrentPage,
@@ -199,6 +190,8 @@ export function TopBar({
   onOpenAccuracy,
   onOpenShortcuts,
   onOpenQuickReview,
+  onOpenIntelligence,
+  onOpenClusters,
   onChangeWorkspaceMode,
   onUndo,
   onRedo,
@@ -207,7 +200,7 @@ export function TopBar({
   onChangeFontSize,
   onToggleLang,
 }: TopBarProps) {
-  const [openMenu, setOpenMenu] = useState<"scan" | "segment" | "recognize" | "font" | "theme" | null>(null);
+  const [openMenu, setOpenMenu] = useState<"scan" | "segment" | "recognize" | "review" | "font" | "theme" | null>(null);
   const [scanScope, setScanScope] = useState<ScanScope>("current");
   const [showAdvancedSeg, setShowAdvancedSeg] = useState(false);
   const [showAdvancedOcr, setShowAdvancedOcr] = useState(false);
@@ -279,11 +272,6 @@ export function TopBar({
     ];
   }, [engines?.layout_models, t.layoutModelDefault]);
 
-  const gpuDevice: ComputeDevice =
-    engines?.hardware?.torch_mps_available && !engines?.hardware?.torch_cuda_available
-      ? "mps"
-      : "cuda";
-
   const activeDeviceBadge = useMemo(() => {
     const raw = (lastRuntime?.device || engines?.hardware?.accelerator || "CPU").toUpperCase();
     if (raw.includes("CUDA")) return "CUDA";
@@ -325,21 +313,6 @@ export function TopBar({
   const secondaryModelOptions = useMemo<Array<SelectOption<string>>>(
     () => modelOptions.filter((opt) => opt.value !== selectedModel),
     [modelOptions, selectedModel]
-  );
-
-  const restoreOptions = useMemo<Array<SelectOption<RestoreScanMode>>>(
-    () => [
-      { value: "off", label: t.restoreScanOff, description: t.restoreScanOffTip },
-      { value: "auto", label: t.restoreScanAuto, description: t.restoreScanAutoTip },
-      { value: "restore", label: t.restoreScanRestore, description: t.restoreScanRestoreTip },
-      {
-        value: "neural",
-        label: t.restoreScanNeural,
-        description: t.restoreScanNeuralTip,
-        badge: engines && !engines.restore_model_available ? t.notInstalled : undefined,
-      },
-    ],
-    [t, engines]
   );
 
   const strictnessOptions = useMemo<Array<SelectOption<ReviewStrictness>>>(
@@ -887,80 +860,6 @@ export function TopBar({
                     <div className="smooth-collapse-inner">
                       <div className="collapsible-adv-body">
                         <div className="popover-power-row">
-                          <span className="popover-power-label">{t.computeDeviceLabel}</span>
-                          <div
-                            className="segmented-control power-mode-seg power-mode-seg-sm"
-                            role="radiogroup"
-                            aria-label={t.computeDeviceLabel}
-                          >
-                            <button
-                              type="button"
-                              role="radio"
-                              aria-checked={computeDevice === "auto"}
-                              className={`seg-btn ${computeDevice === "auto" ? "active" : ""}`}
-                              onClick={() => onChangeComputeDevice("auto")}
-                            >
-                              {t.deviceAuto}
-                            </button>
-                            <button
-                              type="button"
-                              role="radio"
-                              aria-checked={computeDevice === "cuda" || computeDevice === "mps"}
-                              className={`seg-btn ${computeDevice === "cuda" || computeDevice === "mps" ? "active" : ""}`}
-                              onClick={() => onChangeComputeDevice(gpuDevice)}
-                            >
-                              {t.deviceGpu}
-                            </button>
-                            <button
-                              type="button"
-                              role="radio"
-                              aria-checked={computeDevice === "cpu"}
-                              className={`seg-btn ${computeDevice === "cpu" ? "active" : ""}`}
-                              onClick={() => onChangeComputeDevice("cpu")}
-                            >
-                              {t.deviceCpu}
-                            </button>
-                          </div>
-                        </div>
-                        <div className="popover-power-row">
-                          <span className="popover-power-label">{t.powerModeShortLabel}</span>
-                          <div
-                            className="segmented-control power-mode-seg power-mode-seg-sm"
-                            role="radiogroup"
-                            aria-label={t.powerModeLabel}
-                          >
-                            {(
-                              [
-                                { value: "quiet", label: t.powerModeQuiet, tip: t.powerModeQuietTip },
-                                { value: "normal", label: t.powerModeNormal, tip: t.powerModeNormalTip },
-                                { value: "max", label: t.powerModeMaxShort, tip: t.powerModeMaxTip },
-                              ] as const
-                            ).map((opt) => (
-                              <button
-                                key={opt.value}
-                                type="button"
-                                role="radio"
-                                aria-checked={powerMode === opt.value}
-                                className={`seg-btn ${powerMode === opt.value ? "active" : ""}`}
-                                data-tooltip={opt.tip}
-                                onClick={() => onChangePowerMode(opt.value)}
-                              >
-                                {opt.label}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                        <div className="popover-power-row">
-                          <span className="popover-power-label">{t.restoreScanLabel}</span>
-                          <CustomSelect
-                            size="sm"
-                            value={restoreScan}
-                            options={restoreOptions}
-                            onChange={onChangeRestoreScan}
-                            ariaLabel={t.restoreScanLabel}
-                          />
-                        </div>
-                        <div className="popover-power-row">
                           <span className="popover-power-label">{t.reviewStrictnessLabel}</span>
                           <CustomSelect
                             size="sm"
@@ -1022,11 +921,46 @@ export function TopBar({
                             </div>
                           </div>
                         )}
+                        <div className="popover-sep" />
+                        <button
+                          type="button"
+                          className="popover-item popover-item-icon"
+                          disabled={!activePageId || !pageHasLines || busyAction !== null}
+                          onClick={() => {
+                            setOpenMenu(null);
+                            onOpenVlm();
+                          }}
+                        >
+                          <Sparkles size={15} />
+                          <span>{t.recognizeVlmAction}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="popover-item popover-item-icon"
+                          disabled={(project?.stats.pages ?? 0) === 0 || busyAction !== null}
+                          onClick={() => {
+                            setOpenMenu(null);
+                            onOpenTrain();
+                          }}
+                        >
+                          <GraduationCap size={15} />
+                          <span>{t.trainBtn}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="popover-item popover-item-icon"
+                          onClick={() => {
+                            setOpenMenu(null);
+                            onOpenSettings();
+                          }}
+                        >
+                          <Settings2 size={15} />
+                          <span>{t.recognizeOpenSettingsBtn}</span>
+                        </button>
                       </div>
                     </div>
                   </div>
                   <div className="popover-sep" />
-                  <div className="popover-label">{t.recognizeToolsSection}</div>
                   <button
                     type="button"
                     className="popover-item popover-item-icon"
@@ -1042,7 +976,6 @@ export function TopBar({
               ) : (
                 <div className="popover-empty">
                   <p>{t.noLocalModels}</p>
-                  <div className="popover-label">{t.recognizeToolsSection}</div>
                   <button
                     type="button"
                     className="popover-item popover-item-icon"
@@ -1056,61 +989,82 @@ export function TopBar({
                   </button>
                 </div>
               )}
-              <button
-                type="button"
-                className="popover-item popover-item-icon"
-                disabled={(project?.stats.pages ?? 0) === 0 || busyAction !== null}
-                onClick={() => {
-                  setOpenMenu(null);
-                  onOpenAccuracy();
-                }}
-              >
-                <Target size={15} />
-                <span>{t.accuracyBtn}</span>
-              </button>
-              <button
-                type="button"
-                className="popover-item popover-item-icon"
-                disabled={!activePageId || !pageHasLines || busyAction !== null}
-                onClick={() => {
-                  setOpenMenu(null);
-                  onOpenVlm();
-                }}
-              >
-                <Sparkles size={15} />
-                <span>{t.recognizeVlmAction}</span>
-              </button>
-              <button
-                type="button"
-                className="popover-item popover-item-icon"
-                disabled={(project?.stats.pages ?? 0) === 0 || busyAction !== null}
-                onClick={() => {
-                  setOpenMenu(null);
-                  onOpenTrain();
-                }}
-              >
-                <GraduationCap size={15} />
-                <span>{t.trainBtn}</span>
-              </button>
             </div>
           )}
         </div>
 
         {project && stats && stats.lines > 0 && (
-          <button
-            type="button"
-            className="tb-btn tb-quick-review-btn"
-            disabled={busyAction !== null}
-            onClick={onOpenQuickReview}
-            data-tooltip={t.quickReviewBtnTitle}
-            aria-label={t.quickReviewBtnTitle}
-          >
-            <ListChecks size={16} />
-            <span>{t.quickReviewTopBtn}</span>
-            {stats.flagged > 0 && (
-              <span className="qr-top-badge mono-num">{stats.flagged}</span>
+          <div className="dropdown-anchor">
+            <button
+              type="button"
+              className="tb-btn tb-quick-review-btn"
+              disabled={busyAction !== null}
+              aria-expanded={openMenu === "review"}
+              onClick={() => setOpenMenu((m) => (m === "review" ? null : "review"))}
+              data-tooltip={t.quickReviewBtnTitle}
+              aria-label={t.quickReviewTopBtn}
+            >
+              <ListChecks size={16} />
+              <span>{t.quickReviewTopBtn}</span>
+              {stats.flagged > 0 && (
+                <span className="qr-top-badge mono-num">{stats.flagged}</span>
+              )}
+              <ChevronDown size={14} />
+            </button>
+            {openMenu === "review" && (
+              <div className="popover-menu">
+                <button
+                  type="button"
+                  className="popover-item popover-item-with-eta"
+                  onClick={() => {
+                    setOpenMenu(null);
+                    onOpenQuickReview();
+                  }}
+                >
+                  <span className="popover-item-icon">
+                    <ListChecks size={15} />
+                    <span>{t.reviewMenuQuick}</span>
+                  </span>
+                  {stats.flagged > 0 && (
+                    <span className="qr-top-badge mono-num">{stats.flagged}</span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  className="popover-item popover-item-icon"
+                  onClick={() => {
+                    setOpenMenu(null);
+                    onOpenIntelligence();
+                  }}
+                >
+                  <Sparkles size={15} />
+                  <span>{t.reviewMenuIntel}</span>
+                </button>
+                <button
+                  type="button"
+                  className="popover-item popover-item-icon"
+                  onClick={() => {
+                    setOpenMenu(null);
+                    onOpenClusters();
+                  }}
+                >
+                  <SpellCheck2 size={15} />
+                  <span>{t.reviewMenuClusters}</span>
+                </button>
+                <button
+                  type="button"
+                  className="popover-item popover-item-icon"
+                  onClick={() => {
+                    setOpenMenu(null);
+                    onOpenAccuracy();
+                  }}
+                >
+                  <Target size={15} />
+                  <span>{t.reviewMenuAccuracy}</span>
+                </button>
+              </div>
             )}
-          </button>
+          </div>
         )}
 
         <button

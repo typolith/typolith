@@ -1,4 +1,4 @@
-import { AlertTriangle, CheckCircle2, ExternalLink, Layers, Loader2, Play, RefreshCw, Sparkles, Square } from "lucide-react";
+import { AlertTriangle, CheckCircle2, ExternalLink, Loader2, RefreshCw, Sparkles, Square } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { extractApiError, formatUserError } from "../errors";
 import { apiUrl } from "../platform";
@@ -9,6 +9,7 @@ export interface BookIntelWave2PanelProps {
   onJumpLine: (pageId: string, lineId: string) => void;
   onClose: () => void;
   onError: (msg: string | null) => void;
+  section?: "primary" | "advanced";
 }
 
 interface Wave2StateSummary {
@@ -62,19 +63,34 @@ const countOf = (v: unknown): number => (Array.isArray(v) ? v.length : num(v));
 const pct = (v: unknown): string => `${(num(v) * 100).toFixed(1)}%`;
 const isActiveJob = (j: Wave2Job | null): boolean => j !== null && (j.status === "queued" || j.status === "running");
 
-export function BookIntelWave2Panel({ lang, onJumpLine, onClose, onError }: BookIntelWave2PanelProps) {
+const formatReasonLabel = (reason: string, lang: LangCode): string => {
+  const r = reason.toLowerCase();
+  const ru = lang === "ru";
+  if (r.includes("high_uncertainty")) return ru ? "Высокая неопределённость" : "High uncertainty";
+  if (r.includes("diverse_page")) return ru ? "Спорная строка на новой стр." : "Uncertain line on new page";
+  if (r.includes("uncertain")) return ru ? "Сомнительная строка" : "Uncertain line";
+  if (r.includes("low_confidence")) return ru ? "Низкая уверенность" : "Low confidence";
+  if (r.includes("close_beam") || r.includes("close_candidates") || r.includes("close_margin")) return ru ? "Близкие варианты" : "Close alternatives";
+  if (r.includes("rival_lm")) return ru ? "Словарь предлагает другой вариант" : "Dictionary alternative";
+  if (r.includes("book_impact") || r.includes("multi_page")) return ru ? "Слово повторяется в книге" : "Repeats across book";
+  if (r.includes("contested_token") || r.includes("contested")) return ru ? "Спорное слово" : "Contested word";
+  return reason.replace(/_/g, " ");
+};
+
+export function BookIntelWave2Panel({ lang, onJumpLine, onClose, onError, section = "primary" }: BookIntelWave2PanelProps) {
   const [state, setState] = useState<Wave2StateSummary | null>(null);
   const [activeLines, setActiveLines] = useState<Wave2ActiveLine[]>([]);
   const [job, setJob] = useState<Wave2Job | null>(null);
   const [loading, setLoading] = useState(false);
   const [starting, setStarting] = useState(false);
+  const [showAllActive, setShowAllActive] = useState(false);
   const timerRef = useRef<number | null>(null);
 
   const L = lang === "ru"
     ? {
-        title: "Адаптация книги · волна 2",
-        pages: "Страницы", lines: "Строки", confirmed: "Подтверждено",
-        multiPage: "Повторов по томам/страницам", pairs: "Пар замен", refresh: "Обновить",
+        title: "Обзор по книге",
+        pages: "Страницы", lines: "Строки", confirmed: "Проверено",
+        multiPage: "Повторяющихся слов", pairs: "Пар замен", refresh: "Обновить",
         activeTitle: "Спорные строки для разогрева (топ-20)",
         activeEmpty: "Пока нет спорных строк для разогрева.",
         jump: "Перейти", jobsTitle: "Фоновые задачи",
@@ -88,9 +104,24 @@ export function BookIntelWave2Panel({ lang, onJumpLine, onClose, onError }: Book
         shadowOnly: "Только тень", shadowChecked: "Проверено теневых строк",
         confirmedShadow: "Подтверждено теневых", conflictRate: "Доля конфликтов",
         rulesAccepted: "Правил принято", rulesRejected: "Правил отклонено",
+        startTitle: "С чего начать проверку",
+        startEmpty: "Пока нет спорных строк для первичной проверки.",
+        openLine: "Открыть строку", showLess: "Свернуть",
+        safeTitle: "Безопасные исправления по книге",
+        safeAction: "Найти безопасные исправления по книге",
+        noSafeFixes: "Очевидных безопасных исправлений не найдено",
+        checkedLines: "Проверено строк", confirmedOn: "Подтверждено на",
+        advancedNote: "Эти инструменты нужны в основном для сложных старопечатных изданий или многотомных серий одной типографии.",
+        trainBtn: "Дообучить отбор вариантов под эту книгу",
+        shadowBtn: "Проверить профиль типографии на книге",
+        adaptHelps: "Адаптация помогает этой книге",
+        adaptNotNeeded: "Книга уже распознана чисто — дополнительная адаптация не требуется",
+        examplesChecked: "Проверено примеров", cerLabel: "Ошибки по символам",
+        profileFits: "Профиль подходит", profileRejected: "Профиль не подошёл", checkOnly: "Только проверка",
+        matched: "Совпадений", mismatches: "Расхождений",
       }
     : {
-        title: "Book adaptation · wave 2",
+        title: "Book overview",
         pages: "Pages", lines: "Lines", confirmed: "Confirmed",
         multiPage: "Multi-page words", pairs: "Confirmed pairs", refresh: "Refresh",
         activeTitle: "High-impact lines for warmup (top 20)",
@@ -106,6 +137,21 @@ export function BookIntelWave2Panel({ lang, onJumpLine, onClose, onError }: Book
         shadowOnly: "Shadow only", shadowChecked: "Shadow lines checked",
         confirmedShadow: "Confirmed shadow lines", conflictRate: "Conflict rate",
         rulesAccepted: "Rules accepted", rulesRejected: "Rules rejected",
+        startTitle: "Start here: top uncertain lines",
+        startEmpty: "No uncertain lines needing priority check yet.",
+        openLine: "Open line", showLess: "Show less",
+        safeTitle: "Safe book-wide fixes",
+        safeAction: "Find safe book-wide fixes",
+        noSafeFixes: "No obvious safe fixes found",
+        checkedLines: "Lines checked", confirmedOn: "Confirmed on",
+        advancedNote: "These tools are mainly useful for difficult early-print editions or multi-volume series from the same press.",
+        trainBtn: "Train ranking for this book",
+        shadowBtn: "Test typography profile on book",
+        adaptHelps: "Adaptation helps this book",
+        adaptNotNeeded: "Book recognition is already clean — extra adaptation is not needed",
+        examplesChecked: "Examples checked", cerLabel: "Character error",
+        profileFits: "Profile fits", profileRejected: "Profile rejected", checkOnly: "Check only",
+        matched: "Confirmed", mismatches: "Mismatches",
       };
 
   const clearTimer = useCallback(() => {
@@ -209,120 +255,170 @@ export function BookIntelWave2Panel({ lang, onJumpLine, onClose, onError }: Book
     }
   }, [job, lang, onError]);
 
-  const renderResult = () => {
-    if (!job || !job.result) return null;
-    const r = job.result;
-    if (job.kind === "single_pass_m7") {
-      const proposals = Array.isArray(r.proposals) ? (r.proposals as M7Proposal[]) : [];
+  const renderSinglePassResult = (r: Record<string, unknown>) => {
+    const proposals = Array.isArray(r.proposals) ? (r.proposals as M7Proposal[]) : [];
+    if (proposals.length === 0) {
       return (
         <div className="bi-card">
           <div className="bi-card-body">
-            <div className="bi-card-meta">
-              <span className="mono-num">{L.evaluated}: {num(r.evaluated_lines)}</span>
-              <span className="mono-num">{L.skippedLocked}: {num(r.skipped_locked)}</span>
+            <div className="bi-tags-inline">
+              <span className="bi-conf-badge"><CheckCircle2 size={13} /> {L.noSafeFixes}</span>
             </div>
-            <div className="bi-empty-sub">{L.proposals}</div>
+            <div className="bi-card-meta">
+              <span className="mono-num">{L.checkedLines}: {num(r.evaluated_lines)}</span>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return (
+      <div className="bi-list">
+        {proposals.map((p, i) => (
+          <div key={`${p.page_id}:${p.line_id}:${i}`} className="bi-card">
+            <div className="bi-card-body">
+              <div className="bi-diff">
+                <span className="bi-word-old">{p.current_text}</span>
+                <span className="bi-arrow">→</span>
+                <span className="bi-word-new">{p.proposed_text}</span>
+              </div>
+              <div className="bi-card-meta">
+                <span className="mono-num">{L.confirmedOn}: {countOf(p.distinct_page_tokens)} {lang === "ru" ? "стр." : "pages"}</span>
+              </div>
+              <div className="bi-card-foot">
+                <button type="button" className="btn-secondary btn-xs" onClick={() => { onJumpLine(p.page_id, p.line_id); onClose(); }}>
+                  <ExternalLink size={12} /> {L.openLine}
+                </button>
+              </div>
+            </div>
+          </div>
+        ))}
+      </div>
+    );
+  };
+
+  const renderRerankerResult = (r: Record<string, unknown>) => {
+    const accepted = r.accepted === true;
+    if (accepted) {
+      return (
+        <div className="bi-card">
+          <div className="bi-card-body">
+            <div className="bi-tags-inline">
+              <span className="bi-conf-badge"><CheckCircle2 size={13} /> {L.adaptHelps}</span>
+            </div>
+            <div className="bi-card-meta">
+              <span className="mono-num">{L.cerLabel}: {pct(r.baseline_cer)} → {pct(r.reranked_cer)}</span>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return (
+      <div className="bi-card">
+        <div className="bi-card-body">
+          <div className="bi-tags-inline">
+            <span className="bi-reason-tag"><AlertTriangle size={13} /> {L.adaptNotNeeded}</span>
+          </div>
+          <div className="bi-card-meta">
+            <span className="mono-num">{L.examplesChecked}: {num(r.examples_used)}</span>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  const renderShadowResult = (r: Record<string, unknown>) => {
+    const statusRaw = typeof r.status === "string" ? r.status : "";
+    const statusLabel = statusRaw === "accepted" ? L.profileFits : statusRaw === "rejected" ? L.profileRejected : L.checkOnly;
+    const rules = Array.isArray(r.rules)
+      ? (r.rules as ShadowRule[])
+      : Array.isArray(r.accepted_rules)
+        ? (r.accepted_rules as ShadowRule[])
+        : [];
+    return (
+      <div className="bi-card">
+        <div className="bi-card-body">
+          <div className="bi-tags-inline">
+            <span className={statusRaw === "rejected" ? "bi-reason-tag" : "bi-conf-badge"}>
+              {statusRaw === "rejected" ? <AlertTriangle size={13} /> : <CheckCircle2 size={13} />} {statusLabel}
+            </span>
+          </div>
+          <div className="bi-card-meta">
+            <span className="mono-num">{L.checkedLines}: {num(r.shadow_lines_checked)}</span>
+            <span className="mono-num">{L.matched}: {num(r.confirmed_shadow_lines)}</span>
+            <span className="mono-num">{L.mismatches}: {pct(r.conflict_rate)}</span>
+          </div>
+          <div className="bi-confusions-row">
+            <span className="bi-confusion-pill">{L.rulesAccepted}: {countOf(r.accepted_rules)}</span>
+            <span className="bi-confusion-pill">{L.rulesRejected}: {countOf(r.rejected_rules)}</span>
+          </div>
+          {rules.length > 0 && (
             <div className="bi-list">
-              {proposals.map((p, i) => (
-                <div key={`${p.page_id}:${p.line_id}:${i}`} className="bi-card">
+              {rules.slice(0, 8).map((rule, i) => (
+                <div key={i} className="bi-card">
                   <div className="bi-card-body">
                     <div className="bi-diff">
-                      <span className="bi-word-old">{p.current_text}</span>
+                      <span className="bi-word-old">{rule.src}</span>
                       <span className="bi-arrow">→</span>
-                      <span className="bi-word-new">{p.proposed_text}</span>
+                      <span className="bi-word-new">{rule.dst}</span>
                     </div>
                     <div className="bi-card-meta">
-                      <span className="mono-num">score +{num(p.score_gain).toFixed(3)}</span>
-                      <span className="mono-num">pages {countOf(p.distinct_page_tokens)}</span>
-                    </div>
-                    <div className="bi-card-foot">
-                      <button type="button" className="btn-secondary btn-xs" onClick={() => { onJumpLine(p.page_id, p.line_id); onClose(); }}>
-                        <ExternalLink size={12} /> {L.jump}
-                      </button>
+                      <span className="mono-num">+{num(rule.k_pos)} / -{num(rule.k_neg)}</span>
+                      <span className="bi-conf-badge mono-num">{pct(rule.posterior_mean)}</span>
                     </div>
                   </div>
                 </div>
               ))}
             </div>
-          </div>
+          )}
         </div>
-      );
-    }
-    if (job.kind === "train_reranker") {
-      const accepted = r.accepted === true;
-      return (
-        <div className="bi-card">
-          <div className="bi-card-body">
-            <div className="bi-tags-inline">
-              <span className={accepted ? "bi-conf-badge" : "bi-reason-tag"}>
-                {accepted ? <CheckCircle2 size={13} /> : <AlertTriangle size={13} />} {accepted ? L.accepted : L.rejected}
-              </span>
-            </div>
-            <div className="bi-card-meta">
-              <span className="mono-num">{L.examples}: {num(r.examples_used)}</span>
-              <span className="mono-num">{L.groups}: {num(r.n_groups)}</span>
-              <span className="mono-num">{L.folds}: {num(r.n_folds)}</span>
-            </div>
-            <div className="bi-confusions-row">
-              <span className="bi-confusion-pill">top1 {pct(r.baseline_top1)} → {pct(r.reranked_top1)}</span>
-              <span className="bi-confusion-pill">CER {pct(r.baseline_cer)} → {pct(r.reranked_cer)}</span>
-            </div>
-          </div>
-        </div>
-      );
-    }
-    if (job.kind === "shadow_profile") {
-      const statusRaw = typeof r.status === "string" ? r.status : "";
-      const statusLabel = statusRaw === "accepted" ? L.accepted : statusRaw === "rejected" ? L.rejected : L.shadowOnly;
-      const rules = Array.isArray(r.rules)
-        ? (r.rules as ShadowRule[])
-        : Array.isArray(r.accepted_rules)
-          ? (r.accepted_rules as ShadowRule[])
-          : [];
-      return (
-        <div className="bi-card">
-          <div className="bi-card-body">
-            <div className="bi-tags-inline">
-              <span className={statusRaw === "rejected" ? "bi-reason-tag" : "bi-conf-badge"}>
-                {statusRaw === "rejected" ? <AlertTriangle size={13} /> : <CheckCircle2 size={13} />} {statusLabel}
-              </span>
-            </div>
-            <div className="bi-card-meta">
-              <span className="mono-num">{L.shadowChecked}: {num(r.shadow_lines_checked)}</span>
-              <span className="mono-num">{L.confirmedShadow}: {num(r.confirmed_shadow_lines)}</span>
-              <span className="mono-num">{L.conflictRate}: {pct(r.conflict_rate)}</span>
-            </div>
-            <div className="bi-confusions-row">
-              <span className="bi-confusion-pill">{L.rulesAccepted}: {countOf(r.accepted_rules)}</span>
-              <span className="bi-confusion-pill">{L.rulesRejected}: {countOf(r.rejected_rules)}</span>
-            </div>
-            {rules.length > 0 && (
-              <div className="bi-list">
-                {rules.slice(0, 8).map((rule, i) => (
-                  <div key={i} className="bi-card">
-                    <div className="bi-card-body">
-                      <div className="bi-diff">
-                        <span className="bi-word-old">{rule.src}</span>
-                        <span className="bi-arrow">→</span>
-                        <span className="bi-word-new">{rule.dst}</span>
-                      </div>
-                      <div className="bi-card-meta">
-                        <span className="mono-num">+{num(rule.k_pos)} / -{num(rule.k_neg)}</span>
-                        <span className="bi-conf-badge mono-num">{pct(rule.posterior_mean)}</span>
-                      </div>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
-      );
-    }
-    return null;
+      </div>
+    );
   };
 
   const jobActive = isActiveJob(job);
+  const singleJob = job && job.kind === "single_pass_m7" ? job : null;
+  const advancedJob = job && (job.kind === "train_reranker" || job.kind === "shadow_profile") ? job : null;
+  const visibleActive = showAllActive ? activeLines : activeLines.slice(0, 5);
+
+  if (section === "advanced") {
+    return (
+      <div className="bi-panel">
+        <div className="popover-footnote">{L.advancedNote}</div>
+        <div className="bi-actions-bar">
+          <div className="bi-action-btns">
+            <button type="button" className="btn-primary btn-xs" disabled={starting || jobActive} onClick={() => void startJob("train_reranker")}>{L.trainBtn}</button>
+            <button type="button" className="btn-primary btn-xs" disabled={starting || jobActive} onClick={() => void startJob("shadow_profile")}>{L.shadowBtn}</button>
+          </div>
+        </div>
+
+        {advancedJob && isActiveJob(advancedJob) && (
+          <div className="bi-card">
+            <div className="bi-card-body">
+              <div className="bi-card-meta">
+                <Loader2 size={14} className="spin" />
+                <span>{advancedJob.progress.message || (advancedJob.status === "queued" ? L.queued : L.running)}</span>
+                {typeof advancedJob.progress.total === "number" && (
+                  <span className="mono-num">{advancedJob.progress.done ?? 0}/{advancedJob.progress.total}</span>
+                )}
+                <button type="button" className="btn-secondary btn-xs" disabled={advancedJob.cancel_requested} onClick={() => void cancelJob()}>
+                  <Square size={12} /> {L.cancel}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {advancedJob && advancedJob.status === "failed" && advancedJob.error && (
+          <div className="clusters-error-banner"><AlertTriangle size={14} /> {advancedJob.error}</div>
+        )}
+        {advancedJob && advancedJob.status === "completed" && advancedJob.result && (
+          advancedJob.kind === "train_reranker"
+            ? renderRerankerResult(advancedJob.result)
+            : renderShadowResult(advancedJob.result)
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="bi-panel">
@@ -339,63 +435,73 @@ export function BookIntelWave2Panel({ lang, onJumpLine, onClose, onError }: Book
         <div className="bi-stat"><div className="bi-stat-label">{L.pages}</div><div className="bi-stat-val mono-num">{state?.pages_count ?? "—"}</div></div>
         <div className="bi-stat"><div className="bi-stat-label">{L.lines}</div><div className="bi-stat-val mono-num">{state?.lines_count ?? "—"}</div></div>
         <div className="bi-stat"><div className="bi-stat-label">{L.confirmed}</div><div className="bi-stat-val mono-num">{state?.locked_lines ?? "—"}</div></div>
-        <div className="bi-stat"><div className="bi-stat-label"><Layers size={12} /> {L.multiPage}</div><div className="bi-stat-val mono-num">{state?.multi_page_words ?? "—"}</div></div>
-        <div className="bi-stat"><div className="bi-stat-label">{L.pairs}</div><div className="bi-stat-val mono-num">{state?.confirmed_pair_types ?? "—"}</div></div>
+        <div className="bi-stat"><div className="bi-stat-label">{L.multiPage}</div><div className="bi-stat-val mono-num">{state?.multi_page_words ?? "—"}</div></div>
       </div>
 
       <div className="bi-actions-bar">
-        <div><AlertTriangle size={14} /> {L.activeTitle}</div>
+        <div><AlertTriangle size={14} /> {L.startTitle}</div>
       </div>
       {activeLines.length === 0 ? (
-        <div className="bi-empty-sub">{L.activeEmpty}</div>
+        <div className="bi-empty-sub">{L.startEmpty}</div>
       ) : (
-        <div className="bi-list">
-          {activeLines.map((ln) => (
-            <div key={`${ln.page_id}:${ln.line_id}`} className="bi-card">
-              <div className="bi-card-body">
-                <div className="bi-card-top">
-                  <div className="bi-line-preview archival-text">{ln.text}</div>
-                </div>
-                <div className="bi-tags-inline">
-                  <span className="bi-reason-tag">{ln.reason}</span>
-                  {ln.contested_tokens.slice(0, 3).map((tok, i) => (
-                    <span key={i} className="bi-confusion-pill">{tok}</span>
-                  ))}
-                </div>
-                <div className="bi-card-meta">
-                  <span className="bi-conf-badge mono-num">Δ {num(ln.uncertainty).toFixed(2)}</span>
-                  <span className="mono-num">score {num(ln.expected_fixes).toFixed(2)}</span>
-                </div>
-                <div className="bi-card-foot">
-                  <button type="button" className="btn-secondary btn-xs" onClick={() => { onJumpLine(ln.page_id, ln.line_id); onClose(); }}>
-                    <ExternalLink size={12} /> {L.jump}
-                  </button>
+        <>
+          <div className="bi-list">
+            {visibleActive.map((ln) => (
+              <div key={`${ln.page_id}:${ln.line_id}`} className="bi-card">
+                <div className="bi-card-body">
+                  <div className="bi-card-top">
+                    <div className="bi-line-preview archival-text">{ln.text}</div>
+                  </div>
+                  <div className="bi-tags-inline">
+                    <span className="bi-reason-tag">{formatReasonLabel(ln.reason, lang)}</span>
+                    {ln.contested_tokens.slice(0, 3).map((tok, i) => (
+                      <span key={i} className="bi-confusion-pill">{tok}</span>
+                    ))}
+                  </div>
+                  <div className="bi-card-meta">
+                    <span className="bi-conf-badge mono-num">
+                      {lang === "ru" ? "Сомнение" : "Uncertainty"}: {Math.round(Math.min(1, Math.max(0, num(ln.uncertainty))) * 100)}%
+                    </span>
+                    {num(ln.distinct_page_impact) > 0 && (
+                      <span className="mono-num">{lang === "ru" ? "Встречается на нескольких стр." : "Spans multiple pages"}</span>
+                    )}
+                  </div>
+                  <div className="bi-card-foot">
+                    <button type="button" className="btn-secondary btn-xs" onClick={() => { onJumpLine(ln.page_id, ln.line_id); onClose(); }}>
+                      <ExternalLink size={12} /> {L.openLine}
+                    </button>
+                  </div>
                 </div>
               </div>
+            ))}
+          </div>
+          {activeLines.length > 5 && (
+            <div className="bi-card-foot">
+              <button type="button" className="btn-ghost btn-xs" onClick={() => setShowAllActive((v) => !v)}>
+                {showAllActive ? L.showLess : lang === "ru" ? `Показать все ${activeLines.length}` : `Show all ${activeLines.length}`}
+              </button>
             </div>
-          ))}
-        </div>
+          )}
+        </>
       )}
 
       <div className="bi-actions-bar">
-        <div><Play size={14} /> {L.jobsTitle}</div>
+        <div><CheckCircle2 size={14} /> {L.safeTitle}</div>
         <div className="bi-action-btns">
-          <button type="button" className="btn-primary btn-xs" disabled={starting || jobActive} onClick={() => void startJob("single_pass_m7")}>{L.singlePass}</button>
-          <button type="button" className="btn-primary btn-xs" disabled={starting || jobActive} onClick={() => void startJob("train_reranker")}>{L.trainReranker}</button>
-          <button type="button" className="btn-primary btn-xs" disabled={starting || jobActive} onClick={() => void startJob("shadow_profile")}>{L.shadowProfile}</button>
+          <button type="button" className="btn-primary btn-xs" disabled={starting || jobActive} onClick={() => void startJob("single_pass_m7")}>{L.safeAction}</button>
         </div>
       </div>
 
-      {jobActive && job && (
+      {singleJob && isActiveJob(singleJob) && (
         <div className="bi-card">
           <div className="bi-card-body">
             <div className="bi-card-meta">
               <Loader2 size={14} className="spin" />
-              <span>{job.progress.message || (job.status === "queued" ? L.queued : L.running)}</span>
-              {typeof job.progress.total === "number" && (
-                <span className="mono-num">{job.progress.done ?? 0}/{job.progress.total}</span>
+              <span>{singleJob.progress.message || (singleJob.status === "queued" ? L.queued : L.running)}</span>
+              {typeof singleJob.progress.total === "number" && (
+                <span className="mono-num">{singleJob.progress.done ?? 0}/{singleJob.progress.total}</span>
               )}
-              <button type="button" className="btn-secondary btn-xs" disabled={job.cancel_requested} onClick={() => void cancelJob()}>
+              <button type="button" className="btn-secondary btn-xs" disabled={singleJob.cancel_requested} onClick={() => void cancelJob()}>
                 <Square size={12} /> {L.cancel}
               </button>
             </div>
@@ -403,10 +509,10 @@ export function BookIntelWave2Panel({ lang, onJumpLine, onClose, onError }: Book
         </div>
       )}
 
-      {job && job.status === "failed" && job.error && (
-        <div className="clusters-error-banner"><AlertTriangle size={14} /> {job.error}</div>
+      {singleJob && singleJob.status === "failed" && singleJob.error && (
+        <div className="clusters-error-banner"><AlertTriangle size={14} /> {singleJob.error}</div>
       )}
-      {job && job.status === "completed" && job.result && renderResult()}
+      {singleJob && singleJob.status === "completed" && singleJob.result && renderSinglePassResult(singleJob.result)}
     </div>
   );
 }

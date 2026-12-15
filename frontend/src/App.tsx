@@ -2599,7 +2599,6 @@ export default function App() {
         pageHasLines={pageLines.length > 0}
         layoutBackend={layoutBackend}
         selectedLayoutModel={selectedLayoutModel}
-        computeDevice={computeDevice}
         lastRuntime={lastRuntime}
         selectedModel={selectedModel}
         dualModelEnabled={dualModelEnabled}
@@ -2608,7 +2607,6 @@ export default function App() {
         autoRouteScripts={autoRouteScripts}
         powerMode={powerMode}
         recognitionMode={recognitionMode}
-        restoreScan={restoreScan}
         reviewStrictness={reviewStrictness}
         activeScanStatus={activeScanStatus}
         busyAction={busyAction}
@@ -2630,15 +2628,12 @@ export default function App() {
         t={t}
         onChangeLayoutBackend={setLayoutBackend}
         onChangeSelectedLayoutModel={setSelectedLayoutModel}
-        onChangeComputeDevice={setComputeDevice}
         onChangeSelectedModel={setSelectedModel}
         onChangeDualModelEnabled={handleChangeDualModelEnabled}
         onChangeSecondaryModel={setSecondaryModel}
         onChangeAutoVerifyAgree={setAutoVerifyAgree}
         onChangeAutoRouteScripts={handleChangeAutoRouteScripts}
-        onChangePowerMode={setPowerMode}
         onChangeRecognitionMode={setRecognitionMode}
-        onChangeRestoreScan={setRestoreScan}
         onChangeReviewStrictness={setReviewStrictness}
         onEnhancePages={(scope, mode) => void handleEnhancePages(scope, mode)}
         onRectifyCurrentPage={() => void handleRectifyCurrentPage()}
@@ -2664,6 +2659,8 @@ export default function App() {
         onOpenAccuracy={() => setActiveModal("accuracy")}
         onOpenShortcuts={() => setActiveModal("shortcuts")}
         onOpenQuickReview={() => setActiveModal("quick-review")}
+        onOpenIntelligence={() => setActiveModal("intelligence")}
+        onOpenClusters={() => setActiveModal("clusters")}
         onChangeWorkspaceMode={setWorkspaceMode}
         onUndo={() => void handleUndo()}
         onRedo={() => void handleRedo()}

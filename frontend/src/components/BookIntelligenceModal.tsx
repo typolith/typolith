@@ -3,6 +3,7 @@ import {
   BookOpenCheck,
   Check,
   CheckCircle2,
+  ChevronDown,
   Contrast,
   Download,
   ExternalLink,
@@ -11,6 +12,7 @@ import {
   MoonStar,
   RefreshCw,
   RotateCcw,
+  Settings2,
   Sparkles,
   SpellCheck2,
 } from "lucide-react";
@@ -36,7 +38,7 @@ import type {
 import { BookIntelWave2Panel } from "./BookIntelWave2Panel";
 import { ModalFrame } from "./Modals";
 
-type IntelTab = "recalc" | "anomalies" | "canonical" | "wave2";
+type IntelTab = "recalc" | "anomalies" | "canonical";
 type TierFilter = "all" | LiveRecalcTier;
 
 interface BookIntelligenceModalProps {
@@ -62,6 +64,7 @@ export function BookIntelligenceModal({
   onClose,
 }: BookIntelligenceModalProps) {
   const [tab, setTab] = useState<IntelTab>("recalc");
+  const [showAdvancedIntel, setShowAdvancedIntel] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [cropContrast, setCropContrast] = useState(false);
   const [cropInvert, setCropInvert] = useState(false);
@@ -671,14 +674,6 @@ export function BookIntelligenceModal({
               <BookOpenCheck size={14} />
               <span>{t.intelTabCanonical}</span>
             </button>
-            <button
-              type="button"
-              className={tab === "wave2" ? "bi-tab active" : "bi-tab"}
-              onClick={() => setTab("wave2")}
-            >
-              <Sparkles size={14} />
-              <span>{t.intelTabWave2}</span>
-            </button>
           </div>
 
           <div className="bi-crop-toggles">
@@ -705,6 +700,14 @@ export function BookIntelligenceModal({
 
         {tab === "recalc" && (
           <div className="bi-panel">
+            <BookIntelWave2Panel
+              section="primary"
+              lang={lang}
+              onJumpLine={onJumpLine}
+              onClose={onClose}
+              onError={setError}
+            />
+
             {recalcData && (
               <>
                 <div className="bi-summary-strip mono-num">
@@ -740,101 +743,6 @@ export function BookIntelligenceModal({
                         <em className="mono-num">({c.count}×)</em>
                       </span>
                     ))}
-                  </div>
-                )}
-
-                <div className="intel-profile-bar">
-                  <div className="intel-bar-info">
-                    <span className="hyp-tag">{t.intelProfileLabel}:</span>
-                    {recalcData.summary.attached_profile ? (
-                      <span className="bi-confusion-pill">
-                        {t.intelProfileAttachedHint}:{" "}
-                        <strong>{recalcData.summary.attached_profile.name}</strong>
-                        <em className="mono-num">
-                          ({recalcData.summary.attached_profile.word_rules_count}/
-                          {recalcData.summary.attached_profile.char_confusions_count})
-                        </em>
-                      </span>
-                    ) : (
-                      <span className="muted intel-bar-sub">—</span>
-                    )}
-                  </div>
-                  <div className="bi-inline-actions">
-                    <input
-                      ref={profileInputRef}
-                      type="file"
-                      accept=".json"
-                      className="sr-only"
-                      onChange={(e) => void handleAttachProfileFile(e)}
-                    />
-                    <button
-                      type="button"
-                      className="btn-secondary btn-xs"
-                      disabled={profileBusy}
-                      onClick={() => void handleSaveProfile()}
-                    >
-                      <Download size={12} />
-                      <span>{t.intelProfileSaveBtn}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-secondary btn-xs"
-                      disabled={profileBusy}
-                      onClick={() => profileInputRef.current?.click()}
-                    >
-                      <FileUp size={12} />
-                      <span>{t.intelProfileLoadBtn}</span>
-                    </button>
-                    {recalcData.summary.attached_profile && (
-                      <button
-                        type="button"
-                        className="btn-ghost btn-xs"
-                        disabled={profileBusy}
-                        onClick={() => void handleClearProfile()}
-                      >
-                        <span>{t.intelProfileDetachBtn}</span>
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {adapterStatus && (
-                  <div className="intel-stage2-bar">
-                    <div className="intel-bar-info">
-                      <span className="hyp-tag">{t.intelStage2Title}</span>
-                      <span className="mono-num intel-stage2-meter">
-                        {adapterStatus.verified_lines} / {adapterStatus.min_verified_lines}
-                      </span>
-                      {adapterStatus.exists && adapterStatus.enabled ? (
-                        <span className="bi-conf-badge">
-                          {t.intelStage2ActiveBadge}
-                          {adapterStatus.cer_delta_pct !== null
-                            ? ` (${adapterStatus.cer_delta_pct >= 0 ? "-" : "+"}${Math.abs(adapterStatus.cer_delta_pct).toFixed(2)}%)`
-                            : ""}
-                        </span>
-                      ) : (
-                        <span className="muted intel-bar-sub">
-                          {adapterStatus.ready_to_train
-                            ? t.intelStage2ReadyHint
-                            : t.intelStage2NeedMoreHint}
-                        </span>
-                      )}
-                    </div>
-                    <button
-                      type="button"
-                      className="btn-secondary btn-xs"
-                      disabled={!adapterStatus.ready_to_train || adaptRunning}
-                      onClick={() => void handleRunStage2Adapt()}
-                    >
-                      {adaptRunning ? (
-                        <Loader2 size={12} className="spin" />
-                      ) : (
-                        <Sparkles size={12} />
-                      )}
-                      <span>
-                        {adaptRunning ? t.intelStage2Running : t.intelStage2TrainBtn}
-                      </span>
-                    </button>
                   </div>
                 )}
 
@@ -896,36 +804,17 @@ export function BookIntelligenceModal({
                       )}
                       <span>{t.intelRecalcBtn}</span>
                     </button>
-                    {(undoAvailable || journalOps.length > 0) && (
-                      <div className="bi-rollback-group">
-                        {journalOps.length > 0 && (
-                          <select
-                            className="bi-rollback-select"
-                            aria-label={t.intelRollbackSelectLabel}
-                            disabled={recalcApplying}
-                            value={selectedRollbackOpId}
-                            onChange={(e) => setSelectedRollbackOpId(e.target.value)}
-                          >
-                            {journalOps.map((op) => (
-                              <option key={op.op_id} value={op.op_id}>
-                                {formatJournalOpLabel(op)}
-                              </option>
-                            ))}
-                          </select>
-                        )}
-                        <button
-                          type="button"
-                          className="btn-secondary btn-sm"
-                          disabled={recalcApplying}
-                          onClick={() => void handleRollback()}
-                          title={selectedOp ? formatJournalOpLabel(selectedOp) : t.intelRollbackBtn}
-                        >
-                          <RotateCcw size={13} />
-                          <span>
-                            {journalOps.length > 0 ? t.intelRollbackBtnShort : t.intelRollbackBtn}
-                          </span>
-                        </button>
-                      </div>
+                    {undoAvailable && (
+                      <button
+                        type="button"
+                        className="btn-secondary btn-sm"
+                        disabled={recalcApplying}
+                        onClick={() => void handleRollback()}
+                        title={t.intelRollbackBtn}
+                      >
+                        <RotateCcw size={13} />
+                        <span>{t.intelRollbackBtnShort}</span>
+                      </button>
                     )}
                     <button
                       type="button"
@@ -1023,6 +912,167 @@ export function BookIntelligenceModal({
                 })}
               </div>
             )}
+
+            <button
+              type="button"
+              className="collapsible-adv-btn"
+              aria-expanded={showAdvancedIntel}
+              onClick={() => setShowAdvancedIntel((v) => !v)}
+            >
+              <span className="collapsible-adv-title">
+                <Settings2 size={14} />
+                <span>{t.intelAdvancedSectionTitle}</span>
+              </span>
+              <ChevronDown
+                size={14}
+                style={{
+                  transform: showAdvancedIntel ? "rotate(180deg)" : undefined,
+                  transition: "transform 140ms ease",
+                }}
+              />
+            </button>
+            <div
+              className={showAdvancedIntel ? "smooth-collapse is-open" : "smooth-collapse"}
+              aria-hidden={!showAdvancedIntel}
+              inert={!showAdvancedIntel ? true : undefined}
+            >
+              <div className="smooth-collapse-inner">
+                <div className="collapsible-adv-body">
+                  {recalcData && (
+                    <div className="intel-profile-bar">
+                      <div className="intel-bar-info">
+                        <span className="hyp-tag">{t.intelProfileLabel}:</span>
+                        {recalcData.summary.attached_profile ? (
+                          <span className="bi-confusion-pill">
+                            {t.intelProfileAttachedHint}:{" "}
+                            <strong>{recalcData.summary.attached_profile.name}</strong>
+                            <em className="mono-num">
+                              ({recalcData.summary.attached_profile.word_rules_count}/
+                              {recalcData.summary.attached_profile.char_confusions_count})
+                            </em>
+                          </span>
+                        ) : (
+                          <span className="muted intel-bar-sub">—</span>
+                        )}
+                      </div>
+                      <div className="bi-inline-actions">
+                        <input
+                          ref={profileInputRef}
+                          type="file"
+                          accept=".json"
+                          className="sr-only"
+                          onChange={(e) => void handleAttachProfileFile(e)}
+                        />
+                        <button
+                          type="button"
+                          className="btn-secondary btn-xs"
+                          disabled={profileBusy}
+                          onClick={() => void handleSaveProfile()}
+                        >
+                          <Download size={12} />
+                          <span>{t.intelProfileSaveBtn}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-secondary btn-xs"
+                          disabled={profileBusy}
+                          onClick={() => profileInputRef.current?.click()}
+                        >
+                          <FileUp size={12} />
+                          <span>{t.intelProfileLoadBtn}</span>
+                        </button>
+                        {recalcData.summary.attached_profile && (
+                          <button
+                            type="button"
+                            className="btn-ghost btn-xs"
+                            disabled={profileBusy}
+                            onClick={() => void handleClearProfile()}
+                          >
+                            <span>{t.intelProfileDetachBtn}</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {adapterStatus && (
+                    <div className="intel-stage2-bar">
+                      <div className="intel-bar-info">
+                        <span className="hyp-tag">{t.intelStage2Title}</span>
+                        <span className="mono-num intel-stage2-meter">
+                          {adapterStatus.verified_lines} / {adapterStatus.min_verified_lines}
+                        </span>
+                        {adapterStatus.exists && adapterStatus.enabled ? (
+                          <span className="bi-conf-badge">
+                            {t.intelStage2ActiveBadge}
+                            {adapterStatus.cer_delta_pct !== null
+                              ? ` (${adapterStatus.cer_delta_pct >= 0 ? "-" : "+"}${Math.abs(adapterStatus.cer_delta_pct).toFixed(2)}%)`
+                              : ""}
+                          </span>
+                        ) : (
+                          <span className="muted intel-bar-sub">
+                            {adapterStatus.ready_to_train
+                              ? t.intelStage2ReadyHint
+                              : t.intelStage2NeedMoreHint}
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        className="btn-secondary btn-xs"
+                        disabled={!adapterStatus.ready_to_train || adaptRunning}
+                        onClick={() => void handleRunStage2Adapt()}
+                      >
+                        {adaptRunning ? (
+                          <Loader2 size={12} className="spin" />
+                        ) : (
+                          <Sparkles size={12} />
+                        )}
+                        <span>
+                          {adaptRunning ? t.intelStage2Running : t.intelStage2TrainBtn}
+                        </span>
+                      </button>
+                    </div>
+                  )}
+
+                  <BookIntelWave2Panel
+                    section="advanced"
+                    lang={lang}
+                    onJumpLine={onJumpLine}
+                    onClose={onClose}
+                    onError={setError}
+                  />
+
+                  {journalOps.length > 0 && (
+                    <div className="bi-rollback-group">
+                      <select
+                        className="bi-rollback-select"
+                        aria-label={t.intelRollbackSelectLabel}
+                        disabled={recalcApplying}
+                        value={selectedRollbackOpId}
+                        onChange={(e) => setSelectedRollbackOpId(e.target.value)}
+                      >
+                        {journalOps.map((op) => (
+                          <option key={op.op_id} value={op.op_id}>
+                            {formatJournalOpLabel(op)}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        className="btn-secondary btn-sm"
+                        disabled={recalcApplying}
+                        onClick={() => void handleRollback()}
+                        title={selectedOp ? formatJournalOpLabel(selectedOp) : t.intelRollbackBtn}
+                      >
+                        <RotateCcw size={13} />
+                        <span>{t.intelRollbackBtnShort}</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
           </div>
         )}
 
@@ -1439,15 +1489,6 @@ export function BookIntelligenceModal({
               </>
             )}
           </div>
-        )}
-
-        {tab === "wave2" && (
-          <BookIntelWave2Panel
-            lang={lang}
-            onJumpLine={onJumpLine}
-            onClose={onClose}
-            onError={setError}
-          />
         )}
       </div>
     </ModalFrame>
