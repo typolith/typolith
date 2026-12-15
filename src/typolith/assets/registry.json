@@ -72,6 +72,42 @@
       },
       "notes": "Recommended raise_top_px >= 52 for Church Slavonic prints with tall superscripts and titlos.",
       "notes_ru": "Для церковнославянской печати с высокими титлами и выносными рекомендуется raise_top_px = 52 px."
+    },
+    {
+      "id": "en-liturgical",
+      "title": "English Liturgical Print (Orthodox & Typikon)",
+      "title_ru": "Английская богослужебная печать (Пономарь / Типикон)",
+      "tagline": "Compact 38.57 MB local ONNX package: 1.52% CER overall (0.00–0.61% on clean editions), 100% Typikon symbols U+1F540–U+1F545, ~117–177 ms/line on CPU.",
+      "tagline_ru": "Компактный локальный ONNX-пакет (38,57 МБ): 1,52% ошибок всего (0,00–0,61% на чистых изданиях), 100% значков Типикона U+1F540–U+1F545, ~117–177 мс/строка на CPU.",
+      "description": "Portable local ONNX recognition package for English Orthodox liturgical editions, prayer books, Menaia, and Typikon publications. Handles rubrication, inline italics and bold, quotation marks, and Unicode Typikon symbols U+1F540–U+1F545 with word-level confidence highlighting.",
+      "description_ru": "Портативный локальный ONNX-пакет для английских православных богослужебных изданий, молитвословов, Миней и Типикона. Распознаёт киноварь, курсив и полужирный шрифт, кавычки и значки Типикона U+1F540–U+1F545 с пословной подсветкой сомнительных мест.",
+      "script_profile": "en-liturgical",
+      "format": "typolith-pack",
+      "status": "available",
+      "recommended": true,
+      "raise_top_px": 40,
+      "size_mb": 38.57,
+      "license": "CC BY-NC-SA 4.0",
+      "source_url": "https://huggingface.co/Typolith/en-liturgical",
+      "local_filename": "en_liturgical.onnx",
+      "files": [
+        {
+          "filename": "en_liturgical.typolith-pack",
+          "mirrors": [
+            "https://huggingface.co/Typolith/en-liturgical/resolve/main/en_liturgical.typolith-pack"
+          ],
+          "sha256": "fa5c86f3672ec3bd5a5b8ff70af64d34ddcfec70fd63351db0030d1562a900f5",
+          "size_bytes": 40438499
+        }
+      ],
+      "metrics": {
+        "cer_label": "1.52% CER overall (0.90% letters), 0.00–0.61% on prose books, 100% Typikon U+1F540–U+1F545",
+        "cer_label_ru": "1,52% ошибок всего (0,90% по буквам), 0,00–0,61% на обычных книгах, 100% Типикон U+1F540–U+1F545",
+        "speed_label": "CPU ~177 ms/line quality / ~117 ms/line fast",
+        "speed_label_ru": "CPU ~177 мс/строка (качество) / ~117 мс/строка (быстро)"
+      },
+      "notes": "Recommended raise_top_px >= 40 for English liturgical prints and Typikon symbols U+1F540–U+1F545.",
+      "notes_ru": "Для английской богослужебной печати и значков Типикона U+1F540–U+1F545 рекомендуется raise_top_px = 40 px."
     }
   ]
 }
