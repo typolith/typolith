@@ -2,7 +2,8 @@
   "app_name": "Typolith",
   "package_name": "typolith",
   "version": "0.4.3",
-  "entry_script": "src/typolith/cli.py",
+  "entry_script": "src/typolith/desktop.py",
+  "spec_file": "packaging/typolith.spec",
   "bundled_dirs": [
     "src/typolith/static",
     "src/typolith/fonts",

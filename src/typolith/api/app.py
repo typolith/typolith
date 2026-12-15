@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 import time
 import unicodedata
@@ -822,11 +823,23 @@ def create_app(
                 raise HTTPException(status_code=413, detail="Upload exceeds 512 MiB limit")
             chunks.append(chunk)
         return b"".join(chunks)
-    repo_models_dir = (
-        shared_models_dir
-        if shared_models_dir is not None
-        else Path(__file__).resolve().parents[3] / "models"
-    )
+    env_shared_models = os.environ.get("TYPOLITH_SHARED_MODELS_DIR", "").strip()
+    if shared_models_dir is not None:
+        repo_models_dir = shared_models_dir
+    elif env_shared_models:
+        repo_models_dir = Path(env_shared_models).expanduser()
+    elif getattr(sys, "frozen", False):
+        from typolith.desktop import default_shared_models_dir
+
+        repo_models_dir = default_shared_models_dir()
+    else:
+        resolved_self = Path(__file__).resolve()
+        if len(resolved_self.parents) > 3:
+            repo_models_dir = resolved_self.parents[3] / "models"
+        else:
+            from typolith.desktop import default_shared_models_dir
+
+            repo_models_dir = default_shared_models_dir()
     proj_models_dir = resolved_dir / "models"
     geometry_jobs = GeometryJobManager()
     wave2_jobs = BookIntelJobManager()

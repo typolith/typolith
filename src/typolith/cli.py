@@ -1644,7 +1644,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             raise
     bound_port = int(sock.getsockname()[1])
     url = f"http://{args.host}:{bound_port}/"
-    if not sys.stdout.isatty():
+    if sys.stdout is not None and not sys.stdout.isatty():
         print(f"TYPOLITH_PORT={bound_port}", flush=True)
     print(f"Typolith: {url}  (Ctrl+C to stop)", flush=True)
     print(f"Project:  {proj.manifest.name} ({project_path})", flush=True)
@@ -1658,8 +1658,30 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         log_level="info" if verbose else "warning",
         access_log=verbose,
     )
+    session_env = os.environ.get("TYPOLITH_SESSION_FILE", "").strip()
+    session_file = Path(session_env).expanduser() if session_env else None
+    if session_file is not None:
+        try:
+            session_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp_session = session_file.with_suffix(".tmp")
+            tmp_session.write_text(
+                json.dumps({"pid": os.getpid(), "port": bound_port, "url": url}),
+                encoding="utf-8",
+            )
+            tmp_session.replace(session_file)
+        except OSError:
+            session_file = None
     server = uvicorn.Server(config)
-    server.run(sockets=[sock])
+    try:
+        server.run(sockets=[sock])
+    finally:
+        if session_file is not None and session_file.is_file():
+            try:
+                saved = json.loads(session_file.read_text(encoding="utf-8"))
+                if int(saved.get("pid", -1)) == os.getpid():
+                    session_file.unlink(missing_ok=True)
+            except Exception:
+                pass
     return 0
 
 

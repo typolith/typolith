@@ -1,0 +1,122 @@
+name: Build & Release Desktop Installers
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Publish a GitHub Release with built installers"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-arm64:
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Typolith and build tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[all,dev]" "pyinstaller>=6.10"
+
+      - name: Run packaging and launcher tests
+        run: pytest -q --tb=short tests/test_desktop_launcher.py tests/test_stage24_packaging_cli_fonts.py
+
+      - name: Build macOS DMG
+        run: |
+          chmod +x packaging/build_macos_dmg.sh
+          ./packaging/build_macos_dmg.sh
+
+      - name: Verify frozen app CLI
+        run: ./dist/Typolith.app/Contents/MacOS/Typolith fonts --verify
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: typolith-macos-arm64
+          path: |
+            dist/*.dmg
+            dist/*.dmg.sha256
+
+  build-windows-x64:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Typolith and build tools
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[all,dev]" "pyinstaller>=6.10"
+
+      - name: Run packaging and launcher tests
+        shell: pwsh
+        run: pytest -q --tb=short tests/test_desktop_launcher.py tests/test_stage24_packaging_cli_fonts.py
+
+      - name: Build Windows installer and portable zip
+        shell: pwsh
+        run: ./packaging/build_windows_exe.ps1
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: typolith-windows-x64
+          path: |
+            dist/*-win64-setup.exe
+            dist/*-win64-setup.exe.sha256
+            dist/*-win64-portable.zip
+            dist/*-win64-portable.zip.sha256
+
+  release:
+    needs: [build-macos-arm64, build-windows-x64]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.create_release == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Prepare release assets and SHA256SUMS
+        run: |
+          mkdir -p release_assets
+          cp artifacts/typolith-macos-arm64/* release_assets/
+          cp artifacts/typolith-windows-x64/* release_assets/
+          cat release_assets/*.sha256 > release_assets/SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release_assets/*.dmg
+            release_assets/*-win64-setup.exe
+            release_assets/*-win64-portable.zip
+            release_assets/SHA256SUMS.txt
+          generate_release_notes: true
+          body: |
+            Standalone offline-ready desktop distributions for **Typolith** (Studio UI, bundled SIL OFL fonts, and local ONNX layout/style/restoration models included).
+
+            ### First-launch note (unsigned open-source build)
+            - **macOS (`.dmg`)**: Drag **Typolith** to **Applications**. On first launch, right-click **Typolith.app** and choose **Open** (or allow it under **System Settings -> Privacy & Security**).
+            - **Windows (`-win64-setup.exe` or `-win64-portable.zip`)**: If Windows SmartScreen warns about an unrecognized app, click **More info -> Run anyway**.
+
+            Recognition model packages (`hsbm`, `cu-synodal`, `en-liturgical`, `early-cyrillic`) install in one click inside the Studio from Hugging Face (`https://huggingface.co/Typolith`).
