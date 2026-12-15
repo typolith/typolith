@@ -80,6 +80,7 @@ interface TopBarProps {
   reviewStrictness: ReviewStrictness;
   activeScanStatus: PageScanStatus | null;
   busyAction: string | null;
+  updateAvailable?: boolean;
   workspaceMode: WorkspaceMode;
   canUndo: boolean;
   canRedo: boolean;
@@ -114,6 +115,7 @@ interface TopBarProps {
   onOpenExport: () => void;
   onOpenTrain: () => void;
   onOpenSettings: () => void;
+  onOpenUpdates: () => void;
   onOpenModelCatalog: () => void;
   onOpenProcessingLog: () => void;
   onOpenAccuracy: () => void;
@@ -151,6 +153,7 @@ export function TopBar({
   reviewStrictness,
   activeScanStatus,
   busyAction,
+  updateAvailable,
   workspaceMode,
   canUndo,
   canRedo,
@@ -185,6 +188,7 @@ export function TopBar({
   onOpenExport,
   onOpenTrain,
   onOpenSettings,
+  onOpenUpdates,
   onOpenModelCatalog,
   onOpenProcessingLog,
   onOpenAccuracy,
@@ -376,7 +380,16 @@ export function TopBar({
         </div>
         <div className="brand-titles">
           <span className="brand-name">Typolith</span>
-          <span className="brand-version mono-num">v{appVersion}</span>
+          <button
+            type="button"
+            className={`brand-version brand-version-btn mono-num${updateAvailable ? " has-update" : ""}`}
+            onClick={onOpenUpdates}
+            data-tooltip={updateAvailable ? t.updateAvailableTooltip : t.checkUpdatesTooltip}
+            aria-label={updateAvailable ? t.updateAvailableTooltip : t.checkUpdatesTooltip}
+          >
+            <span>v{appVersion}</span>
+            {updateAvailable && <span className="brand-update-dot" aria-hidden="true" />}
+          </button>
         </div>
       </div>
 

@@ -1109,6 +1109,8 @@ interface SettingsDrawerProps {
   onReindex: () => Promise<void>;
   onOpenModelCatalog: () => void;
   onOpenProcessingLog: () => void;
+  onOpenUpdates: () => void;
+  updateAvailable?: boolean;
   onClose: () => void;
 }
 
@@ -1174,6 +1176,8 @@ export function SettingsDrawer({
   onReindex,
   onOpenModelCatalog,
   onOpenProcessingLog,
+  onOpenUpdates,
+  updateAvailable,
   onClose,
 }: SettingsDrawerProps) {
   const [name, setName] = useState(project?.manifest.name ?? "");
@@ -1736,6 +1740,18 @@ export function SettingsDrawer({
                   <div className="modal-divider" />
 
                   <div className="maintenance-block" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    <button
+                      type="button"
+                      className="tb-btn"
+                      onClick={() => {
+                        onClose();
+                        onOpenUpdates();
+                      }}
+                    >
+                      <Download size={15} />
+                      <span>{t.checkUpdatesBtn}</span>
+                      {updateAvailable && <span className="pill-ok">{t.updateAvailableBadge}</span>}
+                    </button>
                     <button
                       type="button"
                       className="tb-btn"

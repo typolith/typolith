@@ -25,6 +25,7 @@ import { QuickReviewModal } from "./components/QuickReviewModal";
 import { ReadingView } from "./components/ReadingView";
 import { StructureModal, type StructureTab } from "./components/StructureModal";
 import { TopBar } from "./components/TopBar";
+import { UpdateModal } from "./components/UpdateModal";
 import { VirtualizedLineList } from "./components/VirtualizedLineList";
 import { WordClustersModal } from "./components/WordClustersModal";
 import { createUndoRedoStack, popRedo, popUndo, pushCommand } from "./history";
@@ -75,6 +76,7 @@ import type {
   SegmentResponse,
   TextLine,
   ThemeMode,
+  UpdateCheckInfo,
   VerifyHardSpansResponse,
   VerifyResponse,
   WorkspaceMode,
@@ -88,7 +90,7 @@ function isEditableFocus(target: EventTarget | null): boolean {
   return target.isContentEditable;
 }
 
-type ModalKind = "import" | "batch" | "export" | "vlm" | "train" | "replace" | "qa" | "clusters" | "quick-review" | "structure" | "intelligence" | "settings" | "shortcuts" | "models" | "accuracy" | "log" | null;
+type ModalKind = "import" | "batch" | "export" | "vlm" | "train" | "replace" | "qa" | "clusters" | "quick-review" | "structure" | "intelligence" | "settings" | "shortcuts" | "models" | "accuracy" | "log" | "updates" | null;
 
 export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(() => {
@@ -108,6 +110,10 @@ export default function App() {
     return "en";
   });
   const [appVersion, setAppVersion] = useState<string>("0.4.3");
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckInfo | null>(null);
+  const [autoUpdateCheck, setAutoUpdateCheck] = useState<boolean>(
+    () => localStorage.getItem("typolith_auto_update_check") !== "0"
+  );
   const [fontPreset, setFontPreset] = useState<FontPreset>(() => {
     const saved = localStorage.getItem("typolith_font_preset");
     if (
@@ -417,6 +423,27 @@ export default function App() {
   useEffect(() => {
     void loadOverview();
   }, [loadOverview]);
+
+  useEffect(() => {
+    if (!autoUpdateCheck) return;
+    const rawTs = localStorage.getItem("typolith_last_update_check_ts");
+    const lastTs = rawTs ? Number.parseInt(rawTs, 10) : 0;
+    if (Number.isFinite(lastTs) && Date.now() - lastTs < 24 * 60 * 60 * 1000) {
+      return;
+    }
+    let cancelled = false;
+    fetch(apiUrl("/api/app/updates"))
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: UpdateCheckInfo | null) => {
+        if (cancelled || !data) return;
+        setUpdateInfo(data);
+        localStorage.setItem("typolith_last_update_check_ts", String(Date.now()));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [autoUpdateCheck]);
 
   useEffect(() => {
     let cancelled = false;
@@ -2610,6 +2637,7 @@ export default function App() {
         reviewStrictness={reviewStrictness}
         activeScanStatus={activeScanStatus}
         busyAction={busyAction}
+        updateAvailable={Boolean(updateInfo?.update_available)}
         workspaceMode={workspaceMode}
         canUndo={historyStack.past.length > 0 || hasUnsavedLineDraft}
         canRedo={
@@ -2654,6 +2682,7 @@ export default function App() {
         onOpenExport={() => setActiveModal("export")}
         onOpenTrain={() => setActiveModal("train")}
         onOpenSettings={() => setActiveModal("settings")}
+        onOpenUpdates={() => setActiveModal("updates")}
         onOpenModelCatalog={() => setActiveModal("models")}
         onOpenProcessingLog={() => setActiveModal("log")}
         onOpenAccuracy={() => setActiveModal("accuracy")}
@@ -3174,6 +3203,8 @@ export default function App() {
           onReindex={handleReindex}
           onOpenModelCatalog={() => setActiveModal("models")}
           onOpenProcessingLog={() => setActiveModal("log")}
+          onOpenUpdates={() => setActiveModal("updates")}
+          updateAvailable={Boolean(updateInfo?.update_available)}
           onClose={() => setActiveModal(null)}
         />
       )}
@@ -3230,6 +3261,24 @@ export default function App() {
           t={t}
           lang={lang}
           activePageId={activePageId}
+          onClose={() => setActiveModal(null)}
+        />
+      )}
+
+      {activeModal === "updates" && (
+        <UpdateModal
+          t={t}
+          appVersion={appVersion}
+          initialInfo={updateInfo}
+          autoCheckEnabled={autoUpdateCheck}
+          onToggleAutoCheck={(enabled) => {
+            setAutoUpdateCheck(enabled);
+            localStorage.setItem("typolith_auto_update_check", enabled ? "1" : "0");
+          }}
+          onUpdateInfo={(next) => {
+            setUpdateInfo(next);
+            localStorage.setItem("typolith_last_update_check_ts", String(Date.now()));
+          }}
           onClose={() => setActiveModal(null)}
         />
       )}

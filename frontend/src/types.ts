@@ -1967,3 +1967,42 @@ export interface MissedTextActionResponse {
   cards?: MissedTextCard[];
   page?: Page | null;
 }
+
+export interface UpdateAssetInfo {
+  name: string;
+  size_bytes: number | null;
+  download_url: string;
+  sha256_url?: string | null;
+}
+
+export interface UpdateCheckInfo {
+  status: "update_available" | "up_to_date" | "no_releases" | "offline" | "rate_limited" | "error";
+  current_version: string;
+  latest_version?: string | null;
+  update_available: boolean;
+  release_name?: string | null;
+  release_url?: string | null;
+  published_at?: string | null;
+  release_notes: string;
+  platform_os: string;
+  platform_arch: string;
+  install_kind: "desktop" | "source";
+  recommended_asset?: UpdateAssetInfo | null;
+  checked_at: string;
+  error?: string | null;
+}
+
+export interface UpdateDownloadJob {
+  job_id: string;
+  version: string;
+  asset_name: string;
+  status: "queued" | "downloading" | "verifying" | "done" | "error";
+  bytes_downloaded: number;
+  bytes_total: number;
+  progress_pct: number;
+  saved_path?: string | null;
+  sha256_actual?: string | null;
+  sha256_expected?: string | null;
+  sha256_verified: boolean;
+  error?: string | null;
+}

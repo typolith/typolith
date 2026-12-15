@@ -34,6 +34,7 @@ from typolith.api.missed_text_service import (
     render_missed_text_crop_png,
     scan_project_missed_text,
 )
+from typolith.api.updater import UpdateManager
 from typolith.engines import export_onnx as export_onnx_engine
 from typolith.engines.base import OpenAIVLMConfig
 from typolith.engines.field_gate import scan_project_field_gate
@@ -479,6 +480,15 @@ class InstallModelRequest(BaseModel):
     scope: Literal["shared", "project"] = "shared"
 
 
+class UpdateDownloadRequest(BaseModel):
+    asset_name: str | None = None
+
+
+class UpdateOpenRequest(BaseModel):
+    job_id: str
+    reveal: bool = False
+
+
 class EvalVerifiedRequest(BaseModel):
     scope: Literal["page", "project"] = "project"
     page_id: str | None = None
@@ -787,6 +797,7 @@ def create_app(
     frontend_dist: Path | None = None,
     shared_models_dir: Path | None = None,
     model_installer: ModelInstaller | None = None,
+    update_manager: UpdateManager | None = None,
     allow_external_paths: bool = False,
 ) -> FastAPI:
     """Create FastAPI instance bound to a local Typolith project directory.
@@ -926,6 +937,7 @@ def create_app(
         return str(exc)
 
     installer = model_installer or ModelInstaller()
+    updater = update_manager or UpdateManager()
 
     app = FastAPI(title="Typolith API", version=__version__)
 
@@ -1006,6 +1018,36 @@ def create_app(
     @app.get("/api/health")
     def health() -> dict[str, str]:
         return {"status": "ok", "version": __version__, "project_dir": str(resolved_dir)}
+
+    @app.get("/api/app/updates")
+    def check_app_updates(force: bool = False) -> dict[str, Any]:
+        return updater.check_updates(force=force).model_dump()
+
+    @app.post("/api/app/updates/download")
+    def start_app_update_download(body: UpdateDownloadRequest | None = None) -> dict[str, Any]:
+        try:
+            job = updater.start_download(asset_name=body.asset_name if body else None)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+        return job.model_dump()
+
+    @app.get("/api/app/updates/download/{job_id}")
+    def get_app_update_download(job_id: str) -> dict[str, Any]:
+        job = updater.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Update download job not found")
+        return job.model_dump()
+
+    @app.post("/api/app/updates/open")
+    def open_app_update_download(body: UpdateOpenRequest) -> dict[str, str]:
+        try:
+            return updater.open_downloaded(body.job_id, reveal=body.reveal)
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=_exc_message(exc)) from exc
 
     @app.get("/api/system/hardware")
     def get_system_hardware() -> dict:
