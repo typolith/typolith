@@ -118,11 +118,8 @@ def backup_database(
         if quick_check != "ok":
             raise RuntimeError(f"backup quick_check failed: {quick_check!r}")
 
-        fd = os.open(tmp, os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        with open(tmp, "r+b") as fh:
+            os.fsync(fh.fileno())
 
         os.replace(tmp, dst_db)
     except BaseException:
