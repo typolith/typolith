@@ -112,6 +112,16 @@ from typolith.proofread.live_book import (
     rollback_live_book_recalc,
 )
 from typolith.proofread.live_book_safety import record_keep_as_is
+from typolith.proofread.book_intel_wave2 import (
+    BookIntelJobManager,
+    bayesian_profile_transfer,
+    evaluate_reranker_group_cv,
+)
+from typolith.proofread.book_state import (
+    BookState,
+    select_active_review_lines,
+    single_pass_m7_rerank,
+)
 from typolith.storage.packs import (
     PackError,
     export_installed_model_as_pack,
@@ -570,6 +580,18 @@ class LiveDismissRequest(BaseModel):
     reason: str = "user_keep"
 
 
+class Wave2JobRequest(BaseModel):
+    kind: str
+    limit: int = Field(default=20, ge=1, le=100)
+    min_distinct_pages: int = Field(default=2, ge=1, le=20)
+    min_score_gain: float = Field(default=0.15, ge=0.0, le=10.0)
+    examples: list[dict[str, Any]] | None = None
+    n_folds: int = Field(default=5, ge=2, le=10)
+    l2: float = Field(default=1.0, gt=0.0, le=100.0)
+    donor_profile: dict[str, Any] | None = None
+    shadow_sample_size: int = Field(default=40, ge=1, le=200)
+
+
 class CanonicalCheckRequest(BaseModel):
     canonical_text: str = Field(min_length=1)
     page_ids: list[str] | None = None
@@ -805,6 +827,7 @@ def create_app(
     )
     proj_models_dir = resolved_dir / "models"
     geometry_jobs = GeometryJobManager()
+    wave2_jobs = BookIntelJobManager()
 
     def _is_auxiliary_onnx(path: Path) -> bool:
         if path.suffix.lower() != ".onnx":
@@ -1908,6 +1931,83 @@ def create_app(
     def live_intelligence_profile_clear_endpoint() -> dict:
         proj = _project()
         return clear_typography_profile(proj)
+
+    @app.get("/api/project/live-intelligence/wave2/state")
+    def live_intelligence_wave2_state_endpoint() -> dict:
+        proj = _project()
+        state = BookState.from_project(proj)
+        return {
+            "state": state.summary(),
+            "recent_jobs": wave2_jobs.list_jobs(limit=10),
+        }
+
+    @app.get("/api/project/live-intelligence/wave2/active-lines")
+    def live_intelligence_wave2_active_lines_endpoint(
+        limit: int = Query(default=20, ge=1, le=100),
+    ) -> dict:
+        proj = _project()
+        state = BookState.from_project(proj)
+        items = select_active_review_lines(state, limit=limit)
+        return {
+            "lines": items,
+            "count": len(items),
+            "state_fingerprint": state.fingerprint(),
+        }
+
+    @app.post("/api/project/live-intelligence/wave2/jobs")
+    def live_intelligence_wave2_jobs_create_endpoint(body: Wave2JobRequest) -> dict:
+        if body.kind not in {"active_select", "single_pass_m7", "train_reranker", "shadow_profile"}:
+            raise HTTPException(status_code=400, detail=f"Unsupported wave2 job kind: {body.kind}")
+        proj = _project()
+
+        def _worker(cancel_event, progress) -> dict[str, Any]:
+            progress(0, 2, "Loading book state")
+            if cancel_event.is_set():
+                return {"cancelled": True}
+            state = BookState.from_project(proj)
+            if cancel_event.is_set():
+                return {"cancelled": True}
+            progress(1, 2, f"Running {body.kind}")
+            if body.kind == "active_select":
+                items = select_active_review_lines(state, limit=body.limit)
+                res = {"lines": items, "count": len(items), "state_fingerprint": state.fingerprint()}
+            elif body.kind == "single_pass_m7":
+                res = single_pass_m7_rerank(
+                    state,
+                    min_distinct_pages=body.min_distinct_pages,
+                    min_score_gain=body.min_score_gain,
+                )
+            elif body.kind == "train_reranker":
+                res = evaluate_reranker_group_cv(
+                    body.examples or [],
+                    state=state,
+                    n_folds=body.n_folds,
+                    l2=body.l2,
+                )
+            else:
+                res = bayesian_profile_transfer(
+                    body.donor_profile or {},
+                    state=state,
+                    shadow_sample_size=body.shadow_sample_size,
+                )
+            progress(2, 2, "Done")
+            return res
+
+        return wave2_jobs.submit(body.kind, _worker)
+
+    @app.get("/api/project/live-intelligence/wave2/jobs/{job_id}")
+    def live_intelligence_wave2_jobs_get_endpoint(job_id: str) -> dict:
+        job = wave2_jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Wave2 job not found: {job_id}")
+        return job
+
+    @app.post("/api/project/live-intelligence/wave2/jobs/{job_id}/cancel")
+    def live_intelligence_wave2_jobs_cancel_endpoint(job_id: str) -> dict:
+        job = wave2_jobs.cancel(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Wave2 job not found: {job_id}")
+        return job
 
     @app.post("/api/project/canonical-check")
     def canonical_check_endpoint(body: CanonicalCheckRequest) -> dict:
