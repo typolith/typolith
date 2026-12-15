@@ -108,6 +108,42 @@
       },
       "notes": "Recommended raise_top_px >= 40 for English liturgical prints and Typikon symbols U+1F540–U+1F545.",
       "notes_ru": "Для английской богослужебной печати и значков Типикона U+1F540–U+1F545 рекомендуется raise_top_px = 40 px."
+    },
+    {
+      "id": "early-cyrillic",
+      "title": "Early-Print Cyrillic (XV–XVIII c., v2)",
+      "title_ru": "Старопечатная кириллица (XV–XVIII вв., v2)",
+      "tagline": "Compact 40.55 MB local ONNX package (80 px height): 2.48% letters CER across 16 unseen editions (0.71% Old Believer, 1.19% Moscow), ~23–87 ms/line on CPU.",
+      "tagline_ru": "Компактный локальный ONNX-пакет (40,55 МБ, высота 80 px): 2,48% ошибок по буквам на 16 невиданных книгах (0,71% старообрядческая, 1,19% Москва), ~23–87 мс/строка на CPU.",
+      "description": "Portable local ONNX recognition package for Early Cyrillic printed books (late 15th to 18th century) covering Moscow Printing Yard, West Ruthenian, Old Believer, and early South Slavic editions, including cinnabar rubrication. Uses an 80 px optical line height and 190-symbol NFD Unicode alphabet to preserve stacked titlos, breathings, accents, and superscripts, with word-level confidence highlighting and inline typographic styles.",
+      "description_ru": "Портативный локальный ONNX-пакет для старопечатных кириллических изданий конца XV–XVIII веков: московская, западнорусская, старообрядческая и южнославянская печать, включая киноварь. Использует входную высоту 80 px и алфавит из 190 знаков Unicode NFD для сохранения титл, придыханий, ударений и выносных букв, с пословной подсветкой сомнительных мест и сохранением типографики.",
+      "script_profile": "cu-synodal",
+      "format": "typolith-pack",
+      "status": "available",
+      "recommended": true,
+      "raise_top_px": 56,
+      "size_mb": 40.55,
+      "license": "CC BY-NC-SA 4.0",
+      "source_url": "https://huggingface.co/Typolith/early-cyrillic",
+      "local_filename": "early_cyrillic_v2.onnx",
+      "files": [
+        {
+          "filename": "early_cyrillic_v2.typolith-pack",
+          "mirrors": [
+            "https://huggingface.co/Typolith/early-cyrillic/resolve/main/early_cyrillic_v2.typolith-pack"
+          ],
+          "sha256": "6e55435a870fca2c89b89d3c9cf668bb2ad03788c056e951ab7e3f21960a2351",
+          "size_bytes": 42521269
+        }
+      ],
+      "metrics": {
+        "cer_label": "2.48% letters CER (1.85% folded, 7.96% full NFD) on 16 unseen books; 0.71% Old Believer, 1.19% Moscow",
+        "cer_label_ru": "2,48% по буквам (1,85% без вариантов начертания, 7,96% полная диакритика NFD) на 16 книгах; 0,71% старообр., 1,19% Москва",
+        "speed_label": "CPU ~87 ms/line quality / ~23 ms/line fast",
+        "speed_label_ru": "CPU ~87 мс/строка (качество) / ~23 мс/строка (быстро)"
+      },
+      "notes": "Recommended raise_top_px >= 56 for Early Cyrillic prints with tall titlos and superscripts (80 px optical input).",
+      "notes_ru": "Для старопечатной кириллицы с высокими титлами и выносными рекомендуется raise_top_px = 56 px (вход 80 px)."
     }
   ]
 }
