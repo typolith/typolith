@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import sqlite3
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Iterator, Literal
 
 from typolith.ir.models import Page
 from typolith.storage.pagexml import read_page_xml
@@ -25,8 +26,17 @@ class ProjectIndex:
         configure_sqlite_connection(conn, durable=self.durable)
         return conn
 
+    @contextmanager
+    def _session(self) -> Iterator[sqlite3.Connection]:
+        conn = self._connect()
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
     def init_schema(self) -> None:
-        with self._connect() as conn:
+        with self._session() as conn:
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS pages (
@@ -96,7 +106,7 @@ class ProjectIndex:
             normalize_for_search,
         )
 
-        with self._connect() as conn:
+        with self._session() as conn:
             conn.execute(
                 """
                 INSERT INTO pages (id, page_index, image_filename, width, height, status, line_count, flagged_count, verified_count, xml_mtime)
@@ -160,7 +170,7 @@ class ProjectIndex:
         domain_profile: dict[str, Any] | None = None,
     ) -> dict[str, int]:
         """Drop cached tables and rebuild strictly from canonical PAGE XML files."""
-        with self._connect() as conn:
+        with self._session() as conn:
             conn.execute("DELETE FROM lines_fts")
             conn.execute("DELETE FROM lines_norm_fts")
             conn.execute("DELETE FROM lines")
@@ -184,7 +194,7 @@ class ProjectIndex:
         return {"pages": pages_indexed, "lines": lines_indexed}
 
     def list_pages(self) -> list[dict[str, Any]]:
-        with self._connect() as conn:
+        with self._session() as conn:
             rows = conn.execute(
                 """
                 SELECT id, page_index, image_filename, width, height, status,
@@ -196,7 +206,7 @@ class ProjectIndex:
         return [dict(r) for r in rows]
 
     def get_stats(self) -> dict[str, int]:
-        with self._connect() as conn:
+        with self._session() as conn:
             p_row = conn.execute(
                 """
                 SELECT COUNT(*) AS pages,
@@ -244,7 +254,7 @@ class ProjectIndex:
                 params.append(status)
             sql += " ORDER BY page_index ASC, reading_order ASC LIMIT ? OFFSET ?"
             params.extend([limit, offset])
-            with self._connect() as conn:
+            with self._session() as conn:
                 rows = conn.execute(sql, params).fetchall()
             return [dict(r) for r in rows]
 
@@ -271,7 +281,7 @@ class ProjectIndex:
                 q_params.append(status)
             sql += " ORDER BY l.page_index ASC, l.reading_order ASC LIMIT ? OFFSET ?"
             q_params.extend([max_rows, row_offset])
-            with self._connect() as conn:
+            with self._session() as conn:
                 return [dict(r) for r in conn.execute(sql, q_params).fetchall()]
 
         def _query_norm(norm_text: str, max_rows: int, row_offset: int) -> list[dict[str, Any]]:
@@ -289,7 +299,7 @@ class ProjectIndex:
                 q_params.append(status)
             sql += " ORDER BY l.page_index ASC, l.reading_order ASC LIMIT ? OFFSET ?"
             q_params.extend([max_rows, row_offset])
-            with self._connect() as conn:
+            with self._session() as conn:
                 return [dict(r) for r in conn.execute(sql, q_params).fetchall()]
 
         if mode == "diplomatic":
@@ -335,7 +345,7 @@ class ProjectIndex:
         sort: str = "order",
     ) -> dict[str, Any] | None:
         """Return next line with status low_conf or disagree (in reading order or worst-first)."""
-        with self._connect() as conn:
+        with self._session() as conn:
             if sort == "worst":
                 rows = conn.execute(
                     """

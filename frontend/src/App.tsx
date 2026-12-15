@@ -109,7 +109,7 @@ export default function App() {
     }
     return "en";
   });
-  const [appVersion, setAppVersion] = useState<string>("0.4.5");
+  const [appVersion, setAppVersion] = useState<string>("0.4.6");
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckInfo | null>(null);
   const [autoUpdateCheck, setAutoUpdateCheck] = useState<boolean>(
     () => localStorage.getItem("typolith_auto_update_check") !== "0"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import inspect
 import json
 import os
@@ -653,6 +654,8 @@ def test_portable_backup_restore_roundtrip(tmp_path: Path) -> None:
     with zipfile.ZipFile(archive, "r") as zf:
         assert PORTABLE_MANIFEST_NAME in zf.namelist()
 
+    del project
+    gc.collect()
     shutil.rmtree(src_dir)
     assert not src_dir.exists()
 
