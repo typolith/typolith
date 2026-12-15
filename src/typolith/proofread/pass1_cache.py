@@ -18,7 +18,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from typolith.project import TypolithProject
 
 
-_CACHE_VERSION = 2
+_CACHE_VERSION = 3
 _LEGACY_FILENAME = "book.pass1_cache.json.gz"
 _CACHE_FIELDS = (
     "cascade_pred",
@@ -29,6 +29,9 @@ _CACHE_FIELDS = (
     "tea_min_char_conf",
     "conf",
     "status",
+    "opt_score",
+    "lm_score",
+    "nbest_patches",
 )
 _SAFE_PAGE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$")
 _UNSAFE_CHARS_RE = re.compile(r"[^A-Za-z0-9_-]+")

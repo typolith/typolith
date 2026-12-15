@@ -411,6 +411,40 @@ BUILTIN_DOMAIN_PROFILES: dict[str, dict[str, Any]] = {
         ],
         "custom_rules": [],
     },
+    "en_liturgical": {
+        "id": "en_liturgical",
+        "name": "Английская богослужебная печать (Пономарь / Типикон)",
+        "strip_final_hard_sign": False,
+        "char_map": {},
+        "digraph_map": {},
+        "abbreviations": {},
+        "palette": [
+            {
+                "group": "Значки Типикона",
+                "chars": [
+                    {"char": "\U0001f540", "label": "🕀 (крест в круге)"},
+                    {"char": "\U0001f541", "label": "🕁 (праздничный значок)"},
+                    {"char": "\U0001f542", "label": "🕂 (полиелей / бдение)"},
+                    {"char": "\U0001f543", "label": "🕃 (великое славословие)"},
+                    {"char": "\U0001f544", "label": "🕄 (малый значок)"},
+                    {"char": "\U0001f545", "label": "🕅 (маркова глава)"},
+                ],
+            },
+            {
+                "group": "Типографика и знаки",
+                "chars": [
+                    {"char": "—", "label": "— (длинное тире)"},
+                    {"char": "–", "label": "– (среднее тире)"},
+                    {"char": "’", "label": "’ (апостроф)"},
+                    {"char": "“", "label": "“ (левая кавычка)"},
+                    {"char": "”", "label": "” (правая кавычка)"},
+                    {"char": "†", "label": "† (крестик)"},
+                    {"char": "§", "label": "§ (параграф)"},
+                ],
+            },
+        ],
+        "custom_rules": [],
+    },
 }
 
 _PROFILE_ALIASES: dict[str, str] = {
@@ -444,6 +478,10 @@ _PROFILE_ALIASES: dict[str, str] = {
     "el_polytonic": "el_polytonic",
     "el-polytonic": "el_polytonic",
     "polytonic": "el_polytonic",
+    "en": "en_liturgical",
+    "en-liturgical": "en_liturgical",
+    "en_liturgical": "en_liturgical",
+    "english-liturgical": "en_liturgical",
 }
 
 _PREREFORM_I_EXCEPTIONS_RE = re.compile(
@@ -507,6 +545,8 @@ def resolve_domain_profile_key(script_profile: str | None) -> str:
         return "hsbm_dict"
     if "greek" in raw or "polytonic" in raw or raw.startswith("el"):
         return "el_polytonic"
+    if "english" in raw or "liturgical" in raw or raw.startswith("en-") or raw.startswith("en_"):
+        return "en_liturgical"
     return "cu_synodal"
 
 
