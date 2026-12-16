@@ -27,6 +27,7 @@ from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from typolith import __version__
+from typolith.api.batch_jobs import BatchJobManager, resolve_batch_targets
 from typolith.api.geometry_jobs import GeometryJobManager
 from typolith.api.missed_text_service import (
     apply_missed_text_decision,
@@ -316,6 +317,10 @@ class RecognizeRequest(BaseModel):
     two_pass: bool = False
     review_strictness: Literal["strict", "standard", "fast"] | None = None
     recognition_mode: Literal["auto", "fast", "quality"] = "auto"
+
+
+class BatchJobResumeRequest(BaseModel):
+    retry_failed: bool = True
 
 
 class DisputedCardOccurrenceRef(BaseModel):
@@ -747,6 +752,10 @@ class BatchProcessRequest(BaseModel):
     recognition_mode: Literal["auto", "fast", "quality"] = "auto"
 
 
+class BatchJobResumeRequest(BaseModel):
+    retry_failed: bool = True
+
+
 _MODEL_VERSION_RE = re.compile(r"_v(\d+)(?:\D|$)")
 
 
@@ -862,6 +871,7 @@ def create_app(
 
             repo_models_dir = default_shared_models_dir()
     proj_models_dir = resolved_dir / "models"
+    batch_jobs = BatchJobManager()
     geometry_jobs = GeometryJobManager()
     wave2_jobs = BookIntelJobManager()
 
@@ -1549,63 +1559,16 @@ def create_app(
     def batch_process_endpoint(body: BatchProcessRequest) -> dict:
         t0 = time.monotonic()
         proj = _project()
-        all_pages = list(proj.manifest.pages)
-        known_pages = set(all_pages)
+        try:
+            run_ids, skipped_verified = resolve_batch_targets(proj, body.model_dump())
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
 
-        if body.scope == "all":
-            target_ids = list(all_pages)
-        elif body.scope == "unverified":
-            summaries = proj.index.list_pages()
-            status_by_id = {str(s["id"]): str(s["status"]) for s in summaries}
-            target_ids = [pid for pid in all_pages if status_by_id.get(pid) != "verified"]
-        elif body.scope == "selected":
-            req_ids = body.page_ids or []
-            seen: set[str] = set()
-            target_ids = []
-            for pid in req_ids:
-                if pid not in known_pages:
-                    raise HTTPException(status_code=404, detail=f"Unknown page id: {pid}")
-                if pid not in seen:
-                    seen.add(pid)
-                    target_ids.append(pid)
-        elif body.scope == "range":
-            if not body.page_range:
-                raise HTTPException(status_code=400, detail="page_range is required when scope='range'")
-            try:
-                idxs = parse_page_range(body.page_range, len(all_pages))
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
-            target_ids = [all_pages[i] for i in idxs]
-        else:
-            raise HTTPException(status_code=400, detail=f"Unsupported scope: {body.scope}")
-
-        if body.steps in ("segment_and_ocr", "ocr_only"):
-            if not body.model_path or not str(body.model_path).strip():
-                raise HTTPException(
-                    status_code=400,
-                    detail="model_path is required when steps include OCR",
-                )
-
-        skipped_verified: list[str] = []
         skipped_empty: list[str] = []
-        run_ids: list[str] = []
-
-        if body.steps in ("segment_and_ocr", "segment_only") and not body.overwrite_verified:
-            for pid in target_ids:
-                page = proj.get_page(pid)
-                has_verified = any(
-                    ln.status == "verified"
-                    for reg in page.regions
-                    for ln in reg.lines
-                )
-                if has_verified:
-                    skipped_verified.append(pid)
-                else:
-                    run_ids.append(pid)
-        else:
-            run_ids = list(target_ids)
-
         processed_pages: list[str] = []
+        aux_by_page: dict[str, set[str]] = {}
         total_lines = 0
         used_engine = (
             body.layout_backend if body.steps == "segment_only" else body.ocr_backend
@@ -1670,6 +1633,9 @@ def create_app(
                     for pid in ocr_target_ids:
                         pg = proj.get_page(pid)
                         total_lines += sum(len(r.lines) for r in pg.regions)
+                        aux_by_page[pid] = set(
+                            proj.last_aux_styled_line_ids_by_page.get(pid, set())
+                        )
             elif body.steps == "segment_and_ocr":
                 try:
                     results = proj.segment_and_recognize_pages(
@@ -1702,6 +1668,9 @@ def create_app(
                     used_engine = eng_name
                     processed_pages.append(page.id)
                     total_lines += sum(len(r.lines) for r in page.regions)
+                    aux_by_page[page.id] = set(
+                        proj.last_aux_styled_line_ids_by_page.get(page.id, set())
+                    )
             elif body.steps == "segment_only":
                 for pid in run_ids:
                     try:
@@ -1776,6 +1745,7 @@ def create_app(
                             agg_routing["models_used"][rk] = rv
                     used_engine = eng_name
                     processed_pages.append(page.id)
+                    aux_by_page[page.id] = set(proj.last_aux_styled_line_ids or set())
                     total_lines += sum(len(r.lines) for r in page.regions)
                 if agg_routing is not None:
                     proj.last_routing_report = agg_routing
@@ -1793,7 +1763,7 @@ def create_app(
                     analyze_visual=True,
                     apply=True,
                     use_neural=body.use_neural_styles,
-                    skip_visual_line_ids=proj.last_aux_styled_line_ids or None,
+                    skip_visual_line_ids=aux_by_page.get(pid) or None,
                 )
                 styles_updated_lines += int(st_rep.get("applied", 0))
                 if st_rep.get("style_engine"):
@@ -1818,6 +1788,61 @@ def create_app(
         if two_pass_report is not None:
             batch_payload["two_pass"] = two_pass_report
         return batch_payload
+
+    @app.post("/api/project/batch-jobs")
+    def start_batch_job_endpoint(body: BatchProcessRequest) -> dict:
+        proj = _project()
+        try:
+            job = batch_jobs.start_job(proj, body.model_dump())
+            return {"job": job}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=_exc_message(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+
+    @app.get("/api/project/batch-jobs/active")
+    def get_active_batch_job_endpoint() -> dict:
+        proj = _project()
+        return {
+            "job": batch_jobs.get_active_job(),
+            "resumable": batch_jobs.get_resumable_job(proj),
+        }
+
+    @app.get("/api/project/batch-jobs/{job_id}")
+    def get_batch_job_endpoint(job_id: str) -> dict:
+        job = batch_jobs.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Batch job '{job_id}' not found")
+        return {"job": job}
+
+    @app.post("/api/project/batch-jobs/{job_id}/cancel")
+    def cancel_batch_job_endpoint(job_id: str) -> dict:
+        job = batch_jobs.cancel_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Batch job '{job_id}' not found")
+        return {"job": job}
+
+    @app.post("/api/project/batch-jobs/resume")
+    def resume_batch_job_endpoint(body: BatchJobResumeRequest | None = None) -> dict:
+        proj = _project()
+        try:
+            job = batch_jobs.resume_job(
+                proj, retry_failed=(body.retry_failed if body is not None else True)
+            )
+            return {"job": job}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=_exc_message(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+
+    @app.delete("/api/project/batch-jobs/resumable")
+    def discard_resumable_batch_job_endpoint() -> dict:
+        proj = _project()
+        return {"cleared": batch_jobs.discard_resumable(proj)}
 
     @app.get("/api/project/disputed-cards")
     def project_disputed_cards_endpoint(

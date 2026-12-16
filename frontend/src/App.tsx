@@ -40,6 +40,8 @@ import {
   recordSegmentSample,
 } from "./runtimeEstimate";
 import type {
+  BatchJobState,
+  BatchResumableSummary,
   CanvasImageView,
   CanvasTool,
   ColorSpan,
@@ -302,6 +304,11 @@ export default function App() {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [activity, setActivity] = useState<ActivityState | null>(null);
   const [stopping, setStopping] = useState(false);
+  const [activeBatchJob, setActiveBatchJob] = useState<BatchJobState | null>(null);
+  const [resumableBatchJob, setResumableBatchJob] = useState<BatchResumableSummary | null>(null);
+  const [batchJobCancelling, setBatchJobCancelling] = useState(false);
+  const lastBatchRefreshDoneRef = useRef(0);
+  const lastBatchRefreshAtRef = useRef(0);
   const cancelRunRef = useRef(false);
   const lastCheckedPageRef = useRef<string | null>(null);
   const [activeScanStatus, setActiveScanStatus] = useState<PageScanStatus | null>(null);
@@ -420,9 +427,128 @@ export default function App() {
     }
   }, [lang]);
 
+  const loadActiveBatchJob = useCallback(async () => {
+    try {
+      const res = await fetch(apiUrl("/api/project/batch-jobs/active"));
+      if (!res.ok) return;
+      const payload = (await res.json()) as {
+        job: BatchJobState | null;
+        resumable: BatchResumableSummary | null;
+      };
+      if (payload.job) {
+        setActiveBatchJob(payload.job);
+      }
+      setResumableBatchJob(payload.resumable ?? null);
+    } catch {
+      // Ignore background batch probe failure
+    }
+  }, []);
+
   useEffect(() => {
     void loadOverview();
-  }, [loadOverview]);
+    void loadActiveBatchJob();
+  }, [loadOverview, loadActiveBatchJob]);
+
+  useEffect(() => {
+    if (!activeBatchJob || activeBatchJob.status !== "running") return;
+    let cancelled = false;
+    const jobId = activeBatchJob.job_id;
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await fetch(apiUrl(`/api/project/batch-jobs/${encodeURIComponent(jobId)}`));
+        if (!res.ok || cancelled) return;
+        const payload = (await res.json()) as { job: BatchJobState };
+        const nextJob = payload.job;
+        if (cancelled) return;
+        setActiveBatchJob(nextJob);
+        const now = Date.now();
+        if (
+          nextJob.status === "running" &&
+          nextJob.done > lastBatchRefreshDoneRef.current &&
+          now - lastBatchRefreshAtRef.current >= 2500
+        ) {
+          lastBatchRefreshDoneRef.current = nextJob.done;
+          lastBatchRefreshAtRef.current = now;
+          void loadOverview();
+        } else if (nextJob.status !== "running") {
+          setBatchJobCancelling(false);
+          lastBatchRefreshDoneRef.current = nextJob.done;
+          lastBatchRefreshAtRef.current = now;
+          await loadOverview();
+          if (activePageId && nextJob.processed_pages.includes(activePageId) && !hasUnsavedLineDraft) {
+            const pageRes = await fetch(apiUrl(`/api/pages/${encodeURIComponent(activePageId)}`));
+            if (pageRes.ok && !cancelled) {
+              const refreshed = (await pageRes.json()) as Page;
+              setActivePage(refreshed);
+            }
+          }
+          await loadActiveBatchJob();
+        }
+      } catch {
+        // Ignore transient poll error
+      }
+    }, 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeBatchJob?.job_id, activeBatchJob?.status, activePageId, hasUnsavedLineDraft, loadActiveBatchJob, loadOverview]);
+
+  const handleCancelBatchJob = useCallback(
+    async (jobId: string) => {
+      setBatchJobCancelling(true);
+      try {
+        const res = await fetch(
+          apiUrl(`/api/project/batch-jobs/${encodeURIComponent(jobId)}/cancel`),
+          { method: "POST" }
+        );
+        if (res.ok) {
+          const payload = (await res.json()) as { job: BatchJobState };
+          setActiveBatchJob(payload.job);
+        }
+      } catch (err) {
+        setError(formatUserError(err, lang, "recognize"));
+      }
+    },
+    [lang]
+  );
+
+  const handleResumeBatchJob = useCallback(
+    async (retryFailed = true) => {
+      try {
+        const res = await fetch(apiUrl("/api/project/batch-jobs/resume"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ retry_failed: retryFailed }),
+        });
+        if (res.status === 409) {
+          await loadActiveBatchJob();
+          return;
+        }
+        if (!res.ok) throw await extractApiError(res, lang, "recognize");
+        const payload = (await res.json()) as { job: BatchJobState };
+        lastBatchRefreshDoneRef.current = payload.job.done;
+        lastBatchRefreshAtRef.current = Date.now();
+        setBatchJobCancelling(false);
+        setResumableBatchJob(null);
+        setActiveBatchJob(payload.job);
+      } catch (err) {
+        setError(formatUserError(err, lang, "recognize"));
+      }
+    },
+    [lang, loadActiveBatchJob]
+  );
+
+  const handleDiscardResumableBatch = useCallback(async () => {
+    try {
+      const res = await fetch(apiUrl("/api/project/batch-jobs/resumable"), { method: "DELETE" });
+      if (res.ok) {
+        setResumableBatchJob(null);
+      }
+    } catch {
+      // Ignore discard failure
+    }
+  }, []);
 
   useEffect(() => {
     if (!autoUpdateCheck) return;
@@ -2700,11 +2826,58 @@ export default function App() {
       />
 
       <ActivityBar
-        activity={activity}
+        activity={
+          activity ??
+          (activeBatchJob && activeBatchJob.status === "running"
+            ? {
+                kind: activeBatchJob.steps === "segment_only" ? "segment" : "ocr",
+                label: `${
+                  activeBatchJob.stage === "segment"
+                    ? t.batchStageSegment
+                    : activeBatchJob.stage === "ocr"
+                      ? t.batchStageOcr
+                      : activeBatchJob.stage === "pass1"
+                        ? t.batchStagePass1
+                        : activeBatchJob.stage === "pass2"
+                          ? t.batchStagePass2
+                          : activeBatchJob.stage === "styles"
+                            ? t.batchStageStyles
+                            : t.batchStagePreparing
+                } (${activeBatchJob.done}/${activeBatchJob.total})`,
+                detail: [
+                  activeBatchJob.current_page_id,
+                  activeBatchJob.pages_per_min !== null
+                    ? `${activeBatchJob.pages_per_min} ${t.batchSpeedLabel}`
+                    : null,
+                  activeBatchJob.failed_count > 0
+                    ? `${t.batchFailedPagesLabel}: ${activeBatchJob.failed_count}`
+                    : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · "),
+                current: activeBatchJob.done,
+                total: Math.max(1, activeBatchJob.total),
+                startedAt: activeBatchJob.started_at * 1000,
+                estimatedTotalMs:
+                  activeBatchJob.eta_sec !== null
+                    ? activeBatchJob.elapsed_sec * 1000 + activeBatchJob.eta_sec * 1000
+                    : null,
+                completedUnits: activeBatchJob.done,
+                totalUnits: Math.max(1, activeBatchJob.total),
+                cancellable: true,
+              }
+            : null)
+        }
         lang={lang}
         t={t}
-        stopping={stopping}
-        onCancel={handleCancelActivity}
+        stopping={activity ? stopping : batchJobCancelling}
+        onCancel={
+          activity
+            ? handleCancelActivity
+            : activeBatchJob && activeBatchJob.status === "running"
+              ? () => void handleCancelBatchJob(activeBatchJob.job_id)
+              : undefined
+        }
       />
 
       <div className="studio-body">
@@ -2968,8 +3141,22 @@ export default function App() {
           defaultRestoreScan={restoreScan}
           defaultReviewStrictness={reviewStrictness}
           defaultAutoRouteScripts={autoRouteScripts}
+          activeJob={activeBatchJob}
+          resumableJob={resumableBatchJob}
+          cancelling={batchJobCancelling}
+          onJobStarted={(job) => {
+            lastBatchRefreshDoneRef.current = job.done;
+            lastBatchRefreshAtRef.current = Date.now();
+            setBatchJobCancelling(false);
+            setResumableBatchJob(null);
+            setActiveBatchJob(job);
+          }}
+          onCancelJob={handleCancelBatchJob}
+          onResumeJob={handleResumeBatchJob}
+          onDiscardResumable={handleDiscardResumableBatch}
           onAfterRun={async () => {
             await loadOverview();
+            await loadActiveBatchJob();
             if (activePageId) {
               const refreshed = (await fetch(
                 apiUrl(`/api/pages/${encodeURIComponent(activePageId)}`)

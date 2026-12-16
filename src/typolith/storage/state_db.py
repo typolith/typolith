@@ -580,6 +580,30 @@ class ProjectStateDB:
         except json.JSONDecodeError:
             return None
 
+    def set_meta(self, key: str, value: dict[str, Any]) -> None:
+        """Persist a JSON object in project_meta under ``key``."""
+        self._record_stat(key, value)
+
+    def get_meta(self, key: str) -> dict[str, Any] | None:
+        """Load a JSON object from project_meta by ``key``, or None."""
+        return self._read_stat(key)
+
+    def delete_meta(self, key: str) -> bool:
+        """Delete a key from project_meta, returning True if a row was removed."""
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            cur = conn.execute("DELETE FROM project_meta WHERE key = ?", (key,))
+            deleted = int(cur.rowcount or 0) > 0
+            conn.execute("COMMIT;")
+            return deleted
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
+        finally:
+            conn.close()
+
     def import_legacy_jsonl(self, jsonl_path: Path) -> int:
         jsonl_path = Path(jsonl_path)
         if not jsonl_path.is_file():

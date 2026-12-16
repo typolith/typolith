@@ -437,6 +437,67 @@ export interface BatchProcessResult {
   two_pass?: TwoPassSummary | null;
 }
 
+export interface BatchJobFailedPage {
+  page_id: string;
+  error: string;
+}
+
+export type BatchJobStage =
+  | "preparing"
+  | "segment"
+  | "ocr"
+  | "pass1"
+  | "pass2"
+  | "styles"
+  | "done";
+
+export interface BatchJobState {
+  job_id: string;
+  status: "running" | "completed" | "cancelled" | "failed";
+  stage: BatchJobStage;
+  scope: BatchScope;
+  steps: BatchSteps;
+  total: number;
+  done: number;
+  processed: number;
+  failed_count: number;
+  failed_pages: BatchJobFailedPage[];
+  processed_pages: string[];
+  skipped_verified: string[];
+  skipped_empty: string[];
+  current_page_id: string | null;
+  total_lines: number;
+  styles_updated_lines: number;
+  style_engine: string | null;
+  engine: string;
+  cancel_requested: boolean;
+  resumed_from_job_id: string | null;
+  started_at: number;
+  updated_at: number;
+  elapsed_sec: number;
+  eta_sec: number | null;
+  pages_per_min: number | null;
+  two_pass: TwoPassSummary | null;
+  routing: ScriptRoutingReport | null;
+  stats: ProjectStats | null;
+  error: string | null;
+}
+
+export interface BatchResumableSummary {
+  job_id: string;
+  status: string;
+  scope: BatchScope;
+  steps: BatchSteps;
+  total: number;
+  completed: number;
+  skipped_empty: number;
+  remaining: number;
+  failed_count: number;
+  failed_pages: BatchJobFailedPage[];
+  updated_at: number;
+  params: Record<string, unknown>;
+}
+
 export interface VerifyReport {
   total: number;
   routed: number;

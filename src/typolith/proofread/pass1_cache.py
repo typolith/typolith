@@ -201,24 +201,51 @@ def _load_legacy_records(project: "TypolithProject") -> dict[str, dict[str, Any]
 
 
 def _strip_legacy_page(project: "TypolithProject", page_id: str) -> int:
+    """Migrate any remaining legacy single-file entries to per-page files once and remove legacy file."""
     path = legacy_pass1_cache_path(project)
     if not path.exists():
         return 0
     raw = _read_legacy_raw(project)
     if not raw:
-        return 0
-    prefix = f"{page_id}::"
-    kept = {key: value for key, value in raw.items() if not key.startswith(prefix)}
-    removed = len(raw) - len(kept)
-    if removed <= 0:
-        return 0
-    if kept:
-        _atomic_write_gz(path, {"records": kept})
-    else:
         try:
             path.unlink()
         except OSError:
             pass
+        return 0
+
+    removed = 0
+    by_page: dict[str, dict[str, dict[str, Any]]] = {}
+    for key, rec in raw.items():
+        key_s = str(key)
+        if "::" not in key_s:
+            continue
+        pid, lid = key_s.split("::", 1)
+        if pid == page_id:
+            removed += 1
+            continue
+        if isinstance(rec, MappingABC):
+            comp = _compact_pass1_record(rec)
+            if comp:
+                by_page.setdefault(pid, {})[lid] = comp
+
+    for other_pid, compact in by_page.items():
+        target = pass1_page_cache_path(project, other_pid)
+        if target.exists():
+            continue
+        _atomic_write_gz(
+            target,
+            {
+                "version": _CACHE_VERSION,
+                "page_id": other_pid,
+                "updated_at": _now_iso(),
+                "records": compact,
+            },
+        )
+
+    try:
+        path.unlink()
+    except OSError:
+        pass
     return removed
 
 

@@ -450,6 +450,7 @@ class TypolithProject:
         self.last_routing_report: dict[str, Any] | None = None
         self.last_runtime_info: dict[str, Any] | None = None
         self.last_aux_styled_line_ids: set[str] = set()
+        self.last_aux_styled_line_ids_by_page: dict[str, set[str]] = {}
 
     @classmethod
     def create_project(
@@ -2962,6 +2963,7 @@ class TypolithProject:
             )
             self._persist_pass1_cache(page_id, getattr(engine, "last_pass1_line_records", None))
             self.last_aux_styled_line_ids = set(getattr(engine, "last_aux_styled_line_ids", set()))
+            self.last_aux_styled_line_ids_by_page[page_id] = set(self.last_aux_styled_line_ids)
             engine_label = engine.name
             rt_fn = getattr(engine, "runtime_info", None)
             rt_info = rt_fn() if callable(rt_fn) else {
@@ -3108,6 +3110,10 @@ class TypolithProject:
         use_book_lm: bool = True,
         review_strictness: str | float | None = None,
         recognition_mode: Literal["auto", "fast", "quality"] = "auto",
+        progress_cb: Callable[[dict[str, Any]], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+        continue_on_error: bool = False,
+        on_page_error: Callable[[str, Exception], None] | None = None,
     ) -> dict[str, Any]:
         """Run 2-pass book recognition: Pass 1 fast draft builds full-book prior -> Pass 2 refines only flagged lines."""
         import time
@@ -3149,48 +3155,71 @@ class TypolithProject:
         self._warm_start_book_adapter(engine)
 
         # Pass 1: fast draft (or direct full-line Teacher in quality mode) across all segmented pages
+        self.last_aux_styled_line_ids_by_page = {}
+        cancelled = False
         pass1_pages = 0
         pass1_lines = 0
         pass1_records: dict[str, dict[str, Any]] = {}
         for pid in target_ids:
-            pg = self.get_page(pid)
-            lines = [ln for reg in pg.regions for ln in reg.lines]
-            if not lines:
-                continue
-            pass1_pages += 1
-            pass1_lines += len(lines)
-            xml_mtime_before = self._xml_mtime(pid)
-            snapshot = _line_snapshot(pg)
-            p_restore = eff_restore
-            enh_info = self.page_enhance_info(pid)
-            if enh_info["enhanced"] and p_restore == "neural" and enh_info.get("mode") == "deep":
-                p_restore = "off"
-            kw: dict[str, Any] = {**extra_lm}
-            if p_restore != "off":
-                kw["restore_scan"] = p_restore
-            if supports_fast_draft and recognition_mode != "quality":
-                kw["fast_draft"] = True
-            if supports_recognition_mode and recognition_mode != "auto":
-                kw["recognition_mode"] = recognition_mode
-            if review_strictness is not None and supports_review_strictness:
-                kw["review_strictness"] = review_strictness
-            recognized = engine.recognize_lines(
-                image_path=self.effective_page_image_path(pid),
-                lines=lines,
-                low_conf_threshold=low_conf_threshold,
-                detect_rubric=detect_rubric,
-                rubric_preprocess=rubric_preprocess,
-                normalize_dark=normalize_dark,
-                **kw,
-            )
-            eng_p1_recs = getattr(engine, "last_pass1_line_records", None)
-            if isinstance(eng_p1_recs, dict) and eng_p1_recs:
-                pass1_records.update(eng_p1_recs)
-                self._persist_pass1_cache(pid, eng_p1_recs)
-            by_id = {ln.id: ln for ln in recognized}
-            for reg in pg.regions:
-                reg.lines = [by_id.get(ln.id, ln) for ln in reg.lines]
-            self._commit_ocr_result(pg, xml_mtime_before, snapshot)
+            if cancel_check is not None and cancel_check():
+                cancelled = True
+                break
+            try:
+                pg = self.get_page(pid)
+                lines = [ln for reg in pg.regions for ln in reg.lines]
+                if not lines:
+                    continue
+                pass1_pages += 1
+                pass1_lines += len(lines)
+                xml_mtime_before = self._xml_mtime(pid)
+                snapshot = _line_snapshot(pg)
+                p_restore = eff_restore
+                enh_info = self.page_enhance_info(pid)
+                if enh_info["enhanced"] and p_restore == "neural" and enh_info.get("mode") == "deep":
+                    p_restore = "off"
+                kw: dict[str, Any] = {**extra_lm}
+                if p_restore != "off":
+                    kw["restore_scan"] = p_restore
+                if supports_fast_draft and recognition_mode != "quality":
+                    kw["fast_draft"] = True
+                if supports_recognition_mode and recognition_mode != "auto":
+                    kw["recognition_mode"] = recognition_mode
+                if review_strictness is not None and supports_review_strictness:
+                    kw["review_strictness"] = review_strictness
+                recognized = engine.recognize_lines(
+                    image_path=self.effective_page_image_path(pid),
+                    lines=lines,
+                    low_conf_threshold=low_conf_threshold,
+                    detect_rubric=detect_rubric,
+                    rubric_preprocess=rubric_preprocess,
+                    normalize_dark=normalize_dark,
+                    **kw,
+                )
+                eng_p1_recs = getattr(engine, "last_pass1_line_records", None)
+                if isinstance(eng_p1_recs, dict) and eng_p1_recs:
+                    pass1_records.update(eng_p1_recs)
+                    self._persist_pass1_cache(pid, eng_p1_recs)
+                aux_ids = set(getattr(engine, "last_aux_styled_line_ids", set()) or set())
+                self.last_aux_styled_line_ids_by_page[pid] = aux_ids
+                by_id = {ln.id: ln for ln in recognized}
+                for reg in pg.regions:
+                    reg.lines = [by_id.get(ln.id, ln) for ln in reg.lines]
+                self._commit_ocr_result(pg, xml_mtime_before, snapshot)
+                if progress_cb is not None:
+                    progress_cb(
+                        {
+                            "stage": "pass1",
+                            "page_id": pid,
+                            "lines": len(lines),
+                            "aux_ids": aux_ids,
+                        }
+                    )
+            except Exception as exc:
+                if continue_on_error:
+                    if on_page_error is not None:
+                        on_page_error(pid, exc)
+                    continue
+                raise
 
         # Build whole-book lexicon prior from every page after Pass 1 (verified + confident ok lines)
         full_doc_prior = DocumentLexiconPrior()
@@ -3253,69 +3282,85 @@ class TypolithProject:
         lines_resolved = 0
         still_flagged = 0
 
-        for pid in target_ids:
-            pg = self.get_page(pid)
-            all_lines = [ln for reg in pg.regions for ln in reg.lines]
-            flagged_ids = {ln.id for ln in all_lines if ln.status in ("disagree", "low_conf")}
-            if not flagged_ids:
-                continue
-            pass2_pages_touched += 1
-            pass2_lines_refined += len(flagged_ids)
-            xml_mtime_before = self._xml_mtime(pid)
-            snapshot = _line_snapshot(pg)
-            p_restore = eff_restore
-            enh_info = self.page_enhance_info(pid)
-            if enh_info["enhanced"] and p_restore == "neural" and enh_info.get("mode") == "deep":
-                p_restore = "off"
-            kw = {**pass2_extra_lm}
-            if p_restore != "off":
-                kw["restore_scan"] = p_restore
-            if supports_doc_prior:
-                kw["doc_prior"] = full_doc_prior
-            if supports_fast_draft:
-                kw["fast_draft"] = False
-            if supports_recognition_mode and recognition_mode != "auto":
-                kw["recognition_mode"] = recognition_mode
-            if review_strictness is not None and supports_review_strictness:
-                kw["review_strictness"] = review_strictness
-            if book_m7_context is not None and supports_book_m7:
-                kw["book_m7_context"] = book_m7_context
-            if supports_page_img:
-                with Image.open(self.effective_page_image_path(pid)) as im:
-                    rgb = im.convert("RGB")
-                    rgb.load()
-                kw["page_image"] = rgb
+        if not cancelled:
+            for pid in target_ids:
+                if cancel_check is not None and cancel_check():
+                    cancelled = True
+                    break
+                try:
+                    pg = self.get_page(pid)
+                    all_lines = [ln for reg in pg.regions for ln in reg.lines]
+                    flagged_ids = {ln.id for ln in all_lines if ln.status in ("disagree", "low_conf")}
+                    if not flagged_ids:
+                        continue
+                    pass2_pages_touched += 1
+                    pass2_lines_refined += len(flagged_ids)
+                    xml_mtime_before = self._xml_mtime(pid)
+                    snapshot = _line_snapshot(pg)
+                    p_restore = eff_restore
+                    enh_info = self.page_enhance_info(pid)
+                    if enh_info["enhanced"] and p_restore == "neural" and enh_info.get("mode") == "deep":
+                        p_restore = "off"
+                    kw = {**pass2_extra_lm}
+                    if p_restore != "off":
+                        kw["restore_scan"] = p_restore
+                    if supports_doc_prior:
+                        kw["doc_prior"] = full_doc_prior
+                    if supports_fast_draft:
+                        kw["fast_draft"] = False
+                    if supports_recognition_mode and recognition_mode != "auto":
+                        kw["recognition_mode"] = recognition_mode
+                    if review_strictness is not None and supports_review_strictness:
+                        kw["review_strictness"] = review_strictness
+                    if book_m7_context is not None and supports_book_m7:
+                        kw["book_m7_context"] = book_m7_context
+                    if supports_page_img:
+                        with Image.open(self.effective_page_image_path(pid)) as im:
+                            rgb = im.convert("RGB")
+                            rgb.load()
+                        kw["page_image"] = rgb
 
-            if supports_only_ids:
-                kw["only_line_ids"] = flagged_ids
-                target_input = all_lines
-            else:
-                target_input = [ln for ln in all_lines if ln.id in flagged_ids]
-
-            refined = engine.recognize_lines(
-                image_path=self.effective_page_image_path(pid),
-                lines=target_input,
-                low_conf_threshold=low_conf_threshold,
-                detect_rubric=detect_rubric,
-                rubric_preprocess=rubric_preprocess,
-                normalize_dark=normalize_dark,
-                **kw,
-            )
-            by_id = {ln.id: ln for ln in refined}
-            for reg in pg.regions:
-                new_reg_lines: list[TextLine] = []
-                for old_ln in reg.lines:
-                    if old_ln.id in flagged_ids and old_ln.id in by_id:
-                        upd_ln = by_id[old_ln.id]
-                        if upd_ln.status in ("ok", "verified"):
-                            lines_resolved += 1
-                        else:
-                            still_flagged += 1
-                        new_reg_lines.append(upd_ln)
+                    if supports_only_ids:
+                        kw["only_line_ids"] = flagged_ids
+                        target_input = all_lines
                     else:
-                        new_reg_lines.append(old_ln)
-                reg.lines = new_reg_lines
-            self._commit_ocr_result(pg, xml_mtime_before, snapshot)
+                        target_input = [ln for ln in all_lines if ln.id in flagged_ids]
+
+                    refined = engine.recognize_lines(
+                        image_path=self.effective_page_image_path(pid),
+                        lines=target_input,
+                        low_conf_threshold=low_conf_threshold,
+                        detect_rubric=detect_rubric,
+                        rubric_preprocess=rubric_preprocess,
+                        normalize_dark=normalize_dark,
+                        **kw,
+                    )
+                    aux_ids = set(getattr(engine, "last_aux_styled_line_ids", set()) or set())
+                    if aux_ids:
+                        self.last_aux_styled_line_ids_by_page.setdefault(pid, set()).update(aux_ids)
+                    by_id = {ln.id: ln for ln in refined}
+                    for reg in pg.regions:
+                        new_reg_lines: list[TextLine] = []
+                        for old_ln in reg.lines:
+                            if old_ln.id in flagged_ids and old_ln.id in by_id:
+                                upd_ln = by_id[old_ln.id]
+                                if upd_ln.status in ("ok", "verified"):
+                                    lines_resolved += 1
+                                else:
+                                    still_flagged += 1
+                                new_reg_lines.append(upd_ln)
+                            else:
+                                new_reg_lines.append(old_ln)
+                        reg.lines = new_reg_lines
+                    self._commit_ocr_result(pg, xml_mtime_before, snapshot)
+                    if progress_cb is not None:
+                        progress_cb({"stage": "pass2", "page_id": pid})
+                except Exception as exc:
+                    if continue_on_error:
+                        if on_page_error is not None:
+                            on_page_error(pid, exc)
+                        continue
+                    raise
 
         autoclear = self.autoclear_book_review_spans(page_ids=target_ids)
         lines_resolved += autoclear["lines_autocleared"]
@@ -3331,6 +3376,7 @@ class TypolithProject:
             "still_flagged": still_flagged,
             "review_spans_autocleared": autoclear["review_spans_autocleared"],
             "lines_autocleared": autoclear["lines_autocleared"],
+            "cancelled": bool(cancelled),
             "elapsed_s": round(time.monotonic() - t0, 3),
         }
 
@@ -3616,6 +3662,11 @@ class TypolithProject:
         fast_draft: bool = False,
         review_strictness: str | float | None = None,
         recognition_mode: Literal["auto", "fast", "quality"] = "auto",
+        on_page_done: Callable[[Page, str, set[str]], None] | None = None,
+        on_stage: Callable[[str, str | None], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+        continue_on_error: bool = False,
+        on_page_error: Callable[[str, Exception], None] | None = None,
     ) -> list[tuple[Page, str]]:
         """Run layout segmentation and OCR across pages with 3-stage layout/OCR/save overlap."""
         from concurrent.futures import ThreadPoolExecutor
@@ -3628,7 +3679,10 @@ class TypolithProject:
         from typolith.proofread.book_adapt import load_active_book_lm
 
         if not page_ids:
+            self.last_aux_styled_line_ids_by_page = {}
             return []
+
+        self.last_aux_styled_line_ids_by_page = {}
 
         eff_raise = self.manifest.raise_top_px if raise_top_px is None else raise_top_px
         eff_auto = self.manifest.auto_raise_top if auto_raise_top is None else auto_raise_top
@@ -3727,6 +3781,8 @@ class TypolithProject:
                 )
 
         def _prep_layout(page: Page) -> tuple[Page, Image.Image, list[TextRegion]]:
+            if on_stage is not None:
+                on_stage("segment", page.id)
             img_path = self.effective_page_image_path(page.id)
             with Image.open(img_path) as im:
                 rgb_img = im.convert("RGB")
@@ -3773,10 +3829,13 @@ class TypolithProject:
         def _prepare_recognized_page(
             page: Page, rgb_img: Image.Image, regions: list[TextRegion]
         ) -> tuple[Page, str]:
+            if on_stage is not None:
+                on_stage("ocr", page.id)
             page.regions = regions
             lines = [line for region in page.regions for line in region.lines]
             if not lines:
                 page.status = "segmented"
+                self.last_aux_styled_line_ids_by_page[page.id] = set()
                 base_opt = optical_engine.name if optical_engine is not None else "routed"
                 return page, f"{layout_engine.name}+{base_opt}"
 
@@ -3812,6 +3871,7 @@ class TypolithProject:
                     agg_routing["routed_by_script"][k] = agg_routing["routed_by_script"].get(k, 0) + int(v)
                 for k, v in (r_rep.get("models_used") or {}).items():
                     agg_routing["models_used"][k] = v
+                self.last_aux_styled_line_ids_by_page[page.id] = set()
                 if r_rep.get("enabled") and r_rep.get("models_used"):
                     opt_label = f"routed({','.join(sorted(set(r_rep['models_used'].values())))})"
                 else:
@@ -3847,6 +3907,9 @@ class TypolithProject:
                 self._persist_pass1_cache(
                     page.id, getattr(optical_engine, "last_pass1_line_records", None)
                 )
+                self.last_aux_styled_line_ids_by_page[page.id] = set(
+                    getattr(optical_engine, "last_aux_styled_line_ids", set()) or set()
+                )
                 opt_label = optical_engine.name
 
             by_id = {line.id: line for line in recognized}
@@ -3862,10 +3925,27 @@ class TypolithProject:
 
         results: list[tuple[Page, str]] = []
         self.last_routing_report = None
+
+        def _emit_done(saved_page: Page, saved_label: str) -> None:
+            results.append((saved_page, saved_label))
+            if on_page_done is not None:
+                aux_ids = set(self.last_aux_styled_line_ids_by_page.get(saved_page.id, set()))
+                on_page_done(saved_page, saved_label, aux_ids)
+
         if len(pages) == 1:
-            page, rgb_img, regions = _prep_layout(pages[0])
-            rec_page, label = _prepare_recognized_page(page, rgb_img, regions)
-            results.append(_commit_page(rec_page, label))
+            if cancel_check is not None and cancel_check():
+                return results
+            try:
+                page, rgb_img, regions = _prep_layout(pages[0])
+                rec_page, label = _prepare_recognized_page(page, rgb_img, regions)
+                saved_page, saved_label = _commit_page(rec_page, label)
+                _emit_done(saved_page, saved_label)
+            except Exception as exc:
+                if continue_on_error:
+                    if on_page_error is not None:
+                        on_page_error(pages[0].id, exc)
+                else:
+                    raise
             if agg_routing is not None:
                 self.last_routing_report = agg_routing
             return results
@@ -3913,154 +3993,218 @@ class TypolithProject:
             with ThreadPoolExecutor(max_workers=1) as prep_pool, ThreadPoolExecutor(
                 max_workers=1
             ) as save_pool:
-                next_fut = prep_pool.submit(_prep_layout, pages[0])
-                pending_saves: list[Any] = []
+                next_fut: Any = prep_pool.submit(_prep_layout, pages[0])
+                pending_saves: list[tuple[str, Any]] = []
+
+                def _flush_pending_saves() -> None:
+                    for spid, sfut in pending_saves:
+                        try:
+                            saved_page, saved_label = sfut.result()
+                            _emit_done(saved_page, saved_label)
+                        except Exception as exc:
+                            if continue_on_error:
+                                if on_page_error is not None:
+                                    on_page_error(spid, exc)
+                            else:
+                                raise
+                    pending_saves.clear()
+
                 try:
                     for chunk_start in range(0, len(pages), 4):
+                        if cancel_check is not None and cancel_check():
+                            break
                         chunk_end = min(len(pages), chunk_start + 4)
-                        chunk_slots: list[dict[str, Any]] = []
-                        chunk_pending: list[tuple[int, int, TextLine, Any, tuple[float, float]]] = []
+                        loaded_chunk: list[tuple[Page, Image.Image, list[TextRegion]]] = []
                         for idx in range(chunk_start, chunk_end):
-                            page, rgb_img, regions = next_fut.result()
-                            if idx + 1 < len(pages):
-                                next_fut = prep_pool.submit(_prep_layout, pages[idx + 1])
-                            page.regions = regions
-                            lines = [line for region in page.regions for line in region.lines]
-                            rgb_np = np.asarray(rgb_img, dtype=np.uint8)
-                            eff_rubric_prep = rubric_preprocess
-                            eff_detect_rubric = detect_rubric
-                            if rubric_preprocess == "auto" and not _page_has_cinnabar_candidates(rgb_np):
-                                eff_rubric_prep = "off"
-                                eff_detect_rubric = False
-                            page_restore = eff_restore
-                            enh_info = self.page_enhance_info(page.id)
-                            if enh_info["enhanced"] and page_restore == "neural" and enh_info.get("mode") == "deep":
-                                page_restore = "off"
-
-                            out_lines: list[TextLine | None] = [None] * len(lines)
-                            slot_idx = len(chunk_slots)
-                            chunk_slots.append(
-                                {
-                                    "page": page,
-                                    "lines": lines,
-                                    "out_lines": out_lines,
-                                    "rgb_np": rgb_np,
-                                    "detect_rubric": eff_detect_rubric,
-                                }
-                            )
-                            pending_indices: list[tuple[int, TextLine]] = []
-                            for line_idx, line in enumerate(lines):
-                                if line.status == "verified":
-                                    out_lines[line_idx] = line
+                            if cancel_check is not None and cancel_check():
+                                break
+                            cur_pid = pages[idx].id
+                            try:
+                                item = next_fut.result()
+                                next_fut = (
+                                    prep_pool.submit(_prep_layout, pages[idx + 1])
+                                    if idx + 1 < len(pages)
+                                    else None
+                                )
+                                loaded_chunk.append(item)
+                            except Exception as exc:
+                                next_fut = (
+                                    prep_pool.submit(_prep_layout, pages[idx + 1])
+                                    if idx + 1 < len(pages)
+                                    else None
+                                )
+                                if continue_on_error:
+                                    if on_page_error is not None:
+                                        on_page_error(cur_pid, exc)
                                 else:
-                                    pending_indices.append((line_idx, line))
+                                    raise
 
-                            if pending_indices:
-                                uses_neighbor = (
-                                    hasattr(optical_engine, "_uses_neighbor_aware_crop")
-                                    and optical_engine._uses_neighbor_aware_crop()
-                                )
-                                neighbor_crops = (
-                                    build_neighbor_aware_crops(
-                                        rgb_img,
-                                        lines,
-                                        only_line_ids={ln.id for _, ln in pending_indices},
-                                    )
-                                    if uses_neighbor
-                                    else {}
-                                )
+                        if not loaded_chunk:
+                            if cancel_check is not None and cancel_check():
+                                break
+                            continue
 
-                                def _prep_gpu_line(
-                                    item: tuple[int, TextLine],
-                                    _rgb: Image.Image = rgb_img,
-                                    _nc: dict[str, Image.Image] = neighbor_crops,
-                                    _rubric: Literal["auto", "off", "cinnabar"] = eff_rubric_prep,
-                                    _restore: Literal["off", "auto", "restore", "neural"] = page_restore,
-                                ) -> tuple[int, TextLine, Any, tuple[float, float]]:
-                                    l_idx, ln = item
-                                    crop = _nc.get(ln.id)
-                                    if crop is None:
-                                        crop, _ = dewarp_baseline_crop(_rgb, ln)
+                        if on_stage is not None:
+                            on_stage("ocr", loaded_chunk[0][0].id)
+
+                        try:
+                            chunk_slots: list[dict[str, Any]] = []
+                            chunk_pending: list[tuple[int, int, TextLine, Any, tuple[float, float]]] = []
+                            for page, rgb_img, regions in loaded_chunk:
+                                page.regions = regions
+                                lines = [line for region in page.regions for line in region.lines]
+                                rgb_np = np.asarray(rgb_img, dtype=np.uint8)
+                                eff_rubric_prep = rubric_preprocess
+                                eff_detect_rubric = detect_rubric
+                                if rubric_preprocess == "auto" and not _page_has_cinnabar_candidates(rgb_np):
+                                    eff_rubric_prep = "off"
+                                    eff_detect_rubric = False
+                                page_restore = eff_restore
+                                enh_info = self.page_enhance_info(page.id)
+                                if enh_info["enhanced"] and page_restore == "neural" and enh_info.get("mode") == "deep":
+                                    page_restore = "off"
+
+                                out_lines: list[TextLine | None] = [None] * len(lines)
+                                slot_idx = len(chunk_slots)
+                                chunk_slots.append(
+                                    {
+                                        "page": page,
+                                        "lines": lines,
+                                        "out_lines": out_lines,
+                                        "rgb_np": rgb_np,
+                                        "detect_rubric": eff_detect_rubric,
+                                    }
+                                )
+                                pending_indices: list[tuple[int, TextLine]] = []
+                                for line_idx, line in enumerate(lines):
+                                    if line.status == "verified":
+                                        out_lines[line_idx] = line
                                     else:
-                                        crop.load()
-                                    x_span = _compute_tensor_content_span(
-                                        crop.size[0], crop.size[1], optical_engine.meta
-                                    )
-                                    ten = prepare_onnx_line_tensor(
-                                        crop,
-                                        optical_engine.meta,
-                                        rubric_preprocess=_rubric,
-                                        normalize_dark=normalize_dark,
-                                        restore_scan=_restore,
-                                    )
-                                    return l_idx, ln, ten, x_span
+                                        pending_indices.append((line_idx, line))
 
-                                prep_workers = (
-                                    min(4, max(1, (os.cpu_count() or 2) // 2))
-                                    if (power_mode != "quiet" and len(pending_indices) >= 8)
-                                    else 1
-                                )
-                                if prep_workers > 1:
-                                    prepped_items = list(
-                                        _get_optical_pool(prep_workers).map(
-                                            _prep_gpu_line, pending_indices
+                                if pending_indices:
+                                    uses_neighbor = (
+                                        hasattr(optical_engine, "_uses_neighbor_aware_crop")
+                                        and optical_engine._uses_neighbor_aware_crop()
+                                    )
+                                    neighbor_crops = (
+                                        build_neighbor_aware_crops(
+                                            rgb_img,
+                                            lines,
+                                            only_line_ids={ln.id for _, ln in pending_indices},
                                         )
+                                        if uses_neighbor
+                                        else {}
                                     )
+
+                                    def _prep_gpu_line(
+                                        item: tuple[int, TextLine],
+                                        _rgb: Image.Image = rgb_img,
+                                        _nc: dict[str, Image.Image] = neighbor_crops,
+                                        _rubric: Literal["auto", "off", "cinnabar"] = eff_rubric_prep,
+                                        _restore: Literal["off", "auto", "restore", "neural"] = page_restore,
+                                    ) -> tuple[int, TextLine, Any, tuple[float, float]]:
+                                        l_idx, ln = item
+                                        crop = _nc.get(ln.id)
+                                        if crop is None:
+                                            crop, _ = dewarp_baseline_crop(_rgb, ln)
+                                        else:
+                                            crop.load()
+                                        x_span = _compute_tensor_content_span(
+                                            crop.size[0], crop.size[1], optical_engine.meta
+                                        )
+                                        ten = prepare_onnx_line_tensor(
+                                            crop,
+                                            optical_engine.meta,
+                                            rubric_preprocess=_rubric,
+                                            normalize_dark=normalize_dark,
+                                            restore_scan=_restore,
+                                        )
+                                        return l_idx, ln, ten, x_span
+
+                                    prep_workers = (
+                                        min(4, max(1, (os.cpu_count() or 2) // 2))
+                                        if (power_mode != "quiet" and len(pending_indices) >= 8)
+                                        else 1
+                                    )
+                                    if prep_workers > 1:
+                                        prepped_items = list(
+                                            _get_optical_pool(prep_workers).map(
+                                                _prep_gpu_line, pending_indices
+                                            )
+                                        )
+                                    else:
+                                        prepped_items = [_prep_gpu_line(it) for it in pending_indices]
+                                    for l_idx, ln, ten, x_span in prepped_items:
+                                        chunk_pending.append((slot_idx, l_idx, ln, ten, x_span))
+
+                            if chunk_pending:
+                                batch_size = optical_engine._resolve_batch_size()
+                                logits_list = optical_engine._run_logits_batch(
+                                    [it[3] for it in chunk_pending], batch_size
+                                )
+                                for (slot_idx, line_idx, line, _, x_span), lg in zip(
+                                    chunk_pending, logits_list
+                                ):
+                                    slot = chunk_slots[slot_idx]
+                                    decode_kw: dict[str, Any] = {
+                                        "rgb_np": slot["rgb_np"],
+                                        "low_conf_threshold": low_conf_threshold,
+                                        "detect_rubric": slot["detect_rubric"],
+                                        "content_x_span": x_span,
+                                    }
+                                    if char_lm_override is not None:
+                                        decode_kw["char_lm_override"] = char_lm_override
+                                    if decode_accepts_doc_prior:
+                                        decode_kw["doc_prior"] = shared_doc_prior
+                                    slot["out_lines"][line_idx] = optical_engine._decode_logits_to_line(
+                                        line, lg, **decode_kw
+                                    )
+
+                            _flush_pending_saves()
+
+                            label = f"{layout_engine.name}+{optical_engine.name}"
+                            for slot in chunk_slots:
+                                pg: Page = slot["page"]
+                                self.last_aux_styled_line_ids_by_page[pg.id] = set()
+                                if not slot["lines"]:
+                                    pg.status = "segmented"
                                 else:
-                                    prepped_items = [_prep_gpu_line(it) for it in pending_indices]
-                                for l_idx, ln, ten, x_span in prepped_items:
-                                    chunk_pending.append((slot_idx, l_idx, ln, ten, x_span))
+                                    recognized = [ln for ln in slot["out_lines"] if ln is not None]
+                                    by_id = {ln.id: ln for ln in recognized}
+                                    for region in pg.regions:
+                                        region.lines = [by_id.get(ln.id, ln) for ln in region.lines]
+                                    all_verified = all(
+                                        ln.status == "verified"
+                                        for region in pg.regions
+                                        for ln in region.lines
+                                    )
+                                    pg.status = "verified" if all_verified else "ocr"
+                                pending_saves.append((pg.id, save_pool.submit(_commit_page, pg, label)))
+                        except Exception:
+                            if not continue_on_error:
+                                raise
+                            _flush_pending_saves()
+                            for pg, rgb_img, regions in loaded_chunk:
+                                if cancel_check is not None and cancel_check():
+                                    break
+                                try:
+                                    rec_page, label = _prepare_recognized_page(pg, rgb_img, regions)
+                                    pending_saves.append(
+                                        (rec_page.id, save_pool.submit(_commit_page, rec_page, label))
+                                    )
+                                except Exception as pg_exc:
+                                    if on_page_error is not None:
+                                        on_page_error(pg.id, pg_exc)
 
-                        if chunk_pending:
-                            batch_size = optical_engine._resolve_batch_size()
-                            logits_list = optical_engine._run_logits_batch(
-                                [it[3] for it in chunk_pending], batch_size
-                            )
-                            for (slot_idx, line_idx, line, _, x_span), lg in zip(
-                                chunk_pending, logits_list
-                            ):
-                                slot = chunk_slots[slot_idx]
-                                decode_kw: dict[str, Any] = {
-                                    "rgb_np": slot["rgb_np"],
-                                    "low_conf_threshold": low_conf_threshold,
-                                    "detect_rubric": slot["detect_rubric"],
-                                    "content_x_span": x_span,
-                                }
-                                if char_lm_override is not None:
-                                    decode_kw["char_lm_override"] = char_lm_override
-                                if decode_accepts_doc_prior:
-                                    decode_kw["doc_prior"] = shared_doc_prior
-                                slot["out_lines"][line_idx] = optical_engine._decode_logits_to_line(
-                                    line, lg, **decode_kw
-                                )
-
-                        for sfut in pending_saves:
-                            results.append(sfut.result())
-                        pending_saves.clear()
-
-                        label = f"{layout_engine.name}+{optical_engine.name}"
-                        for slot in chunk_slots:
-                            pg: Page = slot["page"]
-                            if not slot["lines"]:
-                                pg.status = "segmented"
-                            else:
-                                recognized = [ln for ln in slot["out_lines"] if ln is not None]
-                                by_id = {ln.id: ln for ln in recognized}
-                                for region in pg.regions:
-                                    region.lines = [by_id.get(ln.id, ln) for ln in region.lines]
-                                all_verified = all(
-                                    ln.status == "verified"
-                                    for region in pg.regions
-                                    for ln in region.lines
-                                )
-                                pg.status = "verified" if all_verified else "ocr"
-                            pending_saves.append(save_pool.submit(_commit_page, pg, label))
-
-                    for sfut in pending_saves:
-                        results.append(sfut.result())
-                    pending_saves.clear()
+                    _flush_pending_saves()
                 finally:
-                    for sfut in pending_saves:
+                    if next_fut is not None and not next_fut.done():
+                        try:
+                            next_fut.result()
+                        except Exception:
+                            pass
+                    for _spid, sfut in pending_saves:
                         if not sfut.done():
                             try:
                                 sfut.result()
@@ -4072,20 +4216,72 @@ class TypolithProject:
             ) as save_pool:
                 next_fut = prep_pool.submit(_prep_layout, pages[0])
                 prev_save_fut: Any = None
+                prev_save_pid: str | None = None
                 try:
                     for idx in range(len(pages)):
-                        page, rgb_img, regions = next_fut.result()
-                        if idx + 1 < len(pages):
-                            next_fut = prep_pool.submit(_prep_layout, pages[idx + 1])
-                        rec_page, label = _prepare_recognized_page(page, rgb_img, regions)
+                        if cancel_check is not None and cancel_check():
+                            break
+                        cur_pid = pages[idx].id
+                        try:
+                            page, rgb_img, regions = next_fut.result()
+                            next_fut = (
+                                prep_pool.submit(_prep_layout, pages[idx + 1])
+                                if idx + 1 < len(pages)
+                                else None
+                            )
+                        except Exception as exc:
+                            next_fut = (
+                                prep_pool.submit(_prep_layout, pages[idx + 1])
+                                if idx + 1 < len(pages)
+                                else None
+                            )
+                            if continue_on_error:
+                                if on_page_error is not None:
+                                    on_page_error(cur_pid, exc)
+                                continue
+                            raise
+                        if cancel_check is not None and cancel_check():
+                            break
+                        try:
+                            rec_page, label = _prepare_recognized_page(page, rgb_img, regions)
+                        except Exception as exc:
+                            if continue_on_error:
+                                if on_page_error is not None:
+                                    on_page_error(cur_pid, exc)
+                                continue
+                            raise
                         if prev_save_fut is not None:
-                            results.append(prev_save_fut.result())
+                            try:
+                                saved_page, saved_label = prev_save_fut.result()
+                                _emit_done(saved_page, saved_label)
+                            except Exception as exc:
+                                if continue_on_error:
+                                    if on_page_error is not None and prev_save_pid is not None:
+                                        on_page_error(prev_save_pid, exc)
+                                else:
+                                    raise
                             prev_save_fut = None
+                            prev_save_pid = None
                         prev_save_fut = save_pool.submit(_commit_page, rec_page, label)
+                        prev_save_pid = rec_page.id
                     if prev_save_fut is not None:
-                        results.append(prev_save_fut.result())
+                        try:
+                            saved_page, saved_label = prev_save_fut.result()
+                            _emit_done(saved_page, saved_label)
+                        except Exception as exc:
+                            if continue_on_error:
+                                if on_page_error is not None and prev_save_pid is not None:
+                                    on_page_error(prev_save_pid, exc)
+                            else:
+                                raise
                         prev_save_fut = None
+                        prev_save_pid = None
                 finally:
+                    if next_fut is not None and not next_fut.done():
+                        try:
+                            next_fut.result()
+                        except Exception:
+                            pass
                     if prev_save_fut is not None and not prev_save_fut.done():
                         try:
                             prev_save_fut.result()
