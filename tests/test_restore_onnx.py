@@ -12,6 +12,7 @@ from PIL import Image
 
 from typolith.engines.restore_onnx import (
     MODEL_FILENAME,
+    MODEL_FILENAMES,
     clear_restore_session_cache,
     resolve_default_restore_model_path,
     restore_image_neural,
@@ -54,7 +55,7 @@ def test_resolve_default_restore_model_path(tmp_path: Path, monkeypatch: pytest.
 
     monkeypatch.delenv("TYPOLITH_RESTORE_MODEL", raising=False)
     cwd_models = tmp_path / "cwd" / "models"
-    cwd_model = _build_dummy_restore_onnx(cwd_models / MODEL_FILENAME)
+    cwd_model = _build_dummy_restore_onnx(cwd_models / MODEL_FILENAMES[0])
     monkeypatch.chdir(tmp_path / "cwd")
     assert resolve_default_restore_model_path() == cwd_model
 

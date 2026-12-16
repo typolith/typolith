@@ -6,10 +6,11 @@ import importlib.util
 import json
 import math
 import os
+import sys
 import threading
 from collections import Counter, OrderedDict
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 from PIL import Image
@@ -18,7 +19,11 @@ from typolith.engines.geometry import raise_polygon_top
 from typolith.engines.memory_budget import register_session_cache_clearer
 from typolith.engines.optical import (
     PowerMode,
+    _file_sha256_prefix,
     _normalize_device_from_providers,
+    _resolve_coreml_cache_root,
+    _resolve_coreml_compute_units,
+    _resolve_coreml_mode,
     resolve_onnx_threads,
     select_onnx_providers,
 )
@@ -52,13 +57,17 @@ PAGE_FRAME_CHANNEL_IDX = len(REGION_CLASSES) + 1
 _MAX_SESSION_CACHE = 8
 _SESSION_CACHE_LOCK = threading.Lock()
 _SESSION_CACHE: OrderedDict[tuple[Any, ...], tuple[Any, dict[str, Any]]] = OrderedDict()
+_COREML_LAYOUT_CACHE: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
+_COREML_LAYOUT_FAILED: set[tuple[Any, ...]] = set()
 
 
 def clear_layout_session_cache() -> int:
     """Clear cached ONNX Runtime layout sessions and return the count cleared."""
     with _SESSION_CACHE_LOCK:
-        count = len(_SESSION_CACHE)
+        count = len(_SESSION_CACHE) + len(_COREML_LAYOUT_CACHE)
         _SESSION_CACHE.clear()
+        _COREML_LAYOUT_CACHE.clear()
+        _COREML_LAYOUT_FAILED.clear()
         return count
 
 
@@ -1418,6 +1427,98 @@ def vectorize_layout(
     }
 
 
+def _should_use_layout_coreml(
+    req_device: str,
+    power_mode: PowerMode,
+    avail_providers: Sequence[str],
+    selected_providers: Sequence[str],
+) -> bool:
+    """Return True when static CoreML MLProgram should accelerate Typolith-Layout on macOS."""
+    if sys.platform != "darwin" or req_device == "cpu" or power_mode == "quiet":
+        return False
+    if "CoreMLExecutionProvider" not in avail_providers:
+        return False
+    if any(p in selected_providers for p in ("CUDAExecutionProvider", "DmlExecutionProvider")):
+        return False
+    if _resolve_coreml_mode() == "off":
+        return False
+    raw_override = os.environ.get("TYPOLITH_LAYOUT_COREML", "").strip().lower()
+    if raw_override in {"0", "false", "off", "no"}:
+        return False
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        return raw_override in {"1", "true", "on", "yes"} or _resolve_coreml_mode() == "on"
+    return True
+
+
+def _decompose_hardswish_for_coreml(model: Any) -> Any:
+    """Replace ``HardSwish(x)`` with ``x * clip(x + 3, 0, 6) / 6`` for single-partition CoreML."""
+    if not any(node.op_type == "HardSwish" for node in model.graph.node):
+        return model
+    from onnx import helper, numpy_helper
+
+    existing = {init.name for init in model.graph.initializer} | {
+        inp.name for inp in model.graph.input
+    }
+    suffix = 0
+    while (
+        f"_layout_hs_c3_{suffix}" in existing
+        or f"_layout_hs_c0_{suffix}" in existing
+        or f"_layout_hs_c6_{suffix}" in existing
+    ):
+        suffix += 1
+    c3 = f"_layout_hs_c3_{suffix}"
+    c0 = f"_layout_hs_c0_{suffix}"
+    c6 = f"_layout_hs_c6_{suffix}"
+    model.graph.initializer.extend(
+        [
+            numpy_helper.from_array(np.array(3.0, dtype=np.float32), name=c3),
+            numpy_helper.from_array(np.array(0.0, dtype=np.float32), name=c0),
+            numpy_helper.from_array(np.array(6.0, dtype=np.float32), name=c6),
+        ]
+    )
+    new_nodes = []
+    for idx, node in enumerate(model.graph.node):
+        if node.op_type == "HardSwish":
+            x_name = node.input[0]
+            y_name = node.output[0]
+            add_out = f"_layout_hs_add_{suffix}_{idx}"
+            clip_out = f"_layout_hs_clip_{suffix}_{idx}"
+            div_out = f"_layout_hs_div_{suffix}_{idx}"
+            new_nodes.append(helper.make_node("Add", [x_name, c3], [add_out]))
+            new_nodes.append(helper.make_node("Clip", [add_out, c0, c6], [clip_out]))
+            new_nodes.append(helper.make_node("Div", [clip_out, c6], [div_out]))
+            new_nodes.append(helper.make_node("Mul", [x_name, div_out], [y_name]))
+        else:
+            new_nodes.append(node)
+    del model.graph.node[:]
+    model.graph.node.extend(new_nodes)
+    return model
+
+
+def _build_static_layout_coreml_model(
+    model_path: Path,
+    inp_h: int,
+    inp_w: int,
+    out_path: Path,
+) -> Path:
+    """Specialize a layout ONNX graph to static ``(1, 3, inp_h, inp_w)`` with decomposed HardSwish."""
+    import onnx
+    from onnx import shape_inference
+
+    model = onnx.load(str(model_path), load_external_data=True)
+    in_dims = model.graph.input[0].type.tensor_type.shape.dim
+    for i, dim_val in enumerate((1, 3, int(inp_h), int(inp_w))):
+        if i < len(in_dims):
+            in_dims[i].ClearField("dim_param")
+            in_dims[i].dim_value = dim_val
+    model = _decompose_hardswish_for_coreml(model)
+    del model.graph.value_info[:]
+    model = shape_inference.infer_shapes(model)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    onnx.save_model(model, str(out_path), save_as_external_data=False)
+    return out_path
+
+
 class OnnxLayoutEngine:
     """Fast local ONNX neural page layout segmenter (Typolith-Layout)."""
 
@@ -1507,6 +1608,88 @@ class OnnxLayoutEngine:
         self.input_multiple = int(self.meta.get("input_multiple", INPUT_MULTIPLE))
         self.out_stride = int(self.meta.get("out_stride", OUT_STRIDE))
         self.geom_scale_px = float(self.meta.get("geom_scale_px", GEOM_SCALE_PX))
+        self._model_sha16: str | None = None
+        self._coreml_lock = threading.Lock()
+        self._coreml_enabled = _should_use_layout_coreml(
+            self.requested_device,
+            self.power_mode,
+            ort.get_available_providers(),
+            self.providers,
+        )
+
+    def _coreml_cache_key(self, inp_h: int, inp_w: int) -> tuple[Any, ...]:
+        st = self.model_path.stat()
+        return (
+            str(self.model_path),
+            st.st_mtime_ns,
+            st.st_size,
+            int(inp_h),
+            int(inp_w),
+            _resolve_coreml_compute_units(),
+        )
+
+    def _get_coreml_session(self, inp_h: int, inp_w: int) -> Any:
+        import onnxruntime as ort
+
+        key = self._coreml_cache_key(inp_h, inp_w)
+        with _SESSION_CACHE_LOCK:
+            if key in _COREML_LAYOUT_FAILED:
+                raise RuntimeError("CoreML layout session previously failed for this shape")
+            cached = _COREML_LAYOUT_CACHE.get(key)
+            if cached is not None:
+                _COREML_LAYOUT_CACHE.move_to_end(key)
+                return cached
+
+        with self._coreml_lock:
+            with _SESSION_CACHE_LOCK:
+                if key in _COREML_LAYOUT_FAILED:
+                    raise RuntimeError("CoreML layout session previously failed for this shape")
+                cached = _COREML_LAYOUT_CACHE.get(key)
+                if cached is not None:
+                    _COREML_LAYOUT_CACHE.move_to_end(key)
+                    return cached
+
+            if self._model_sha16 is None:
+                self._model_sha16 = _file_sha256_prefix(self.model_path)
+
+            cache_dir = _resolve_coreml_cache_root() / f"layout_{self._model_sha16}_{int(inp_h)}x{int(inp_w)}"
+            static_onnx = cache_dir / "static.onnx"
+            ml_cache_dir = cache_dir / "mlmodelc"
+            ml_cache_dir.mkdir(parents=True, exist_ok=True)
+            if not static_onnx.is_file():
+                _build_static_layout_coreml_model(
+                    self.model_path,
+                    inp_h=int(inp_h),
+                    inp_w=int(inp_w),
+                    out_path=static_onnx,
+                )
+
+            so = ort.SessionOptions()
+            so.intra_op_num_threads = 1
+            so.inter_op_num_threads = 1
+            so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            coreml_opts = {
+                "ModelFormat": "MLProgram",
+                "MLComputeUnits": _resolve_coreml_compute_units(),
+                "RequireStaticInputShapes": "1",
+                "ModelCacheDirectory": str(ml_cache_dir),
+            }
+            try:
+                cm_sess = ort.InferenceSession(
+                    str(static_onnx),
+                    sess_options=so,
+                    providers=[("CoreMLExecutionProvider", coreml_opts), "CPUExecutionProvider"],
+                )
+            except Exception:
+                with _SESSION_CACHE_LOCK:
+                    _COREML_LAYOUT_FAILED.add(key)
+                raise
+
+            with _SESSION_CACHE_LOCK:
+                _COREML_LAYOUT_CACHE[key] = cm_sess
+                while len(_COREML_LAYOUT_CACHE) > _MAX_SESSION_CACHE:
+                    _COREML_LAYOUT_CACHE.popitem(last=False)
+                return cm_sess
 
     def runtime_info(self) -> dict[str, Any]:
         """Return resolved backend, model metadata, and actual execution providers."""
@@ -1522,6 +1705,7 @@ class OnnxLayoutEngine:
             "requested_device": self.requested_device,
             "device": _normalize_device_from_providers(active_providers),
             "providers": active_providers,
+            "coreml_enabled": bool(self._coreml_enabled),
         }
 
     @classmethod
@@ -1556,7 +1740,23 @@ class OnnxLayoutEngine:
                     multiple=self.input_multiple,
                 )
 
-        raw_outputs = self.session.run(self.output_names, {self.input_name: tensor})
+        raw_outputs: list[Any] | None = None
+        if self._coreml_enabled and tensor.ndim == 4:
+            inp_h = int(tensor.shape[2])
+            inp_w = int(tensor.shape[3])
+            try:
+                cm_sess = self._get_coreml_session(inp_h, inp_w)
+                raw_outputs = cm_sess.run(self.output_names, {self.input_name: tensor})
+            except Exception:
+                self._coreml_enabled = False
+                try:
+                    with _SESSION_CACHE_LOCK:
+                        _COREML_LAYOUT_FAILED.add(self._coreml_cache_key(inp_h, inp_w))
+                except OSError:
+                    pass
+                raw_outputs = None
+        if raw_outputs is None:
+            raw_outputs = self.session.run(self.output_names, {self.input_name: tensor})
         line_logits = np.asarray(raw_outputs[0][0], dtype=np.float32)
         geom_pred = np.asarray(raw_outputs[1][0], dtype=np.float32)
         region_logits = np.asarray(raw_outputs[2][0], dtype=np.float32)

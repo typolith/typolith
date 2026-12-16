@@ -142,6 +142,12 @@ npm install
 npm run build   # or npm run dev
 ```
 
+## Feedback & Roadmap Survey
+
+Which historical scripts, dictionary workflows, or export formats should we prioritize next? Share your needs in our anonymous 1-minute survey (English or Russian, no sign-in required):
+
+- **[Typolith — What models & features do you need next?](https://docs.google.com/forms/d/e/1FAIpQLScQcbkhze5g8xUQNgXdwWcpM87LTwf3IOR1eKLTjVrGS1gmsg/viewform)**
+
 ## Documentation
 
 - [Architecture & Data Formats](docs/ARCHITECTURE.md) — on-disk project structure, `PAGE XML 2019-07-15` mapping, engine contracts, and exporters

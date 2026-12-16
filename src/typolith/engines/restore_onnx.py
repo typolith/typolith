@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import sys
 import threading
 from collections import OrderedDict
 from pathlib import Path
@@ -12,7 +13,15 @@ from typing import Any, Literal, Sequence
 import numpy as np
 from PIL import Image
 
-from typolith.engines.optical import PowerMode, resolve_onnx_threads, select_onnx_providers
+from typolith.engines.optical import (
+    PowerMode,
+    _file_sha256_prefix,
+    _resolve_coreml_cache_root,
+    _resolve_coreml_compute_units,
+    _resolve_coreml_mode,
+    resolve_onnx_threads,
+    select_onnx_providers,
+)
 from typolith.engines.quantize import (
     build_ort_provider_specs,
     configure_ort_session_options,
@@ -35,12 +44,16 @@ RestorePowerMode = Literal["auto", "quiet", "normal", "max"]
 _MAX_CACHED_SESSIONS = 4
 _SESSION_CACHE_LOCK = threading.Lock()
 _SESSION_CACHE: OrderedDict[tuple[str, int, int, PowerMode, str], Any] = OrderedDict()
+_COREML_RESTORE_CACHE: OrderedDict[tuple[str, int, int, int, str], tuple[Any, str, str]] = OrderedDict()
+_COREML_RESTORE_FAILED: set[tuple[str, int, int, int, str]] = set()
 
 
 def clear_restore_session_cache() -> None:
     """Clear cached ONNX Runtime restoration sessions."""
     with _SESSION_CACHE_LOCK:
         _SESSION_CACHE.clear()
+        _COREML_RESTORE_CACHE.clear()
+        _COREML_RESTORE_FAILED.clear()
 
 
 def resolve_default_restore_model_path(model_path: Path | str | None = None) -> Path | None:
@@ -57,8 +70,8 @@ def resolve_default_restore_model_path(model_path: Path | str | None = None) -> 
     models_dir = Path(__file__).resolve().parents[3] / "models"
     cwd_models_dir = Path.cwd() / "models"
     bundled_models_dir = Path(__file__).resolve().parent.parent / "assets" / "models"
-    for base_dir in (cwd_models_dir, models_dir, bundled_models_dir):
-        for fname in MODEL_FILENAMES:
+    for fname in MODEL_FILENAMES:
+        for base_dir in (cwd_models_dir, models_dir, bundled_models_dir):
             cand = base_dir / fname
             if cand.is_file():
                 return cand
@@ -110,6 +123,136 @@ def _get_restore_session(
         while len(_SESSION_CACHE) > _MAX_CACHED_SESSIONS:
             _SESSION_CACHE.popitem(last=False)
     return session
+
+
+def _should_use_restore_coreml(
+    req_device: str,
+    effective_mode: PowerMode,
+    avail_providers: Sequence[str],
+) -> bool:
+    """Return True when static CoreML MLProgram should accelerate Typolith-Restore on Apple Silicon."""
+    if sys.platform != "darwin" or req_device == "cpu" or effective_mode == "quiet":
+        return False
+    if "CoreMLExecutionProvider" not in avail_providers:
+        return False
+    selected = select_onnx_providers(avail_providers, device=req_device)
+    if any(p in selected for p in ("CUDAExecutionProvider", "DmlExecutionProvider")):
+        return False
+    if _resolve_coreml_mode() == "off":
+        return False
+    raw_override = os.environ.get("TYPOLITH_RESTORE_COREML", "").strip().lower()
+    if raw_override in {"0", "false", "off", "no"}:
+        return False
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        return raw_override in {"1", "true", "on", "yes"} or _resolve_coreml_mode() == "on"
+    return True
+
+
+def _build_static_restore_coreml_model(model_path: Path, tile_px: int, out_path: Path) -> Path:
+    """Specialize a restore ONNX graph to a fixed ``(1, 3, tile_px, tile_px)`` input shape."""
+    import onnx
+    from onnx import shape_inference
+
+    model = onnx.load(str(model_path), load_external_data=True)
+    in_dims = model.graph.input[0].type.tensor_type.shape.dim
+    target_shape = (1, 3, int(tile_px), int(tile_px))
+    for i, dim_val in enumerate(target_shape):
+        if i < len(in_dims):
+            in_dims[i].ClearField("dim_param")
+            in_dims[i].dim_value = dim_val
+    if model.graph.output:
+        out_dims = model.graph.output[0].type.tensor_type.shape.dim
+        if len(out_dims) == 4:
+            for i, dim_val in enumerate(target_shape):
+                out_dims[i].ClearField("dim_param")
+                out_dims[i].dim_value = dim_val
+    del model.graph.value_info[:]
+    model = shape_inference.infer_shapes(model)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    onnx.save_model(model, str(out_path), save_as_external_data=False)
+    return out_path
+
+
+def _get_restore_coreml_session(model_path: Path, tile_px: int) -> tuple[Any, str, str] | None:
+    """Return a cached static-shape CoreML restoration session or ``None`` if unavailable."""
+    resolved_path = model_path.resolve()
+    resolved = str(resolved_path)
+    st = resolved_path.stat()
+    compute_units = _resolve_coreml_compute_units()
+    cache_key = (resolved, st.st_mtime_ns, st.st_size, int(tile_px), compute_units)
+    with _SESSION_CACHE_LOCK:
+        if cache_key in _COREML_RESTORE_FAILED:
+            return None
+        cached = _COREML_RESTORE_CACHE.get(cache_key)
+        if cached is not None:
+            _COREML_RESTORE_CACHE.move_to_end(cache_key)
+            return cached
+
+    try:
+        import onnxruntime as ort
+
+        sha16 = _file_sha256_prefix(resolved_path)
+        cache_dir = _resolve_coreml_cache_root() / f"restore_{sha16}_t{int(tile_px)}"
+        static_onnx = cache_dir / "static.onnx"
+        ml_cache_dir = cache_dir / "mlmodelc"
+        ml_cache_dir.mkdir(parents=True, exist_ok=True)
+        if not static_onnx.is_file():
+            _build_static_restore_coreml_model(resolved_path, int(tile_px), static_onnx)
+
+        so = ort.SessionOptions()
+        so.intra_op_num_threads = 1
+        so.inter_op_num_threads = 1
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        coreml_opts = {
+            "ModelFormat": "MLProgram",
+            "MLComputeUnits": compute_units,
+            "RequireStaticInputShapes": "1",
+            "ModelCacheDirectory": str(ml_cache_dir),
+        }
+        sess = ort.InferenceSession(
+            str(static_onnx),
+            sess_options=so,
+            providers=[("CoreMLExecutionProvider", coreml_opts), "CPUExecutionProvider"],
+        )
+        entry = (sess, sess.get_inputs()[0].name, sess.get_outputs()[0].name)
+    except Exception:
+        with _SESSION_CACHE_LOCK:
+            _COREML_RESTORE_FAILED.add(cache_key)
+        return None
+
+    with _SESSION_CACHE_LOCK:
+        if cache_key in _COREML_RESTORE_FAILED:
+            return None
+        existing = _COREML_RESTORE_CACHE.get(cache_key)
+        if existing is not None:
+            _COREML_RESTORE_CACHE.move_to_end(cache_key)
+            return existing
+        _COREML_RESTORE_CACHE[cache_key] = entry
+        while len(_COREML_RESTORE_CACHE) > _MAX_CACHED_SESSIONS:
+            _COREML_RESTORE_CACHE.popitem(last=False)
+        return entry
+
+
+def _run_static_coreml_tile(
+    patch_f32: np.ndarray,
+    session: Any,
+    input_name: str,
+    output_name: str,
+    tile_px: int,
+) -> np.ndarray:
+    """Run static ``(1, 3, tile_px, tile_px)`` CoreML inference on an HxWx3 float32 tile."""
+    h, w = patch_f32.shape[:2]
+    pad_h = max(0, int(tile_px) - h)
+    pad_w = max(0, int(tile_px) - w)
+    if pad_h > 0 or pad_w > 0:
+        padded = np.pad(patch_f32, ((0, pad_h), (0, pad_w), (0, 0)), mode="edge")
+    else:
+        padded = patch_f32[:tile_px, :tile_px]
+    tensor = np.transpose(padded, (2, 0, 1))[np.newaxis, :, :, :].astype(np.float32, copy=False)
+    raw_out = session.run([output_name], {input_name: tensor})[0]
+    out_chw = np.asarray(raw_out[0], dtype=np.float32)
+    out_hwc = np.transpose(out_chw, (1, 2, 0))[:h, :w, :]
+    return np.clip(out_hwc, 0.0, 1.0)
 
 
 def _resolve_restore_batch_size(providers: Sequence[str], effective_mode: PowerMode) -> int:
@@ -287,50 +430,139 @@ def restore_image_neural(
     tile_px = max(INPUT_MULTIPLE * 2, ((int(tile_size) + INPUT_MULTIPLE - 1) // INPUT_MULTIPLE) * INPUT_MULTIPLE)
     ov_px = max(0, min(int(overlap), tile_px // 2 - 1))
 
-    session = _get_restore_session(resolved, power_mode=power_mode, device=device)
-    input_name = session.get_inputs()[0].name
-    output_name = session.get_outputs()[0].name
+    req_device = resolve_requested_device(device)
+    cm_bundle: tuple[Any, str, str] | None = None
+    try:
+        import onnxruntime as ort
+
+        avail_providers = list(ort.get_available_providers())
+    except Exception:
+        avail_providers = []
+    if _should_use_restore_coreml(req_device, eff_mode, avail_providers):
+        cm_bundle = _get_restore_coreml_session(resolved, tile_px)
+
+    cpu_state: dict[str, Any] = {}
+
+    def _get_cpu_bundle() -> tuple[Any, str, str, int]:
+        if "sess" not in cpu_state:
+            sess = _get_restore_session(resolved, power_mode=power_mode, device=device)
+            try:
+                sess_providers = list(sess.get_providers())
+            except Exception:
+                sess_providers = []
+            cpu_state["sess"] = sess
+            cpu_state["in"] = sess.get_inputs()[0].name
+            cpu_state["out"] = sess.get_outputs()[0].name
+            cpu_state["bs"] = _resolve_restore_batch_size(sess_providers, eff_mode)
+        return cpu_state["sess"], cpu_state["in"], cpu_state["out"], cpu_state["bs"]
+
+    def _mark_coreml_failed() -> None:
+        nonlocal cm_bundle
+        cm_bundle = None
+        try:
+            res_p = resolved.resolve()
+            st = res_p.stat()
+            fkey = (str(res_p), st.st_mtime_ns, st.st_size, int(tile_px), _resolve_coreml_compute_units())
+            with _SESSION_CACHE_LOCK:
+                _COREML_RESTORE_FAILED.add(fkey)
+        except OSError:
+            pass
+
+    def _run_patches(patches_f32: list[np.ndarray]) -> list[np.ndarray]:
+        nonlocal cm_bundle
+        if cm_bundle is not None:
+            cm_sess, cm_in, cm_out = cm_bundle
+            try:
+                return [
+                    _run_static_coreml_tile(p, cm_sess, cm_in, cm_out, tile_px)
+                    for p in patches_f32
+                ]
+            except Exception:
+                _mark_coreml_failed()
+        sess, in_name, out_name, bs = _get_cpu_bundle()
+        return _run_padded_patches_batch(
+            patches_f32,
+            sess,
+            in_name,
+            out_name,
+            batch_size=bs,
+        )
 
     orig_mode = image.mode
     rgb_img = image if orig_mode == "RGB" else image.convert("RGB")
-    src_f32 = np.asarray(rgb_img, dtype=np.float32) / 255.0
-    h, w = src_f32.shape[:2]
+    src_u8 = np.asarray(rgb_img, dtype=np.uint8)
+    h, w = src_u8.shape[:2]
 
     if w <= tile_px and h <= tile_px:
-        out_f32 = _run_padded_patch(src_f32, session, input_name, output_name)
+        patch_f32 = src_u8.astype(np.float32) * (1.0 / 255.0)
+        out_f32: np.ndarray | None = None
+        if cm_bundle is not None:
+            cm_sess, cm_in, cm_out = cm_bundle
+            try:
+                out_f32 = _run_static_coreml_tile(patch_f32, cm_sess, cm_in, cm_out, tile_px)
+            except Exception:
+                _mark_coreml_failed()
+        if out_f32 is None:
+            sess, in_name, out_name, _ = _get_cpu_bundle()
+            out_f32 = _run_padded_patch(patch_f32, sess, in_name, out_name)
+        out_u8 = np.clip(np.rint(out_f32 * 255.0), 0, 255).astype(np.uint8)
     else:
         ys = _compute_tile_intervals(h, tile_px, ov_px)
         xs = _compute_tile_intervals(w, tile_px, ov_px)
-        tiles: list[tuple[int, int, int, int, np.ndarray]] = []
-        patches: list[np.ndarray] = []
-        for y0, y1 in ys:
+        wx_list = [_feather_weights_1d(x0, x1, w, ov_px)[None, :] for x0, x1 in xs]
+        out_u8 = np.empty((h, w, 3), dtype=np.uint8)
+        carry_y0 = 0
+        carry_y1 = 0
+        carry_acc: np.ndarray | None = None
+        carry_w: np.ndarray | None = None
+
+        for row_idx, (y0, y1) in enumerate(ys):
             wy = _feather_weights_1d(y0, y1, h, ov_px)[:, None]
-            for x0, x1 in xs:
-                wx = _feather_weights_1d(x0, x1, w, ov_px)[None, :]
-                tiles.append((y0, y1, x0, x1, (wy * wx)[:, :, None]))
-                patches.append(src_f32[y0:y1, x0:x1])
+            row_patches = [
+                src_u8[y0:y1, x0:x1].astype(np.float32) * (1.0 / 255.0)
+                for x0, x1 in xs
+            ]
+            row_outs = _run_patches(row_patches)
 
-        try:
-            sess_providers = list(session.get_providers())
-        except Exception:
-            sess_providers = []
-        batch_size = _resolve_restore_batch_size(sess_providers, eff_mode)
-        tile_outs = _run_padded_patches_batch(
-            patches,
-            session,
-            input_name,
-            output_name,
-            batch_size=batch_size,
-        )
+            strip_h = y1 - y0
+            strip_acc = np.zeros((strip_h, w, 3), dtype=np.float32)
+            strip_w = np.zeros((strip_h, w, 1), dtype=np.float32)
+            if carry_acc is not None and carry_w is not None and carry_y1 > y0:
+                ov_len = carry_y1 - y0
+                c_off = y0 - carry_y0
+                strip_acc[:ov_len] += carry_acc[c_off : c_off + ov_len]
+                strip_w[:ov_len] += carry_w[c_off : c_off + ov_len]
 
-        acc = np.zeros((h, w, 3), dtype=np.float32)
-        weight_sum = np.zeros((h, w, 1), dtype=np.float32)
-        for (y0, y1, x0, x1, tile_w), tile_out in zip(tiles, tile_outs):
-            acc[y0:y1, x0:x1] += tile_out * tile_w
-            weight_sum[y0:y1, x0:x1] += tile_w
-        out_f32 = np.clip(acc / np.maximum(weight_sum, 1e-6), 0.0, 1.0)
+            for (x0, x1), wx, tile_out in zip(xs, wx_list, row_outs):
+                tile_w = (wy * wx)[:, :, None]
+                strip_acc[:, x0:x1] += tile_out * tile_w
+                strip_w[:, x0:x1] += tile_w
 
-    out_u8 = np.clip(np.rint(out_f32 * 255.0), 0, 255).astype(np.uint8)
+            finalize_end = y1 if row_idx + 1 >= len(ys) else ys[row_idx + 1][0]
+            fin_len = max(0, finalize_end - y0)
+            if fin_len > 0:
+                norm_strip = np.clip(
+                    strip_acc[:fin_len] / np.maximum(strip_w[:fin_len], 1e-6),
+                    0.0,
+                    1.0,
+                )
+                out_u8[y0:finalize_end] = np.clip(
+                    np.rint(norm_strip * 255.0),
+                    0,
+                    255,
+                ).astype(np.uint8)
+
+            if finalize_end < y1:
+                carry_y0 = finalize_end
+                carry_y1 = y1
+                carry_acc = strip_acc[fin_len:].copy()
+                carry_w = strip_w[fin_len:].copy()
+            else:
+                carry_y0 = 0
+                carry_y1 = 0
+                carry_acc = None
+                carry_w = None
+
     out_img: Image.Image = Image.fromarray(out_u8, mode="RGB")
     if orig_mode == "L":
         out_img = out_img.convert("L")

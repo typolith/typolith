@@ -20,7 +20,7 @@ import unicodedata
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -155,7 +155,7 @@ class OnnxModelMeta(BaseModel):
 
 
 _COREML_UNFRIENDLY_OPS = frozenset(
-    {"Attention", "MultiHeadAttention", "Softmax", "LogSoftmax", "LSTM", "GRU"}
+    {"Attention", "MultiHeadAttention", "LSTM", "GRU"}
 )
 _GPU_DEFAULT_BATCH_SIZE = 8
 _CUDA_DEFAULT_BATCH_SIZE = 24
@@ -163,7 +163,7 @@ _MAX_BATCH_SIZE = 64
 
 
 def _onnx_has_coreml_unfriendly_ops(model_path: Path) -> bool:
-    """Return True when the graph has Attention/Softmax/LSTM/GRU ops that fall back to CPU on CoreML."""
+    """Return True when the graph has Attention/LSTM/GRU ops that fall back to CPU on CoreML."""
     try:
         import onnx
 
@@ -215,6 +215,24 @@ def _resolve_coreml_mode() -> Literal["auto", "on", "off"]:
     if raw in {"1", "true", "on", "yes"}:
         return "on"
     return "auto"
+
+
+_COREML_COMPUTE_UNIT_ALIASES: dict[str, str] = {
+    "all": "ALL",
+    "cpuandgpu": "CPUAndGPU",
+    "cpuandneuralengine": "CPUAndNeuralEngine",
+    "cpuonly": "CPUOnly",
+}
+
+
+def _resolve_coreml_compute_units() -> str:
+    """Resolve CoreML compute units from ``TYPOLITH_COREML_COMPUTE_UNITS`` (default ``CPUAndGPU``)."""
+    raw = os.environ.get("TYPOLITH_COREML_COMPUTE_UNITS", "").strip()
+    if raw:
+        canonical = _COREML_COMPUTE_UNIT_ALIASES.get(raw.lower())
+        if canonical is not None:
+            return canonical
+    return "CPUAndGPU"
 
 
 def _resolve_precision_mode() -> Literal["auto", "fp32", "int8"]:
@@ -365,6 +383,100 @@ def _select_auto_cpu_precision(
     except OSError:
         pass
     return decision
+
+
+def _select_auto_coreml_backend(
+    model_path: Path,
+    meta: OnnxModelMeta,
+    *,
+    cpu_session: Any,
+    active_precision: Literal["fp32", "int8"],
+    eff_intra_threads: int,
+    buckets: tuple[int, ...],
+    get_coreml_session_fn: Callable[[int], tuple[Any, int, str, str]],
+) -> bool:
+    """Pick CoreML only when a cached micro-benchmark beats CPU by >= 10%, else keep CPU."""
+    if not buckets:
+        return False
+    bench_env = os.environ.get("TYPOLITH_COREML_BENCH", "").strip().lower()
+    if bench_env in {"0", "false", "off", "no"} or (
+        "PYTEST_CURRENT_TEST" in os.environ and bench_env not in {"1", "true", "on", "yes"}
+    ):
+        return active_precision != "int8"
+
+    try:
+        import onnxruntime as ort
+
+        st = model_path.stat()
+        compute_units = _resolve_coreml_compute_units()
+        cache_key = (
+            f"{sys.platform}|{platform.machine().lower()}|{ort.__version__}|"
+            f"{compute_units}|{model_path.name}|{st.st_size}|{active_precision}|{int(eff_intra_threads)}"
+        )
+    except Exception:
+        return False
+
+    cache_override = os.environ.get("TYPOLITH_COREML_BENCH_CACHE", "").strip()
+    cache_path = (
+        Path(cache_override)
+        if cache_override
+        else (Path.home() / ".cache" / "typolith" / "coreml_bench_v1.json")
+    )
+    cached_data: dict[str, str] = {}
+    if cache_path.is_file():
+        try:
+            loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cached_data = {str(k): str(v) for k, v in loaded.items()}
+        except (OSError, json.JSONDecodeError):
+            cached_data = {}
+    cached_choice = cached_data.get(cache_key)
+    if cached_choice == "coreml":
+        return True
+    if cached_choice == "cpu":
+        return False
+
+    bw = min(buckets, key=lambda b: abs(int(b) - 512))
+    ch = int(meta.channels)
+    ih = int(meta.input_height)
+    dummy = (
+        np.zeros((1, ch, ih, bw), dtype=np.float32)
+        if meta.input_layout == "NCHW"
+        else np.zeros((1, ih, bw, ch), dtype=np.float32)
+    )
+
+    try:
+        cpu_in = cpu_session.get_inputs()[0].name
+        cpu_out = cpu_session.get_outputs()[0].name
+        cpu_session.run([cpu_out], {cpu_in: dummy})
+        t0 = time.perf_counter()
+        for _ in range(5):
+            cpu_session.run([cpu_out], {cpu_in: dummy})
+        cpu_ms = (time.perf_counter() - t0) * 1000.0 / 5.0
+
+        cm_sess, _, cm_in, cm_out = get_coreml_session_fn(bw)
+        cm_sess.run([cm_out], {cm_in: dummy})
+        t1 = time.perf_counter()
+        for _ in range(5):
+            cm_sess.run([cm_out], {cm_in: dummy})
+        cm_ms = (time.perf_counter() - t1) * 1000.0 / 5.0
+
+        decision = "coreml" if cm_ms < cpu_ms * 0.90 else "cpu"
+    except Exception:
+        return False
+
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cached_data[cache_key] = decision
+        tmp_path = cache_path.with_suffix(".tmp")
+        tmp_path.write_text(
+            json.dumps(cached_data, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp_path, cache_path)
+    except OSError:
+        pass
+    return decision == "coreml"
 
 
 def _resolve_safe_sidecar_path(
@@ -1196,42 +1308,53 @@ class OnnxCtcOpticalEngine:
             if self.meta.width_buckets
             else COREML_WIDTH_BUCKETS
         )
+        self._model_sha16: str | None = None
+        self._coreml_init_lock = threading.Lock()
         self._coreml_buckets = tuple(
             b
             for b in configured_buckets
             if b <= self.meta.max_width and b % max(1, int(self.meta.width_multiple)) == 0
         )
-        self._coreml_enabled = (
+        coreml_base_ok = (
             self.requested_device != "cpu"
             and power_mode != "quiet"
             and "CoreMLExecutionProvider" in avail_providers
             and not has_gpu_ep
             and bool(self._coreml_buckets)
-            and (
-                coreml_mode == "on"
-                or (
-                    coreml_mode == "auto"
-                    and self.precision != "int8"
-                    and sys.platform == "darwin"
-                    and st.st_size >= _COREML_MIN_AUTO_MODEL_BYTES
-                    and (
-                        self.meta.prefer_coreml is True
-                        or (
-                            self.meta.prefer_coreml is None
-                            and not _onnx_has_coreml_unfriendly_ops(resolved_model)
-                        )
-                    )
-                )
-            )
         )
+        if not coreml_base_ok:
+            self._coreml_enabled = False
+        elif coreml_mode == "on":
+            self._coreml_enabled = True
+        elif (
+            coreml_mode == "auto"
+            and sys.platform == "darwin"
+            and st.st_size >= _COREML_MIN_AUTO_MODEL_BYTES
+        ):
+            if self.meta.prefer_coreml is False:
+                self._coreml_enabled = False
+            elif self.meta.prefer_coreml is True and self.precision != "int8":
+                self._coreml_enabled = True
+            elif self.meta.prefer_coreml is None and _onnx_has_coreml_unfriendly_ops(resolved_model):
+                self._coreml_enabled = False
+            else:
+                self._coreml_enabled = _select_auto_coreml_backend(
+                    resolved_model,
+                    self.meta,
+                    cpu_session=self.session,
+                    active_precision=self.precision,
+                    eff_intra_threads=eff_intra_threads,
+                    buckets=self._coreml_buckets,
+                    get_coreml_session_fn=lambda bw: self._get_coreml_bucket_session(bw, batch_size=1),
+                )
+        else:
+            self._coreml_enabled = False
         self._has_gpu_ep = has_gpu_ep
         inp_shape = list(self.session.get_inputs()[0].shape)
         self._dynamic_batch = bool(inp_shape) and (
             inp_shape[0] is None or isinstance(inp_shape[0], str)
         )
         self._batch_rejected = False
-        self._model_sha16: str | None = None
-        self._coreml_init_lock = threading.Lock()
         self._coreml_batch_size = _resolve_coreml_batch_size()
         self.char_lm: CharNgramLM | None = None
         lm_path = resolve_char_lm_path(resolved_model)
@@ -1406,7 +1529,7 @@ class OnnxCtcOpticalEngine:
             so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
             coreml_opts = {
                 "ModelFormat": "MLProgram",
-                "MLComputeUnits": "ALL",
+                "MLComputeUnits": _resolve_coreml_compute_units(),
                 "RequireStaticInputShapes": "1",
                 "ModelCacheDirectory": str(ml_cache_dir),
             }
@@ -4933,6 +5056,64 @@ class OnnxCtcOpticalEngine:
         )
         if batch_size > 1 and len(pending) > 1:
             ordered = sorted(pending, key=lambda item: (-int(item[2].shape[-1]), item[0]))
+            async_overlap = (
+                self._has_gpu_ep
+                and len(ordered) > batch_size
+                and os.environ.get("TYPOLITH_ASYNC_GPU_DECODE", "1").strip().lower()
+                not in {"0", "false", "off", "no"}
+            )
+            if async_overlap:
+                chunks = [ordered[i : i + batch_size] for i in range(0, len(ordered), batch_size)]
+                with ThreadPoolExecutor(max_workers=1) as gpu_pool:
+                    next_fut = gpu_pool.submit(
+                        self._run_outputs_batch,
+                        [it[2] for it in chunks[0]],
+                        batch_size,
+                    )
+                    try:
+                        for c_idx, chunk in enumerate(chunks):
+                            chunk_outs = next_fut.result()
+                            next_fut = (
+                                gpu_pool.submit(
+                                    self._run_outputs_batch,
+                                    [it[2] for it in chunks[c_idx + 1]],
+                                    batch_size,
+                                )
+                                if c_idx + 1 < len(chunks)
+                                else None
+                            )
+                            if len(chunk_outs) != len(chunk):
+                                raise RuntimeError("unexpected batched output count")
+                            for (idx, line, _, x_span), (lg, aux_lg) in zip(chunk, chunk_outs):
+                                updated = self._decode_logits_to_line(
+                                    line,
+                                    lg,
+                                    rgb_np=rgb_np,
+                                    low_conf_threshold=low_conf_threshold,
+                                    detect_rubric=effective_detect_rubric,
+                                    content_x_span=x_span,
+                                    char_lm_override=char_lm_override,
+                                    doc_prior=doc_prior,
+                                    enable_lexical_checker=enable_lexical_checker,
+                                    lexicon_override=lexicon_override,
+                                    aux_style_logits=aux_lg,
+                                    min_char_conf_out=min_char_confs,
+                                    max_blank_amb_out=blank_amb_target,
+                                    aux_styled_out=aux_styled_ids,
+                                )
+                                out[idx] = _apply_escalated_styles(updated)
+                    finally:
+                        if next_fut is not None and not next_fut.done():
+                            next_fut.cancel()
+                            try:
+                                next_fut.result()
+                            except Exception:
+                                pass
+                self._last_min_char_confs = min_char_confs
+                self._last_max_blank_ambiguities = max_blank_ambs
+                self.last_aux_styled_line_ids = aux_styled_ids
+                return [ln for ln in out if ln is not None]
+
             outs_all = self._run_outputs_batch([it[2] for it in ordered], batch_size)
             if len(outs_all) == len(ordered):
                 for (idx, line, _, x_span), (lg, aux_lg) in zip(ordered, outs_all):

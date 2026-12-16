@@ -4140,26 +4140,75 @@ class TypolithProject:
 
                             if chunk_pending:
                                 batch_size = optical_engine._resolve_batch_size()
-                                logits_list = optical_engine._run_logits_batch(
-                                    [it[3] for it in chunk_pending], batch_size
+
+                                def _decode_pending_batch(
+                                    items_batch: list[tuple[int, int, TextLine, Any, tuple[float, float]]],
+                                    logits_batch: list[Any],
+                                ) -> None:
+                                    for (slot_idx, line_idx, line, _, x_span), lg in zip(
+                                        items_batch, logits_batch
+                                    ):
+                                        slot = chunk_slots[slot_idx]
+                                        decode_kw: dict[str, Any] = {
+                                            "rgb_np": slot["rgb_np"],
+                                            "low_conf_threshold": low_conf_threshold,
+                                            "detect_rubric": slot["detect_rubric"],
+                                            "content_x_span": x_span,
+                                        }
+                                        if char_lm_override is not None:
+                                            decode_kw["char_lm_override"] = char_lm_override
+                                        if decode_accepts_doc_prior:
+                                            decode_kw["doc_prior"] = shared_doc_prior
+                                        slot["out_lines"][line_idx] = optical_engine._decode_logits_to_line(
+                                            line, lg, **decode_kw
+                                        )
+
+                                async_overlap = (
+                                    batch_size > 1
+                                    and len(chunk_pending) > batch_size
+                                    and os.environ.get("TYPOLITH_ASYNC_GPU_DECODE", "1").strip().lower()
+                                    not in {"0", "false", "off", "no"}
                                 )
-                                for (slot_idx, line_idx, line, _, x_span), lg in zip(
-                                    chunk_pending, logits_list
-                                ):
-                                    slot = chunk_slots[slot_idx]
-                                    decode_kw: dict[str, Any] = {
-                                        "rgb_np": slot["rgb_np"],
-                                        "low_conf_threshold": low_conf_threshold,
-                                        "detect_rubric": slot["detect_rubric"],
-                                        "content_x_span": x_span,
-                                    }
-                                    if char_lm_override is not None:
-                                        decode_kw["char_lm_override"] = char_lm_override
-                                    if decode_accepts_doc_prior:
-                                        decode_kw["doc_prior"] = shared_doc_prior
-                                    slot["out_lines"][line_idx] = optical_engine._decode_logits_to_line(
-                                        line, lg, **decode_kw
+                                if async_overlap:
+                                    ordered_idx = sorted(
+                                        range(len(chunk_pending)),
+                                        key=lambda i: (-int(chunk_pending[i][3].shape[-1]), i),
                                     )
+                                    sub_chunks = [
+                                        [chunk_pending[i] for i in ordered_idx[pos : pos + batch_size]]
+                                        for pos in range(0, len(ordered_idx), batch_size)
+                                    ]
+                                    with ThreadPoolExecutor(max_workers=1) as gpu_pool:
+                                        next_fut = gpu_pool.submit(
+                                            optical_engine._run_logits_batch,
+                                            [it[3] for it in sub_chunks[0]],
+                                            batch_size,
+                                        )
+                                        try:
+                                            for sc_idx, sub_chunk in enumerate(sub_chunks):
+                                                logits_batch = next_fut.result()
+                                                next_fut = (
+                                                    gpu_pool.submit(
+                                                        optical_engine._run_logits_batch,
+                                                        [it[3] for it in sub_chunks[sc_idx + 1]],
+                                                        batch_size,
+                                                    )
+                                                    if sc_idx + 1 < len(sub_chunks)
+                                                    else None
+                                                )
+                                                _decode_pending_batch(sub_chunk, logits_batch)
+                                        finally:
+                                            if next_fut is not None and not next_fut.done():
+                                                next_fut.cancel()
+                                                try:
+                                                    next_fut.result()
+                                                except Exception:
+                                                    pass
+                                else:
+                                    logits_list = optical_engine._run_logits_batch(
+                                        [it[3] for it in chunk_pending], batch_size
+                                    )
+                                    _decode_pending_batch(chunk_pending, logits_list)
 
                             _flush_pending_saves()
 

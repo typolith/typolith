@@ -31,6 +31,7 @@ def _build_dynamic_model(
     out_onnx: Path,
     *,
     softmax: bool = False,
+    lstm: bool = False,
     dynamic_batch: bool = True,
     meta_extra: dict[str, Any] | None = None,
 ) -> Path:
@@ -39,25 +40,48 @@ def _build_dynamic_model(
     nodes = [
         helper.make_node("ReduceMean", ["input"], ["m"], axes=[1, 2], keepdims=0),
         helper.make_node("Unsqueeze", ["m", "ax"], ["mu"]),
-        helper.make_node("Mul", ["mu", "w"], ["raw"]),
     ]
-    last = "raw"
-    if softmax:
-        nodes.append(helper.make_node("Softmax", ["raw"], ["logits"], axis=-1))
-        last = "logits"
+    inits = [
+        helper.make_tensor("ax", TensorProto.INT64, [1], [2]),
+        helper.make_tensor("w", TensorProto.FLOAT, list(weights.shape), weights.flatten().tolist()),
+    ]
+    if lstm:
+        inits.extend(
+            [
+                helper.make_tensor("ax1", TensorProto.INT64, [1], [1]),
+                helper.make_tensor("lstm_w", TensorProto.FLOAT, [1, 12, 1], [0.05] * 12),
+                helper.make_tensor("lstm_r", TensorProto.FLOAT, [1, 12, 3], [0.02] * 36),
+            ]
+        )
+        nodes.extend(
+            [
+                helper.make_node("Transpose", ["mu"], ["mu_t"], perm=[1, 0, 2]),
+                helper.make_node("LSTM", ["mu_t", "lstm_w", "lstm_r"], ["lstm_y"], hidden_size=3),
+                helper.make_node("Squeeze", ["lstm_y", "ax1"], ["lstm_sq"]),
+                helper.make_node("Transpose", ["lstm_sq"], ["logits"], perm=[1, 0, 2]),
+            ]
+        )
+    elif softmax:
+        nodes.extend(
+            [
+                helper.make_node("Mul", ["mu", "w"], ["raw"]),
+                helper.make_node("Softmax", ["raw"], ["logits"], axis=-1),
+            ]
+        )
     else:
-        nodes.append(helper.make_node("Identity", ["raw"], ["logits"]))
-    del last
+        nodes.extend(
+            [
+                helper.make_node("Mul", ["mu", "w"], ["raw"]),
+                helper.make_node("Identity", ["raw"], ["logits"]),
+            ]
+        )
     batch_dim: Any = "batch" if dynamic_batch else 1
     graph = helper.make_graph(
         nodes,
         "ColumnCTC",
         [helper.make_tensor_value_info("input", TensorProto.FLOAT, [batch_dim, 1, 48, "width"])],
         [helper.make_tensor_value_info("logits", TensorProto.FLOAT, [batch_dim, "width", 3])],
-        initializer=[
-            helper.make_tensor("ax", TensorProto.INT64, [1], [2]),
-            helper.make_tensor("w", TensorProto.FLOAT, list(weights.shape), weights.flatten().tolist()),
-        ],
+        initializer=inits,
     )
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
     model.ir_version = 9
@@ -181,28 +205,31 @@ def _force_darwin_coreml(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_unfriendly_op_detection(tmp_path: Path) -> None:
-    assert _onnx_has_coreml_unfriendly_ops(_build_dynamic_model(tmp_path / "sm.onnx", softmax=True))
+    assert _onnx_has_coreml_unfriendly_ops(_build_dynamic_model(tmp_path / "lstm.onnx", lstm=True))
+    assert not _onnx_has_coreml_unfriendly_ops(_build_dynamic_model(tmp_path / "sm.onnx", softmax=True))
     assert not _onnx_has_coreml_unfriendly_ops(_build_dynamic_model(tmp_path / "plain.onnx"))
     assert not _onnx_has_coreml_unfriendly_ops(tmp_path / "missing.onnx")
 
 
-def test_coreml_auto_disabled_for_softmax_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_coreml_auto_allows_softmax_blocks_lstm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _force_darwin_coreml(monkeypatch)
-    model = _build_dynamic_model(tmp_path / "sm.onnx", softmax=True)
-    assert OnnxCtcOpticalEngine(model)._coreml_enabled is False
+    lstm_m = _build_dynamic_model(tmp_path / "lstm.onnx", lstm=True)
+    assert OnnxCtcOpticalEngine(lstm_m)._coreml_enabled is False
+    sm_m = _build_dynamic_model(tmp_path / "sm.onnx", softmax=True)
+    assert OnnxCtcOpticalEngine(sm_m)._coreml_enabled is True
     plain = _build_dynamic_model(tmp_path / "plain.onnx")
     assert OnnxCtcOpticalEngine(plain)._coreml_enabled is True
 
 
 def test_coreml_prefer_and_env_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _force_darwin_coreml(monkeypatch)
-    pref = _build_dynamic_model(tmp_path / "pref.onnx", softmax=True, meta_extra={"prefer_coreml": True})
+    pref = _build_dynamic_model(tmp_path / "pref.onnx", lstm=True, meta_extra={"prefer_coreml": True})
     assert OnnxCtcOpticalEngine(pref)._coreml_enabled is True
     nope = _build_dynamic_model(tmp_path / "nope.onnx", meta_extra={"prefer_coreml": False})
     assert OnnxCtcOpticalEngine(nope)._coreml_enabled is False
-    sm = _build_dynamic_model(tmp_path / "sm.onnx", softmax=True)
+    lstm_m = _build_dynamic_model(tmp_path / "lstm.onnx", lstm=True)
     monkeypatch.setenv("TYPOLITH_ONNX_USE_COREML", "1")
-    assert OnnxCtcOpticalEngine(sm)._coreml_enabled is True
+    assert OnnxCtcOpticalEngine(lstm_m)._coreml_enabled is True
 
 
 def test_temperature_passed_to_decoder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
