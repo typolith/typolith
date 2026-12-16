@@ -2471,6 +2471,11 @@ export function ModelCatalogModal({
 
   const rawEntries = useMemo(() => engines?.registry.models ?? [], [engines?.registry.models]);
 
+  const updatableEntries = useMemo(
+    () => rawEntries.filter((m) => Boolean(m.installed && m.update_available && m.downloadable)),
+    [rawEntries]
+  );
+
   const availableProfiles = useMemo(() => {
     const seen = new Set<string>();
     const list: string[] = [];
@@ -2564,11 +2569,13 @@ export function ModelCatalogModal({
   async function startDownload(entry: RegistryModelEntry) {
     stopPolling(entry.id);
     const title = lang === "ru" ? entry.title_ru || entry.title : entry.title;
+    const targetScope =
+      entry.installed && entry.installed_scope ? entry.installed_scope : installScope;
     try {
       const res = await fetch(apiUrl("/api/models/install"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ model_id: entry.id, scope: installScope }),
+        body: JSON.stringify({ model_id: entry.id, scope: targetScope }),
       });
       if (!res.ok) {
         throw await extractApiError(res, lang, "installModel");
@@ -2630,7 +2637,7 @@ export function ModelCatalogModal({
         [entry.id]: {
           job_id: "",
           model_id: entry.id,
-          scope: installScope,
+          scope: targetScope,
           status: "error",
           progress: 0,
           bytes_downloaded: 0,
@@ -2676,6 +2683,28 @@ export function ModelCatalogModal({
         </div>
 
         <div className="catalog-toolbar-right">
+          {updatableEntries.length > 0 && (
+            <button
+              type="button"
+              className="btn-primary catalog-update-all-btn"
+              onClick={() => {
+                for (const m of updatableEntries) {
+                  const job = jobsByModel[m.id];
+                  const active =
+                    job &&
+                    (job.status === "queued" ||
+                      job.status === "downloading" ||
+                      job.status === "verifying");
+                  if (!active) {
+                    void startDownload(m);
+                  }
+                }
+              }}
+            >
+              <Download size={14} />
+              <span>{`${t.catalogUpdateAllBtn} (${updatableEntries.length})`}</span>
+            </button>
+          )}
           <button
             type="button"
             className="tb-btn catalog-refresh-btn"
@@ -2792,6 +2821,13 @@ export function ModelCatalogModal({
                     <span className="catalog-meta-pill mono-num">
                       {entry.format.toUpperCase()}
                     </span>
+                    {entry.version && (
+                      <span className="catalog-meta-pill mono-num">
+                        {hasUpdate && entry.installed_version && entry.installed_version !== entry.version
+                          ? `v${entry.installed_version} → v${entry.version}`
+                          : `v${entry.version}`}
+                      </span>
+                    )}
                     {entry.size_mb != null && (
                       <span className="catalog-meta-pill mono-num">
                         {entry.size_mb.toFixed(1)} {t.catalogSizeMb}

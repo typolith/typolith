@@ -410,6 +410,26 @@ def test_api_refresh_model_catalog_and_install_update(tmp_path: Path, monkeypatc
     eng = client.get("/api/engines").json()
     entry3 = eng["registry"]["models"][0]
     assert entry3["installed"] is True
+    assert entry3["installed_scope"] == "shared"
     assert entry3["update_available"] is False
     assert entry3["installed_version"] == "2.0"
     assert entry3["installed_path"].endswith("api_demo_v2.onnx")
+
+
+def test_bundled_registry_entries_have_versions_and_project_scope(tmp_path: Path) -> None:
+    bundled_path = Path(__file__).resolve().parents[1] / "src" / "typolith" / "assets" / "registry.json"
+    raw = json.loads(bundled_path.read_text(encoding="utf-8"))
+    for item in raw["models"]:
+        if item.get("status") == "available":
+            assert isinstance(item.get("version"), str) and item["version"].strip()
+
+    proj_dir = tmp_path / "proj_models"
+    shared_dir = tmp_path / "shared_models"
+    proj_dir.mkdir()
+    shared_dir.mkdir()
+    model_path = proj_dir / "hsbm.onnx"
+    model_path.write_bytes(b"stub")
+    reg = load_model_registry(proj_dir, shared_dir, [str(model_path.resolve())])
+    hsbm = next(m for m in reg.models if m.id == "hsbm")
+    assert hsbm.installed is True
+    assert hsbm.installed_scope == "project"

@@ -88,6 +88,7 @@ class RegistryModelEntry(BaseModel):
     notes_ru: str | None = None
     installed: bool = False
     installed_path: str | None = None
+    installed_scope: Literal["shared", "project"] | None = None
     downloadable: bool = False
     version: str | None = None
     legacy_filenames: list[str] = Field(default_factory=list)
@@ -452,6 +453,17 @@ def _enrich_registry_entries(
         )
         entry.installed = matched_path is not None
         entry.installed_path = matched_path
+        installed_scope: Literal["shared", "project"] | None = None
+        if matched_path:
+            try:
+                m_parent = Path(matched_path).resolve().parent
+                if m_parent == proj_models_dir.resolve():
+                    installed_scope = "project"
+                elif m_parent == repo_models_dir.resolve():
+                    installed_scope = "shared"
+            except OSError:
+                pass
+        entry.installed_scope = installed_scope
 
         receipt = _resolve_receipt(
             entry.id,

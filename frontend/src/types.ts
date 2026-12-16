@@ -226,6 +226,7 @@ export interface RegistryModelEntry {
   update_available?: boolean;
   installed?: boolean;
   installed_path?: string | null;
+  installed_scope?: "shared" | "project" | null;
   downloadable?: boolean;
 }
 
