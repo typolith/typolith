@@ -2,7 +2,7 @@
 
 Copyright (c) 2026 Aleksandr Masenkov.
 
-This license governs downloadable pre-trained Typolith optical OCR model weights (`.onnx`, `.safetensors`, `.mlmodel`) and their accompanying metadata manifests (`.typolith-model.json`, `.meta.json`). For the Typolith application source code itself — as well as the default bundled layout segmentation model (`Typolith-Layout v2` shipped inside `src/typolith/assets/models/`) — see [`LICENSE`](LICENSE) (`AGPL-3.0` + commercial license).
+This license governs downloadable pre-trained Typolith optical OCR model packages and weights (`.typolith-pack`, `.onnx`, `.safetensors`, `.mlmodel`) and their accompanying metadata manifests (`.typolith-model.json`, `.meta.json`). For the Typolith application source code itself — as well as all default bundled models shipped inside `src/typolith/assets/models/` (`Typolith-Layout v3`, `Typolith-Layout v2`, `Typolith-Style v2`, and `Typolith-Restore v2`) — see [`LICENSE`](LICENSE) (`AGPL-3.0-or-later` + separate commercial license).
 
 ---
 
@@ -13,7 +13,7 @@ This license governs downloadable pre-trained Typolith optical OCR model weights
 Unless otherwise specified for a particular release, pre-trained Typolith model weights are licensed under the **Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (`CC BY-NC-SA 4.0`)** license:
 - License text: <https://creativecommons.org/licenses/by-nc-sa/4.0/>
 
-Under **CC BY-NC-SA 4.0**, you are free to download, run locally, evaluate, and adapt the weights for:
+No additional downstream restrictions are layered on top of `CC BY-NC-SA 4.0`; non-commercial users receive the full rights of that license as published by Creative Commons. Under **CC BY-NC-SA 4.0**, you are free to download, run locally, evaluate, and adapt the weights for:
 - Academic and philological research
 - Personal and educational projects
 - Public non-commercial libraries, archives, museums, and universities
@@ -28,11 +28,11 @@ All recognized texts, transcriptions, editions, annotations, and exports (`PAGE 
 
 ### 3. Commercial License
 
-A separate **commercial license** is required for:
+Uses outside the NonCommercial (`NC`) scope of `CC BY-NC-SA 4.0` require a separate **commercial license**, including:
 - Commercial digitization bureaus, publishing houses, and for-profit service providers
-- Paid SaaS, cloud API, or hosted recognition services
-- Proprietary software or hardware integration
-- Using the weights or model outputs to train or distill competing commercial models
+- Paid SaaS, cloud API, or hosted commercial recognition services
+- Proprietary or closed-source commercial software or hardware integration
+- Commercial training or distillation of competing models from the model weights
 
 ### 4. Institutional and Grant Compatibility Waivers
 
