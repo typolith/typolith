@@ -839,5 +839,24 @@ class ProjectStateDB:
                 result[(str(pid), str(lid))] = origin
         return result
 
+    def list_verified_snapshot_page_ids(self) -> tuple[int, list[str]]:
+        """Return total snapshot count and page IDs whose stored JSON contains verified lines."""
+        conn = self._connect()
+        try:
+            total = int(
+                conn.execute("SELECT COUNT(*) FROM page_snapshots;").fetchone()[0]
+            )
+            rows = conn.execute(
+                """
+                SELECT page_id
+                FROM page_snapshots
+                WHERE instr(page_json, '"verified"') > 0
+                ORDER BY page_index ASC;
+                """
+            ).fetchall()
+            return total, [str(r["page_id"]) for r in rows]
+        finally:
+            conn.close()
+
     def backup_to(self, dst_db: Path) -> dict[str, Any]:
         return backup_database(self.db_path, dst_db)

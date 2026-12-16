@@ -158,6 +158,7 @@ _COREML_UNFRIENDLY_OPS = frozenset(
     {"Attention", "MultiHeadAttention", "Softmax", "LogSoftmax", "LSTM", "GRU"}
 )
 _GPU_DEFAULT_BATCH_SIZE = 8
+_CUDA_DEFAULT_BATCH_SIZE = 24
 _MAX_BATCH_SIZE = 64
 
 
@@ -1393,12 +1394,15 @@ class OnnxCtcOpticalEngine:
                     if orig_w < bucket_w:
                         pad_widths = [(0, 0)] * tensor.ndim
                         pad_widths[w_axis] = (0, bucket_w - orig_w)
-                        padded = np.pad(
-                            tensor,
-                            pad_widths,
-                            mode="constant",
-                            constant_values=_compute_line_pad_value(self.meta),
-                        )
+                        if getattr(self.meta, "pad_mode", "constant") == "edge_bg":
+                            padded = np.pad(tensor, pad_widths, mode="edge")
+                        else:
+                            padded = np.pad(
+                                tensor,
+                                pad_widths,
+                                mode="constant",
+                                constant_values=_compute_line_pad_value(self.meta),
+                            )
                     else:
                         padded = tensor
                     raw = np.asarray(cm_sess.run([cm_out], {cm_in: padded})[0], dtype=np.float32)
@@ -1483,12 +1487,15 @@ class OnnxCtcOpticalEngine:
                         if orig_w < bucket_w:
                             pad_widths = [(0, 0)] * tensor.ndim
                             pad_widths[w_axis] = (0, bucket_w - orig_w)
-                            padded = np.pad(
-                                tensor,
-                                pad_widths,
-                                mode="constant",
-                                constant_values=_compute_line_pad_value(self.meta),
-                            )
+                            if getattr(self.meta, "pad_mode", "constant") == "edge_bg":
+                                padded = np.pad(tensor, pad_widths, mode="edge")
+                            else:
+                                padded = np.pad(
+                                    tensor,
+                                    pad_widths,
+                                    mode="constant",
+                                    constant_values=_compute_line_pad_value(self.meta),
+                                )
                         else:
                             padded = tensor
                         outs = cm_sess.run(out_names, {cm_in: padded})
@@ -3962,7 +3969,7 @@ class OnnxCtcOpticalEngine:
         return spans
 
     def _resolve_batch_size(self, has_gpu_ep: bool | None = None) -> int:
-        """Resolve micro-batch size: env, then model meta, then 8 on GPU / 1 on CPU."""
+        """Resolve micro-batch size: env, then model meta, then 24 on CUDA / 8 on other GPU / 1 on CPU."""
         if has_gpu_ep is None:
             has_gpu_ep = self._has_gpu_ep
         raw = os.environ.get("TYPOLITH_ONNX_BATCH_SIZE", "").strip()
@@ -3973,7 +3980,12 @@ class OnnxCtcOpticalEngine:
                 pass
         if self.meta.preferred_batch_size is not None:
             return max(1, min(_MAX_BATCH_SIZE, int(self.meta.preferred_batch_size)))
-        return _GPU_DEFAULT_BATCH_SIZE if has_gpu_ep else 1
+        if has_gpu_ep:
+            providers = getattr(self, "providers", ())
+            if "CUDAExecutionProvider" in providers:
+                return _CUDA_DEFAULT_BATCH_SIZE
+            return _GPU_DEFAULT_BATCH_SIZE
+        return 1
 
     def _run_logits_batch(self, tensors: list[np.ndarray], batch_size: int) -> list[np.ndarray]:
         """Run width-sorted micro-batches on a dynamic-batch session; falls back to B=1."""
@@ -4061,6 +4073,7 @@ class OnnxCtcOpticalEngine:
             raise ValueError(f"Chunk size {len(tensors)} exceeds static batch_size {bs}")
 
         w_axis = 3 if self.meta.input_layout == "NCHW" else 2
+        use_edge_bg = getattr(self.meta, "pad_mode", "constant") == "edge_bg"
         pad_val = _compute_line_pad_value(self.meta)
         sample_shape = list(tensors[0].shape[1:])
         sample_shape[w_axis - 1] = int(bucket_w)
@@ -4072,8 +4085,12 @@ class OnnxCtcOpticalEngine:
             orig_ws.append(ow)
             if self.meta.input_layout == "NCHW":
                 batch_arr[idx, :, :, :ow] = ten[0]
+                if use_edge_bg and ow < bucket_w:
+                    batch_arr[idx, :, :, ow:] = ten[0, :, :, -1:]
             else:
                 batch_arr[idx, :, :ow, :] = ten[0]
+                if use_edge_bg and ow < bucket_w:
+                    batch_arr[idx, :, ow:, :] = ten[0, :, -1:, :]
 
         cm_sess, out_t, cm_in, cm_out = self._get_coreml_bucket_session(int(bucket_w), batch_size=bs)
         raw = np.asarray(cm_sess.run([cm_out], {cm_in: batch_arr})[0], dtype=np.float32)
@@ -4099,6 +4116,7 @@ class OnnxCtcOpticalEngine:
             return [self._run_outputs(t) for t in tensors]
 
         w_axis = 3 if self.meta.input_layout == "NCHW" else 2
+        use_edge_bg = getattr(self.meta, "pad_mode", "constant") == "edge_bg"
         pad_val = _compute_line_pad_value(self.meta)
         mult = max(1, int(self.meta.width_multiple))
         out_names = [o.name for o in self.session.get_outputs()[:2]]
@@ -4117,12 +4135,19 @@ class OnnxCtcOpticalEngine:
                 batch_w += mult - batch_w % mult
             sample_shape = list(chunk[0].shape[1:])
             sample_shape[w_axis - 1] = batch_w
-            batch_arr = np.full((len(chunk), *sample_shape), pad_val, dtype=np.float32)
+            if use_edge_bg:
+                batch_arr = np.empty((len(chunk), *sample_shape), dtype=np.float32)
+            else:
+                batch_arr = np.full((len(chunk), *sample_shape), pad_val, dtype=np.float32)
             for k, (ten, ow) in enumerate(zip(chunk, orig_ws)):
                 if self.meta.input_layout == "NCHW":
                     batch_arr[k, :, :, :ow] = ten[0]
+                    if use_edge_bg and ow < batch_w:
+                        batch_arr[k, :, :, ow:] = ten[0, :, :, -1:]
                 else:
                     batch_arr[k, :, :ow, :] = ten[0]
+                    if use_edge_bg and ow < batch_w:
+                        batch_arr[k, :, ow:, :] = ten[0, :, -1:, :]
             try:
                 outs = self.session.run(out_names, {self.input_name: batch_arr})
                 raw0 = np.asarray(outs[0], dtype=np.float32)
@@ -4163,6 +4188,7 @@ class OnnxCtcOpticalEngine:
             raise ValueError(f"Chunk size {len(tensors)} exceeds static batch_size {bs}")
 
         w_axis = 3 if self.meta.input_layout == "NCHW" else 2
+        use_edge_bg = getattr(self.meta, "pad_mode", "constant") == "edge_bg"
         pad_val = _compute_line_pad_value(self.meta)
         sample_shape = list(tensors[0].shape[1:])
         sample_shape[w_axis - 1] = int(bucket_w)
@@ -4174,8 +4200,12 @@ class OnnxCtcOpticalEngine:
             orig_ws.append(ow)
             if self.meta.input_layout == "NCHW":
                 batch_arr[idx, :, :, :ow] = ten[0]
+                if use_edge_bg and ow < bucket_w:
+                    batch_arr[idx, :, :, ow:] = ten[0, :, :, -1:]
             else:
                 batch_arr[idx, :, :ow, :] = ten[0]
+                if use_edge_bg and ow < bucket_w:
+                    batch_arr[idx, :, ow:, :] = ten[0, :, -1:, :]
 
         cm_sess, out_t, cm_in, _ = self._get_coreml_bucket_session(int(bucket_w), batch_size=bs)
         out_names = [o.name for o in cm_sess.get_outputs()[:2]]

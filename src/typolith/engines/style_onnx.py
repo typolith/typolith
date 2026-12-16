@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import importlib.util
 import json
 import math
@@ -19,7 +20,11 @@ from PIL import Image
 from typolith.engines.geometry import snap_span_to_words
 from typolith.engines.optical import PowerMode, resolve_onnx_threads, select_onnx_providers
 from typolith.engines.preprocess import crop_masked_line
-from typolith.engines.quantize import build_ort_provider_specs, configure_ort_session_options
+from typolith.engines.quantize import (
+    build_ort_provider_specs,
+    configure_ort_session_options,
+    resolve_requested_device,
+)
 from typolith.ir.models import Page, TextLine
 
 IMG_H = 48
@@ -50,6 +55,36 @@ SCRIPT_TO_TYPOLITH_KIND: dict[str, str] = {
 
 _SESSION_CACHE_LOCK = threading.Lock()
 _SESSION_CACHE: dict[tuple[Any, ...], tuple[Any, dict[str, Any]]] = {}
+
+_STYLE_POOLS: dict[int, ThreadPoolExecutor] = {}
+_STYLE_POOLS_LOCK = threading.Lock()
+
+
+def _get_style_pool(max_workers: int) -> ThreadPoolExecutor:
+    """Return a shared bounded ThreadPoolExecutor keyed by ``max_workers``."""
+    workers = max(1, int(max_workers))
+    with _STYLE_POOLS_LOCK:
+        pool = _STYLE_POOLS.get(workers)
+        if pool is None or getattr(pool, "_shutdown", False):
+            pool = ThreadPoolExecutor(
+                max_workers=workers, thread_name_prefix=f"typolith-style-{workers}"
+            )
+            _STYLE_POOLS[workers] = pool
+        return pool
+
+
+def _shutdown_style_pools() -> None:
+    with _STYLE_POOLS_LOCK:
+        pools = list(_STYLE_POOLS.values())
+        _STYLE_POOLS.clear()
+    for pool in pools:
+        try:
+            pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+
+
+atexit.register(_shutdown_style_pools)
 
 
 def clear_style_session_cache() -> None:
@@ -754,8 +789,10 @@ class OnnxStyleEngine:
         script_threshold: float = 0.55,
         min_frames: int = 2,
         allow_missing: bool = True,
+        device: str = "auto",
     ) -> None:
         self.power_mode: PowerMode = power_mode
+        self.requested_device = resolve_requested_device(device)
         self.style_threshold = float(style_threshold)
         self.script_threshold = float(script_threshold)
         self.min_frames = int(min_frames)
@@ -791,7 +828,13 @@ class OnnxStyleEngine:
 
         self.model_path = resolved.resolve()
         st = self.model_path.stat()
-        cache_key = (str(self.model_path), st.st_mtime_ns, st.st_size, power_mode)
+        cache_key = (
+            str(self.model_path),
+            st.st_mtime_ns,
+            st.st_size,
+            power_mode,
+            self.requested_device,
+        )
         with _SESSION_CACHE_LOCK:
             cached = _SESSION_CACHE.get(cache_key)
         if cached is not None:
@@ -801,18 +844,22 @@ class OnnxStyleEngine:
             else:
                 import onnxruntime as ort
 
-                providers = select_onnx_providers(ort.get_available_providers())
+                providers = select_onnx_providers(
+                    ort.get_available_providers(), device=self.requested_device
+                )
         else:
             import onnxruntime as ort
 
             intra_threads, inter_threads = resolve_onnx_threads(power_mode)
             sess_options = ort.SessionOptions()
-            providers = select_onnx_providers(ort.get_available_providers())
+            providers = select_onnx_providers(
+                ort.get_available_providers(), device=self.requested_device
+            )
             configure_ort_session_options(sess_options, providers, intra_threads, inter_threads)
             created_session = ort.InferenceSession(
                 str(self.model_path),
                 sess_options=sess_options,
-                providers=build_ort_provider_specs(providers),
+                providers=build_ort_provider_specs(providers, device=self.requested_device),
             )
             created_meta = _load_style_meta(self.model_path)
             with _SESSION_CACHE_LOCK:
@@ -858,6 +905,19 @@ class OnnxStyleEngine:
             return False
         resolved = resolve_default_style_model_path(model_path)
         return resolved is not None and resolved.is_file()
+
+    def _resolve_batch_size(self) -> int:
+        raw = os.environ.get("TYPOLITH_ONNX_BATCH_SIZE", "").strip()
+        if raw:
+            try:
+                return max(1, min(64, int(raw)))
+            except ValueError:
+                pass
+        if "CUDAExecutionProvider" in self.providers:
+            return 24
+        if "DmlExecutionProvider" in self.providers:
+            return 8
+        return 1
 
     def _run_strip_single(self, tensor: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         raw_outputs = self.session.run(self.output_names, {self.input_name: tensor})
@@ -1066,7 +1126,7 @@ class OnnxStyleEngine:
                 )
                 for _, crop in pending
             ]
-            batch_out = self._run_strip_batch(prep)
+            batch_out = self._run_strip_batch(prep, batch_size=self._resolve_batch_size())
             for (ln, _), (_, new_w, padded_w, _, _), (_, script_logits) in zip(pending, prep, batch_out):
                 out[ln.id] = classify_script_logits(
                     script_logits,
@@ -1136,7 +1196,7 @@ class OnnxStyleEngine:
                 )
                 for _, crop, _ in line_crops
             ]
-            batch_out = self._run_strip_batch(prep)
+            batch_out = self._run_strip_batch(prep, batch_size=self._resolve_batch_size())
             per_line_sugs = [
                 self._decode_and_filter_line(
                     ln,
@@ -1156,13 +1216,12 @@ class OnnxStyleEngine:
         elif len(line_crops) >= 4 and self.power_mode != "quiet":
             max_workers = min(6, os.cpu_count() or 2, len(line_crops))
             if max_workers > 1:
-                with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                    per_line_sugs = list(
-                        executor.map(
-                            lambda item: self.predict_line(item[0], item[1], script_profile=script_profile),
-                            line_crops,
-                        )
+                per_line_sugs = list(
+                    _get_style_pool(max_workers).map(
+                        lambda item: self.predict_line(item[0], item[1], script_profile=script_profile),
+                        line_crops,
                     )
+                )
             else:
                 per_line_sugs = [
                     self.predict_line(ln, crop, script_profile=script_profile) for ln, crop, _ in line_crops
@@ -1216,6 +1275,7 @@ def detect_line_styles_onnx(
     style_threshold: float = 0.50,
     script_threshold: float = 0.55,
     script_profile: str | None = None,
+    device: str = "auto",
 ) -> list[dict[str, Any]]:
     """Detect inline styles/scripts for a single line, returning [] if the ONNX model is missing."""
     engine = OnnxStyleEngine(
@@ -1223,6 +1283,7 @@ def detect_line_styles_onnx(
         style_threshold=style_threshold,
         script_threshold=script_threshold,
         allow_missing=True,
+        device=device,
     )
     return engine.predict_line(line, crop, script_profile=script_profile)
 
@@ -1235,6 +1296,7 @@ def detect_page_styles_onnx(
     style_threshold: float = 0.50,
     script_threshold: float = 0.55,
     script_profile: str | None = None,
+    device: str = "auto",
 ) -> list[dict[str, Any]]:
     """Detect inline styles/scripts for a page, returning [] if the ONNX model is missing."""
     engine = OnnxStyleEngine(
@@ -1242,5 +1304,6 @@ def detect_page_styles_onnx(
         style_threshold=style_threshold,
         script_threshold=script_threshold,
         allow_missing=True,
+        device=device,
     )
     return engine.predict_page(page, page_image, script_profile=script_profile)

@@ -143,7 +143,7 @@ def detect_hardware_profile() -> dict[str, Any]:
     )
     if "CUDAExecutionProvider" in selected_providers:
         accelerator = "cuda"
-        rec_batch = 8
+        rec_batch = 24
     elif "DmlExecutionProvider" in selected_providers:
         accelerator = "directml"
         rec_batch = 8

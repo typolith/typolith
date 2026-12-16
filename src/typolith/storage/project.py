@@ -3655,7 +3655,16 @@ class TypolithProject:
         from typolith.engines.lex_checker import DocumentLexiconPrior
 
         shared_doc_prior = DocumentLexiconPrior()
-        for existing_pid in self.manifest.pages:
+        prior_pids: Sequence[str] = self.manifest.pages
+        state_db = getattr(self, "state_db", None)
+        if state_db is not None and hasattr(state_db, "list_verified_snapshot_page_ids"):
+            try:
+                snap_count, cand_pids = state_db.list_verified_snapshot_page_ids()
+                if snap_count == len(self.manifest.pages):
+                    prior_pids = cand_pids
+            except Exception:
+                prior_pids = self.manifest.pages
+        for existing_pid in prior_pids:
             try:
                 existing_pg = self.get_page(existing_pid)
                 shared_doc_prior.observe_page(existing_pg)
@@ -3824,6 +3833,12 @@ class TypolithProject:
             not use_routing
             and optical_engine is not None
             and getattr(optical_engine, "_student_engine", None) is None
+            and not getattr(optical_engine, "has_aux_style_head", False)
+            and not (
+                hasattr(optical_engine, "_has_active_book_adapter")
+                and optical_engine._has_active_book_adapter()
+            )
+            and recognition_mode != "fast"
             and bool(getattr(optical_engine, "_has_gpu_ep", False))
             and bool(getattr(optical_engine, "_dynamic_batch", False))
             and len(pages) >= 2
@@ -3833,7 +3848,9 @@ class TypolithProject:
             import numpy as np
             from typolith.engines.optical import (
                 _compute_tensor_content_span,
+                _get_optical_pool,
                 _page_has_cinnabar_candidates,
+                build_neighbor_aware_crops,
                 dewarp_baseline_crop,
                 prepare_onnx_line_tensor,
             )
@@ -3890,22 +3907,68 @@ class TypolithProject:
                                     "detect_rubric": eff_detect_rubric,
                                 }
                             )
+                            pending_indices: list[tuple[int, TextLine]] = []
                             for line_idx, line in enumerate(lines):
                                 if line.status == "verified":
                                     out_lines[line_idx] = line
-                                    continue
-                                crop, _ = dewarp_baseline_crop(rgb_img, line)
-                                x_span = _compute_tensor_content_span(
-                                    crop.size[0], crop.size[1], optical_engine.meta
+                                else:
+                                    pending_indices.append((line_idx, line))
+
+                            if pending_indices:
+                                uses_neighbor = (
+                                    hasattr(optical_engine, "_uses_neighbor_aware_crop")
+                                    and optical_engine._uses_neighbor_aware_crop()
                                 )
-                                tensor = prepare_onnx_line_tensor(
-                                    crop,
-                                    optical_engine.meta,
-                                    rubric_preprocess=eff_rubric_prep,
-                                    normalize_dark=normalize_dark,
-                                    restore_scan=page_restore,
+                                neighbor_crops = (
+                                    build_neighbor_aware_crops(
+                                        rgb_img,
+                                        lines,
+                                        only_line_ids={ln.id for _, ln in pending_indices},
+                                    )
+                                    if uses_neighbor
+                                    else {}
                                 )
-                                chunk_pending.append((slot_idx, line_idx, line, tensor, x_span))
+
+                                def _prep_gpu_line(
+                                    item: tuple[int, TextLine],
+                                    _rgb: Image.Image = rgb_img,
+                                    _nc: dict[str, Image.Image] = neighbor_crops,
+                                    _rubric: Literal["auto", "off", "cinnabar"] = eff_rubric_prep,
+                                    _restore: Literal["off", "auto", "restore", "neural"] = page_restore,
+                                ) -> tuple[int, TextLine, Any, tuple[float, float]]:
+                                    l_idx, ln = item
+                                    crop = _nc.get(ln.id)
+                                    if crop is None:
+                                        crop, _ = dewarp_baseline_crop(_rgb, ln)
+                                    else:
+                                        crop.load()
+                                    x_span = _compute_tensor_content_span(
+                                        crop.size[0], crop.size[1], optical_engine.meta
+                                    )
+                                    ten = prepare_onnx_line_tensor(
+                                        crop,
+                                        optical_engine.meta,
+                                        rubric_preprocess=_rubric,
+                                        normalize_dark=normalize_dark,
+                                        restore_scan=_restore,
+                                    )
+                                    return l_idx, ln, ten, x_span
+
+                                prep_workers = (
+                                    min(4, max(1, (os.cpu_count() or 2) // 2))
+                                    if (power_mode != "quiet" and len(pending_indices) >= 8)
+                                    else 1
+                                )
+                                if prep_workers > 1:
+                                    prepped_items = list(
+                                        _get_optical_pool(prep_workers).map(
+                                            _prep_gpu_line, pending_indices
+                                        )
+                                    )
+                                else:
+                                    prepped_items = [_prep_gpu_line(it) for it in pending_indices]
+                                for l_idx, ln, ten, x_span in prepped_items:
+                                    chunk_pending.append((slot_idx, l_idx, ln, ten, x_span))
 
                         if chunk_pending:
                             batch_size = optical_engine._resolve_batch_size()

@@ -47,7 +47,7 @@ REGION_CLASSES: tuple[str, ...] = (
 RUBRIC_CHANNEL_IDX = len(REGION_CLASSES)
 PAGE_FRAME_CHANNEL_IDX = len(REGION_CLASSES) + 1
 
-_SESSION_CACHE: dict[tuple[str, PowerMode], tuple[Any, dict[str, Any]]] = {}
+_SESSION_CACHE: dict[tuple[Any, ...], tuple[Any, dict[str, Any]]] = {}
 
 
 def _sigmoid(arr: np.ndarray) -> np.ndarray:
@@ -1448,17 +1448,22 @@ class OnnxLayoutEngine:
             st.st_size,
             power_mode,
             tuple(providers),
+            self.requested_device,
         )
         cached = _SESSION_CACHE.get(cache_key)
         if cached is not None:
             self.session, self.meta = cached
         else:
             intra_threads, inter_threads = resolve_onnx_threads(power_mode)
+            has_gpu_ep = any(
+                p in providers for p in ("CUDAExecutionProvider", "DmlExecutionProvider")
+            )
+            eff_intra = min(intra_threads, 4) if (has_gpu_ep or power_mode != "max") else intra_threads
             sess_options = ort.SessionOptions()
             configure_ort_session_options(
                 sess_options,
                 providers,
-                min(intra_threads, 4),
+                eff_intra,
                 inter_threads,
             )
             session = ort.InferenceSession(
