@@ -33,6 +33,8 @@ Core layout, style, and scan-restoration models ship directly inside the Python 
 | **[`Early-Print Cyrillic v2`](https://huggingface.co/Typolith/early-cyrillic)** | `40.55 MB` `.typolith-pack` | 1-click download (`Typolith/early-cyrillic`) | Early Cyrillic prints (XV–XVIII c., Moscow, West Ruthenian, Old Believer, South Slavic & cinnabar, `80 px` NFD): **`2.48%` letters CER** (`1.85%` folded, `7.96%` full NFD) across 16 unseen editions (`0.71%` Old Believer, `1.19%` Moscow); `~23–87 ms/line` on CPU. |
 | **[`English Liturgical`](https://huggingface.co/Typolith/en-liturgical)** | `38.57 MB` `.typolith-pack` | 1-click download (`Typolith/en-liturgical`) | English Orthodox liturgical editions & Typikon (`en-liturgical`): **`1.52% CER`** overall (`0.90%` letters; `0.00–0.61%` on prose books), **`100%`** Typikon symbols `U+1F540–U+1F545`; `~117–177 ms/line` on CPU. |
 
+See [Benchmarks & Evaluation](docs/BENCHMARKS.md) for per-book blind breakdowns, stock Tesseract 5.5.3 comparisons on identical line crops, `Layout v3`/`Style v2`/`Restore v2` evaluations, and Apple Silicon CoreML speedups.
+
 ## Core Capabilities
 
 - **100% local & portable storage:** Projects live in plain self-contained folders (`project.typolith.json` + `pages/*.png` + canonical `page/*.xml` in `PAGE XML 2019-07-15`) backed by a rebuildable `SQLite WAL + FTS5` cache (`project.typolith.db`). Supports portable `.typolith-pack` bundles (`typolith pack`) and `quire-split` / `quire-merge` packages for collaborative editing across quires.
@@ -150,6 +152,7 @@ Which historical scripts, dictionary workflows, or export formats should we prio
 
 ## Documentation
 
+- [Benchmarks & Evaluation](docs/BENCHMARKS.md) — zero-leakage blind OCR benchmarks, stock Tesseract baselines, bundled Layout/Style/Restore evaluations, and hardware speed matrix
 - [Architecture & Data Formats](docs/ARCHITECTURE.md) — on-disk project structure, `PAGE XML 2019-07-15` mapping, engine contracts, and exporters
 - [Standalone Models, 12-in-1 & Eynollah](docs/STANDALONE_MODELS.md) — running `.onnx` / `.safetensors` models outside Typolith, `--device`, `processing_log.jsonl`, and Eynollah integration
 - [Desktop Packaging Guide](packaging/README.md) — standalone macOS/Windows build scripts and release workflow
