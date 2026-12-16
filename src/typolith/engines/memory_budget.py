@@ -420,7 +420,7 @@ def configure_low_ram_ort_options(
     return applied
 
 
-def make_ort_run_options(*, shrink_arena: bool = False) -> Any:
+def make_ort_run_options(*, shrink_arena: bool = False, shrink_gpu: bool = False) -> Any:
     """Create runtime run options, optionally requesting arena shrinkage."""
     try:
         import onnxruntime as ort
@@ -437,8 +437,9 @@ def make_ort_run_options(*, shrink_arena: bool = False) -> Any:
         options = ort.RunOptions()
     if shrink_arena:
         try:
+            arenas = "cpu:0;gpu:0" if shrink_gpu else "cpu:0"
             options.add_run_config_entry(
-                "memory.enable_memory_arena_shrinkage", "cpu:0"
+                "memory.enable_memory_arena_shrinkage", arenas
             )
         except Exception:
             pass

@@ -839,14 +839,14 @@ class ProjectStateDB:
                 result[(str(pid), str(lid))] = origin
         return result
 
-    def list_verified_snapshot_page_ids(self) -> tuple[int, list[str]]:
-        """Return total snapshot count and page IDs whose stored JSON contains verified lines."""
+    def list_verified_and_all_snapshot_page_ids(self) -> tuple[list[str], set[str]]:
+        """Return verified snapshot page IDs (in index order) and all stored snapshot page IDs."""
         conn = self._connect()
         try:
-            total = int(
-                conn.execute("SELECT COUNT(*) FROM page_snapshots;").fetchone()[0]
-            )
-            rows = conn.execute(
+            all_rows = conn.execute(
+                "SELECT page_id FROM page_snapshots;"
+            ).fetchall()
+            ver_rows = conn.execute(
                 """
                 SELECT page_id
                 FROM page_snapshots
@@ -854,9 +854,14 @@ class ProjectStateDB:
                 ORDER BY page_index ASC;
                 """
             ).fetchall()
-            return total, [str(r["page_id"]) for r in rows]
+            return [str(r["page_id"]) for r in ver_rows], {str(r["page_id"]) for r in all_rows}
         finally:
             conn.close()
+
+    def list_verified_snapshot_page_ids(self) -> tuple[int, list[str]]:
+        """Return total snapshot count and page IDs whose stored JSON contains verified lines."""
+        ver_ids, all_ids = self.list_verified_and_all_snapshot_page_ids()
+        return len(all_ids), ver_ids
 
     def backup_to(self, dst_db: Path) -> dict[str, Any]:
         return backup_database(self.db_path, dst_db)

@@ -859,7 +859,7 @@ class OnnxStyleEngine:
             created_session = ort.InferenceSession(
                 str(self.model_path),
                 sess_options=sess_options,
-                providers=build_ort_provider_specs(providers, device=self.requested_device),
+                providers=build_ort_provider_specs(providers, device=self.requested_device, tune_cuda=True),
             )
             created_meta = _load_style_meta(self.model_path)
             with _SESSION_CACHE_LOCK:
@@ -926,6 +926,64 @@ class OnnxStyleEngine:
             np.asarray(raw_outputs[1][0], dtype=np.float32),
         )
 
+    def _run_strip_chunk(
+        self,
+        items: list[tuple[np.ndarray, int, int, int, int]],
+        idxs: list[int],
+        results: list[tuple[np.ndarray, np.ndarray] | None],
+    ) -> None:
+        if len(idxs) == 1 or self._batch_rejected:
+            for i in idxs:
+                results[i] = self._run_strip_single(items[i][0])
+            return
+
+        chunk_tensors = [items[i][0] for i in idxs]
+        orig_ws = [int(t.shape[3]) for t in chunk_tensors]
+        max_w = max(orig_ws)
+        c_dim = int(chunk_tensors[0].shape[1])
+        h_dim = int(chunk_tensors[0].shape[2])
+        batch_arr = np.empty((len(chunk_tensors), c_dim, h_dim, max_w), dtype=np.float32)
+        for k, (ten, ow) in enumerate(zip(chunk_tensors, orig_ws)):
+            batch_arr[k, :, :, :ow] = ten[0]
+            if ow < max_w:
+                batch_arr[k, :, :, ow:] = ten[0, :, :, -1:]
+
+        try:
+            raw_outputs = self.session.run(self.output_names, {self.input_name: batch_arr})
+            if len(raw_outputs) < 2:
+                raise ValueError("unexpected batched output count")
+            st_batch = np.asarray(raw_outputs[0], dtype=np.float32)
+            sc_batch = np.asarray(raw_outputs[1], dtype=np.float32)
+            if (
+                st_batch.ndim != 3
+                or sc_batch.ndim != 3
+                or st_batch.shape[0] != len(chunk_tensors)
+                or sc_batch.shape[0] != len(chunk_tensors)
+                or st_batch.shape[2] != sc_batch.shape[2]
+            ):
+                raise ValueError("unexpected batched output shape")
+        except ValueError:
+            self._batch_rejected = True
+            for i in idxs:
+                results[i] = self._run_strip_single(items[i][0])
+            return
+        except Exception:
+            if len(idxs) <= 2:
+                self._batch_rejected = True
+                for i in idxs:
+                    results[i] = self._run_strip_single(items[i][0])
+                return
+            mid = len(idxs) // 2
+            self._run_strip_chunk(items, idxs[:mid], results)
+            self._run_strip_chunk(items, idxs[mid:], results)
+            return
+
+        out_t = int(st_batch.shape[2])
+        for k, i in enumerate(idxs):
+            ow = orig_ws[k]
+            orig_t = max(1, min(out_t, int(round(ow * out_t / max_w)))) if ow < max_w else out_t
+            results[i] = (st_batch[k, :, :orig_t], sc_batch[k, :, :orig_t])
+
     def _run_strip_batch(
         self,
         items: list[tuple[np.ndarray, int, int, int, int]],
@@ -941,48 +999,7 @@ class OnnxStyleEngine:
         order = sorted(range(len(items)), key=lambda i: (-int(items[i][0].shape[3]), i))
         results: list[tuple[np.ndarray, np.ndarray] | None] = [None] * len(items)
         for start in range(0, len(order), bs):
-            idxs = order[start : start + bs]
-            if len(idxs) == 1 or self._batch_rejected:
-                for i in idxs:
-                    results[i] = self._run_strip_single(items[i][0])
-                continue
-
-            chunk_tensors = [items[i][0] for i in idxs]
-            orig_ws = [int(t.shape[3]) for t in chunk_tensors]
-            max_w = max(orig_ws)
-            c_dim = int(chunk_tensors[0].shape[1])
-            h_dim = int(chunk_tensors[0].shape[2])
-            batch_arr = np.empty((len(chunk_tensors), c_dim, h_dim, max_w), dtype=np.float32)
-            for k, (ten, ow) in enumerate(zip(chunk_tensors, orig_ws)):
-                batch_arr[k, :, :, :ow] = ten[0]
-                if ow < max_w:
-                    batch_arr[k, :, :, ow:] = ten[0, :, :, -1:]
-
-            try:
-                raw_outputs = self.session.run(self.output_names, {self.input_name: batch_arr})
-                if len(raw_outputs) < 2:
-                    raise ValueError("unexpected batched output count")
-                st_batch = np.asarray(raw_outputs[0], dtype=np.float32)
-                sc_batch = np.asarray(raw_outputs[1], dtype=np.float32)
-                if (
-                    st_batch.ndim != 3
-                    or sc_batch.ndim != 3
-                    or st_batch.shape[0] != len(chunk_tensors)
-                    or sc_batch.shape[0] != len(chunk_tensors)
-                    or st_batch.shape[2] != sc_batch.shape[2]
-                ):
-                    raise ValueError("unexpected batched output shape")
-            except Exception:
-                self._batch_rejected = True
-                for i in idxs:
-                    results[i] = self._run_strip_single(items[i][0])
-                continue
-
-            out_t = int(st_batch.shape[2])
-            for k, i in enumerate(idxs):
-                ow = orig_ws[k]
-                orig_t = max(1, min(out_t, int(round(ow * out_t / max_w)))) if ow < max_w else out_t
-                results[i] = (st_batch[k, :, :orig_t], sc_batch[k, :, :orig_t])
+            self._run_strip_chunk(items, order[start : start + bs], results)
 
         return [r for r in results if r is not None]
 
@@ -1140,8 +1157,8 @@ class OnnxStyleEngine:
         if len(pending) >= 4 and self.power_mode != "quiet":
             max_workers = min(6, os.cpu_count() or 2, len(pending))
             if max_workers > 1:
-                with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                    results = list(executor.map(lambda item: self.classify_line_script(item[1]), pending))
+                executor = _get_style_pool(max_workers)
+                results = list(executor.map(lambda item: self.classify_line_script(item[1]), pending))
                 for (ln, _), res in zip(pending, results):
                     out[ln.id] = res
                 return out

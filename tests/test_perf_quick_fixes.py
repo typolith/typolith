@@ -322,7 +322,19 @@ def test_style_onnx_device_cuda_batch_and_shared_pool(
     eng = OnnxStyleEngine(model_path=model, device="cuda:1", allow_missing=False)
     assert eng.requested_device == "cuda:1"
     assert eng._resolve_batch_size() == 24
-    assert created_specs == [[("CUDAExecutionProvider", {"device_id": 1}), "CPUExecutionProvider"]]
+    assert created_specs == [
+        [
+            (
+                "CUDAExecutionProvider",
+                {
+                    "cudnn_conv_algo_search": "HEURISTIC",
+                    "arena_extend_strategy": "kSameAsRequested",
+                    "device_id": 1,
+                },
+            ),
+            "CPUExecutionProvider",
+        ]
+    ]
 
     # CPU device creates separate cache entry.
     OnnxStyleEngine(model_path=model, device="cpu", allow_missing=False)

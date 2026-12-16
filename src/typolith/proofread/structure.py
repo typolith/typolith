@@ -353,9 +353,65 @@ _CS_DISTINCT_CHARS = frozenset(
 )
 
 
+_CYRILLIC_SUPERSCRIPT_MAP: dict[str, str] = {
+    "\u2de0": "б",
+    "\u2de1": "в",
+    "\u2de2": "г",
+    "\u2de3": "д",
+    "\u2de4": "ж",
+    "\u2de5": "з",
+    "\u2de6": "к",
+    "\u2de7": "л",
+    "\u2de8": "м",
+    "\u2de9": "н",
+    "\u2dea": "о",
+    "\u2deb": "п",
+    "\u2dec": "р",
+    "\u2ded": "с",
+    "\u2dee": "т",
+    "\u2def": "х",
+    "\u2df0": "ц",
+    "\u2df1": "ч",
+    "\u2df2": "ш",
+    "\u2df3": "щ",
+    "\u2df4": "ѳ",
+    "\u2df5": "ст",
+    "\u2df6": "а",
+    "\u2df7": "е",
+    "\u2df8": "ꙋ",
+    "\u2df9": "у",
+    "\u2dfa": "ѣ",
+    "\u2dfb": "ю",
+    "\u2dfc": "я",
+    "\u2dfd": "ѧ",
+    "\u2dfe": "ѫ",
+    "\u2dff": "ѩ",
+}
+_PRESERVE_INTEGRAL_DIACRITIC_CYR = frozenset({"й", "Й", "ў", "Ў", "ї", "Ї", "ѷ", "Ѷ", "ё", "Ё"})
+
+
 def _strip_combining(text: str) -> str:
     decomposed = unicodedata.normalize("NFKD", text)
     return "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+
+
+def _collation_plain_text(word: str) -> str:
+    """Normalize text for alphabetical collation while keeping й/ў/ї/ѷ and superscripts."""
+    nfc = unicodedata.normalize("NFC", word)
+    out: list[str] = []
+    for ch in nfc:
+        sup = _CYRILLIC_SUPERSCRIPT_MAP.get(ch)
+        if sup is not None:
+            out.append(sup)
+            continue
+        if ch in _PRESERVE_INTEGRAL_DIACRITIC_CYR:
+            out.append(ch)
+            continue
+        decomp = unicodedata.normalize("NFKD", ch)
+        for sub in decomp:
+            if unicodedata.category(sub) != "Mn":
+                out.append(sub)
+    return "".join(out).lower()
 
 
 def _is_letter_or_mark(ch: str) -> bool:
@@ -1017,7 +1073,7 @@ def alphabet_sort_key(
     """Compute historical alphabetical collation key (primary letter ranks)."""
     resolved = resolve_alphabet_profile(profile, script_profile=script_profile)
     rank_map = _RANK_MAPS[resolved]
-    plain = _strip_combining(word).lower()
+    plain = _collation_plain_text(word)
 
     if resolved in {"cu-synodal", "sreznevsky"}:
         plain = plain.replace("оу", "ꙋ")

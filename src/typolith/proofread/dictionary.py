@@ -640,18 +640,28 @@ def _build_parsed_entry(
         book_hyphenated=book_hyphenated,
     )
     headword = unicodedata.normalize("NFC", str(headword_info["headword"]))
-    norm_hw = _norm_key(headword)
-
-    hw_pos = raw_text.find(headword)
-    after_hw = raw_text[hw_pos + len(headword) :] if hw_pos >= 0 else raw_text
-
-    # Fallback when line-break hyphen on headword itself was merged during dehyphenation
-    if hw_pos < 0 and raw_text:
+    headword_match = headword.rstrip("".join(_BREAK_HYPHENS)) or headword
+    hw_pos = raw_text.find(headword_match)
+    if hw_pos >= 0:
+        end_pos = hw_pos + len(headword_match)
+        if end_pos < len(raw_text) and not (
+            raw_text[end_pos].isspace() or raw_text[end_pos] in ",.;:!?()[]«»„“—–-\"'"
+        ):
+            ext_m = re.match(r"[^\s,;:!?()\[\]«»„“]+", raw_text[end_pos:])
+            if ext_m:
+                end_pos += ext_m.end()
+        headword = unicodedata.normalize("NFC", raw_text[hw_pos:end_pos])
+        after_hw = raw_text[end_pos:]
+    elif raw_text:
         tok_m = re.match(r"^\s*([^\s,;:!?()«»„“]+)", raw_text)
         if tok_m:
             headword = unicodedata.normalize("NFC", tok_m.group(1))
-            norm_hw = _norm_key(headword)
             after_hw = raw_text[tok_m.end() :]
+        else:
+            after_hw = raw_text
+    else:
+        after_hw = raw_text
+    norm_hw = _norm_key(headword)
 
     variants, grammar_labels, body_text = _extract_variants_and_grammar(
         after_hw, resolved_profile=resolved_profile

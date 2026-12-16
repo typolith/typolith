@@ -6,7 +6,8 @@ import importlib.util
 import json
 import math
 import os
-from collections import Counter
+import threading
+from collections import Counter, OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,7 @@ import numpy as np
 from PIL import Image
 
 from typolith.engines.geometry import raise_polygon_top
+from typolith.engines.memory_budget import register_session_cache_clearer
 from typolith.engines.optical import (
     PowerMode,
     _normalize_device_from_providers,
@@ -47,7 +49,20 @@ REGION_CLASSES: tuple[str, ...] = (
 RUBRIC_CHANNEL_IDX = len(REGION_CLASSES)
 PAGE_FRAME_CHANNEL_IDX = len(REGION_CLASSES) + 1
 
-_SESSION_CACHE: dict[tuple[Any, ...], tuple[Any, dict[str, Any]]] = {}
+_MAX_SESSION_CACHE = 8
+_SESSION_CACHE_LOCK = threading.Lock()
+_SESSION_CACHE: OrderedDict[tuple[Any, ...], tuple[Any, dict[str, Any]]] = OrderedDict()
+
+
+def clear_layout_session_cache() -> int:
+    """Clear cached ONNX Runtime layout sessions and return the count cleared."""
+    with _SESSION_CACHE_LOCK:
+        count = len(_SESSION_CACHE)
+        _SESSION_CACHE.clear()
+        return count
+
+
+register_session_cache_clearer(clear_layout_session_cache)
 
 
 def _sigmoid(arr: np.ndarray) -> np.ndarray:
@@ -1450,7 +1465,10 @@ class OnnxLayoutEngine:
             tuple(providers),
             self.requested_device,
         )
-        cached = _SESSION_CACHE.get(cache_key)
+        with _SESSION_CACHE_LOCK:
+            cached = _SESSION_CACHE.get(cache_key)
+            if cached is not None:
+                _SESSION_CACHE.move_to_end(cache_key)
         if cached is not None:
             self.session, self.meta = cached
         else:
@@ -1469,11 +1487,19 @@ class OnnxLayoutEngine:
             session = ort.InferenceSession(
                 str(self.model_path),
                 sess_options=sess_options,
-                providers=build_ort_provider_specs(providers, device=self.requested_device),
+                providers=build_ort_provider_specs(providers, device=self.requested_device, tune_cuda=True),
             )
             meta = _load_layout_meta(self.model_path)
-            _SESSION_CACHE[cache_key] = (session, meta)
-            self.session, self.meta = session, meta
+            with _SESSION_CACHE_LOCK:
+                existing = _SESSION_CACHE.get(cache_key)
+                if existing is not None:
+                    _SESSION_CACHE.move_to_end(cache_key)
+                    self.session, self.meta = existing
+                else:
+                    _SESSION_CACHE[cache_key] = (session, meta)
+                    while len(_SESSION_CACHE) > _MAX_SESSION_CACHE:
+                        _SESSION_CACHE.popitem(last=False)
+                    self.session, self.meta = session, meta
 
         self.input_name = self.session.get_inputs()[0].name
         self.output_names = [o.name for o in self.session.get_outputs()]

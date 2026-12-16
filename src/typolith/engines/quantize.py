@@ -61,16 +61,27 @@ def resolve_requested_device(device: str | None = None) -> str:
 def build_ort_provider_specs(
     providers: Sequence[str],
     device: str | None = None,
+    *,
+    tune_cuda: bool = False,
 ) -> list[str | tuple[str, dict[str, Any]]]:
-    """Attach CUDA ``device_id`` options when an indexed ``cuda:<idx>`` device is requested."""
+    """Attach CUDA device/runtime options for ONNX Runtime providers."""
     req = resolve_requested_device(device)
     cuda_dev_id: int | None = None
     if req.startswith("cuda:") and req[5:].isdigit():
         cuda_dev_id = int(req[5:])
     specs: list[str | tuple[str, dict[str, Any]]] = []
     for p in providers:
-        if p == "CUDAExecutionProvider" and cuda_dev_id is not None:
-            specs.append(("CUDAExecutionProvider", {"device_id": cuda_dev_id}))
+        if p == "CUDAExecutionProvider":
+            opts: dict[str, Any] = {}
+            if tune_cuda:
+                opts["cudnn_conv_algo_search"] = "HEURISTIC"
+                opts["arena_extend_strategy"] = "kSameAsRequested"
+            if cuda_dev_id is not None:
+                opts["device_id"] = cuda_dev_id
+            if opts:
+                specs.append(("CUDAExecutionProvider", opts))
+            else:
+                specs.append(p)
         else:
             specs.append(p)
     return specs

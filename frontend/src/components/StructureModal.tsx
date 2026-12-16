@@ -23,7 +23,7 @@ import {
   Upload,
   WrapText,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { extractApiError, formatUserError } from "../errors";
 import type { Messages } from "../i18n";
 import { apiUrl } from "../platform";
@@ -171,6 +171,8 @@ export function StructureModal({
     "dropvyaz"
   );
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [debouncedEntriesQuery, setDebouncedEntriesQuery] = useState("");
+  const entriesAbortRef = useRef<AbortController | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -266,20 +268,38 @@ export function StructureModal({
       excludeApp: boolean,
       query: string
     ) => {
+      if (entriesAbortRef.current) {
+        entriesAbortRef.current.abort();
+      }
+      const controller = new AbortController();
+      entriesAbortRef.current = controller;
       setLoading(true);
       setError(null);
       try {
         const res = await fetch(
           apiUrl(
             `/api/project/dictionary-entries?alphabet=${encodeURIComponent(profile)}&layout_mode=${encodeURIComponent(layout)}&exclude_apparatus=${excludeApp ? "true" : "false"}&dehyphenate=true&q=${encodeURIComponent(query)}&limit=150`
-          )
+          ),
+          { signal: controller.signal }
         );
         if (!res.ok) throw await extractApiError(res, lang, "structure");
-        setEntriesData((await res.json()) as DictionaryEntriesResponse);
+        const payload = (await res.json()) as DictionaryEntriesResponse;
+        if (!controller.signal.aborted) {
+          setEntriesData(payload);
+        }
       } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return;
+        }
+        if (err instanceof Error && err.name === "AbortError") {
+          return;
+        }
         setError(formatUserError(err, lang, "structure"));
       } finally {
-        setLoading(false);
+        if (entriesAbortRef.current === controller) {
+          entriesAbortRef.current = null;
+          setLoading(false);
+        }
       }
     },
     [lang]
@@ -335,17 +355,18 @@ export function StructureModal({
         const nextOverrides = (await res.json()) as DictionaryOverridesResponse;
         setOverridesData(nextOverrides);
         setExpandedSplitEntryId(null);
-        await Promise.all([
-          loadQa(alphabet, layoutMode, numberingMode, excludeApparatus),
-          loadEntries(alphabet, layoutMode, excludeApparatus, entriesQuery),
-        ]);
+        if (tab === "entries") {
+          await loadEntries(alphabet, layoutMode, excludeApparatus, debouncedEntriesQuery);
+        } else {
+          await loadQa(alphabet, layoutMode, numberingMode, excludeApparatus);
+        }
       } catch (err) {
         setError(formatUserError(err, lang, "structure"));
       } finally {
         setOverrideBusy(false);
       }
     },
-    [alphabet, layoutMode, numberingMode, excludeApparatus, entriesQuery, lang, loadQa, loadEntries]
+    [alphabet, layoutMode, numberingMode, excludeApparatus, debouncedEntriesQuery, tab, lang, loadQa, loadEntries]
   );
 
   const downloadDictionaryExport = useCallback(
@@ -1149,6 +1170,25 @@ export function StructureModal({
   }, [activePageId]);
 
   useEffect(() => {
+    if (entriesQuery === "") {
+      setDebouncedEntriesQuery("");
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setDebouncedEntriesQuery(entriesQuery);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [entriesQuery]);
+
+  useEffect(() => {
+    return () => {
+      if (entriesAbortRef.current) {
+        entriesAbortRef.current.abort();
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     if (tab === "alphabet" || tab === "entries") {
       if (!dictSettingsReady) {
         void loadDictionaryOverrides();
@@ -1157,7 +1197,7 @@ export function StructureModal({
       if (tab === "alphabet") {
         void loadQa(alphabet, layoutMode, numberingMode, excludeApparatus);
       } else {
-        void loadEntries(alphabet, layoutMode, excludeApparatus, entriesQuery);
+        void loadEntries(alphabet, layoutMode, excludeApparatus, debouncedEntriesQuery);
       }
     } else if (tab === "dehyphen" && activePageId) {
       void loadDehyphen(activePageId);
@@ -1182,7 +1222,7 @@ export function StructureModal({
     layoutMode,
     numberingMode,
     excludeApparatus,
-    entriesQuery,
+    debouncedEntriesQuery,
     activePageId,
     loadDictionaryOverrides,
     loadQa,

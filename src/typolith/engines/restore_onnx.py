@@ -99,7 +99,7 @@ def _get_restore_session(
     session = ort.InferenceSession(
         resolved,
         sess_options=sess_options,
-        providers=build_ort_provider_specs(providers, device=req_device),
+        providers=build_ort_provider_specs(providers, device=req_device, tune_cuda=True),
     )
     with _SESSION_CACHE_LOCK:
         existing = _SESSION_CACHE.get(cache_key)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -29,6 +30,19 @@ DEFAULT_DICTIONARY_SETTINGS: dict[str, Any] = {
 }
 
 VALID_OVERRIDE_ACTIONS = ("force", "suppress", "clear", "reset_overrides", "reset_all")
+
+_OVERRIDES_LOCKS_GUARD = threading.Lock()
+_OVERRIDES_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def _get_overrides_lock(path: Path) -> threading.Lock:
+    resolved = path.resolve()
+    with _OVERRIDES_LOCKS_GUARD:
+        lock = _OVERRIDES_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.Lock()
+            _OVERRIDES_LOCKS[resolved] = lock
+        return lock
 
 
 def _resolve_root(project_or_root: TypolithProject | Path | str) -> Path:
@@ -163,62 +177,64 @@ def update_dictionary_overrides(
     if action is not None and action not in VALID_OVERRIDE_ACTIONS:
         raise ValueError(f"Unsupported override action: {action!r}")
 
-    state = load_dictionary_overrides(project_or_root)
-    force = {(pair[0], pair[1]) for pair in state["force_headwords"]}
-    suppress = {(pair[0], pair[1]) for pair in state["suppress_headwords"]}
+    path = dictionary_overrides_path(project_or_root)
+    with _get_overrides_lock(path):
+        state = load_dictionary_overrides(project_or_root)
+        force = {(pair[0], pair[1]) for pair in state["force_headwords"]}
+        suppress = {(pair[0], pair[1]) for pair in state["suppress_headwords"]}
 
-    if action in ("force", "suppress", "clear"):
-        pid = page_id.strip() if isinstance(page_id, str) else ""
-        lid = line_id.strip() if isinstance(line_id, str) else ""
-        if not pid or not lid:
-            raise ValueError(f"Action {action!r} requires non-empty page_id and line_id")
-        pair = (pid, lid)
-        if action == "force":
-            force.add(pair)
-            suppress.discard(pair)
-        elif action == "suppress":
-            suppress.add(pair)
-            force.discard(pair)
-        else:
-            force.discard(pair)
-            suppress.discard(pair)
-    elif action == "reset_overrides":
-        force.clear()
-        suppress.clear()
-    elif action == "reset_all":
-        force.clear()
-        suppress.clear()
+        if action in ("force", "suppress", "clear"):
+            pid = page_id.strip() if isinstance(page_id, str) else ""
+            lid = line_id.strip() if isinstance(line_id, str) else ""
+            if not pid or not lid:
+                raise ValueError(f"Action {action!r} requires non-empty page_id and line_id")
+            pair = (pid, lid)
+            if action == "force":
+                force.add(pair)
+                suppress.discard(pair)
+            elif action == "suppress":
+                suppress.add(pair)
+                force.discard(pair)
+            else:
+                force.discard(pair)
+                suppress.discard(pair)
+        elif action == "reset_overrides":
+            force.clear()
+            suppress.clear()
+        elif action == "reset_all":
+            force.clear()
+            suppress.clear()
 
-    new_settings = dict(state["settings"])
-    if action == "reset_all":
-        new_settings = dict(DEFAULT_DICTIONARY_SETTINGS)
+        new_settings = dict(state["settings"])
+        if action == "reset_all":
+            new_settings = dict(DEFAULT_DICTIONARY_SETTINGS)
 
-    if settings is not None:
-        if not isinstance(settings, Mapping):
-            raise ValueError("settings must be a mapping")
-        for key, value in settings.items():
-            if key == "alphabet_profile":
-                if value not in VALID_ALPHABET_PROFILES:
-                    raise ValueError(f"Unsupported alphabet_profile: {value!r}")
-                new_settings[key] = value
-            elif key == "layout_mode":
-                if value not in VALID_LAYOUT_MODES:
-                    raise ValueError(f"Unsupported layout_mode: {value!r}")
-                new_settings[key] = value
-            elif key == "numbering_mode":
-                if value not in VALID_NUMBERING_MODES:
-                    raise ValueError(f"Unsupported numbering_mode: {value!r}")
-                new_settings[key] = value
-            elif key in ("exclude_apparatus", "allow_multi_alphabet"):
-                new_settings[key] = bool(value)
+        if settings is not None:
+            if not isinstance(settings, Mapping):
+                raise ValueError("settings must be a mapping")
+            for key, value in settings.items():
+                if key == "alphabet_profile":
+                    if value not in VALID_ALPHABET_PROFILES:
+                        raise ValueError(f"Unsupported alphabet_profile: {value!r}")
+                    new_settings[key] = value
+                elif key == "layout_mode":
+                    if value not in VALID_LAYOUT_MODES:
+                        raise ValueError(f"Unsupported layout_mode: {value!r}")
+                    new_settings[key] = value
+                elif key == "numbering_mode":
+                    if value not in VALID_NUMBERING_MODES:
+                        raise ValueError(f"Unsupported numbering_mode: {value!r}")
+                    new_settings[key] = value
+                elif key in ("exclude_apparatus", "allow_multi_alphabet"):
+                    new_settings[key] = bool(value)
 
-    payload = {
-        "version": 1,
-        "settings": new_settings,
-        "force_headwords": [[p, l] for p, l in sorted(force)],
-        "suppress_headwords": [[p, l] for p, l in sorted(suppress)],
-    }
-    return save_dictionary_overrides(project_or_root, payload)
+        payload = {
+            "version": 1,
+            "settings": new_settings,
+            "force_headwords": [[p, l] for p, l in sorted(force)],
+            "suppress_headwords": [[p, l] for p, l in sorted(suppress)],
+        }
+        return save_dictionary_overrides(project_or_root, payload)
 
 
 def resolve_effective_dictionary_options(

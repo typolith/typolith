@@ -2097,11 +2097,47 @@ class TypolithProject:
             split_pages.append(pid)
             created_pages.extend([id_a, id_b])
 
+    def _page_index_map(self, manifest: ProjectManifest | None = None) -> dict[str, int]:
+        m = self.manifest if manifest is None else manifest
+        cache_pages = getattr(self, "_cached_page_index_pages", None)
+        cache_map = getattr(self, "_cached_page_index_map", None)
+        if cache_pages is m.pages and isinstance(cache_map, dict) and len(cache_map) == len(m.pages):
+            return cache_map
+        idx_map = {pid: idx for idx, pid in enumerate(m.pages)}
+        self._cached_page_index_pages = m.pages
+        self._cached_page_index_map = idx_map
+        return idx_map
+
+    def _prior_candidate_page_ids(self, *, exclude_page_ids: set[str] | None = None) -> list[str]:
+        """Return manifest page IDs that may contain verified lines without loading unverified XMLs."""
+        excluded = exclude_page_ids or set()
+        pages = self.manifest.pages
+        state_db = getattr(self, "state_db", None)
+        if state_db is not None and hasattr(state_db, "list_verified_and_all_snapshot_page_ids"):
+            try:
+                ver_ids, all_snap_ids = state_db.list_verified_and_all_snapshot_page_ids()
+                ver_set = set(ver_ids)
+                return [
+                    pid
+                    for pid in pages
+                    if pid not in excluded and (pid in ver_set or pid not in all_snap_ids)
+                ]
+            except Exception:
+                pass
+        elif state_db is not None and hasattr(state_db, "list_verified_snapshot_page_ids"):
+            try:
+                snap_count, cand_pids = state_db.list_verified_snapshot_page_ids()
+                if snap_count == len(pages):
+                    return [pid for pid in cand_pids if pid not in excluded]
+            except Exception:
+                pass
+        return [pid for pid in pages if pid not in excluded]
+
     def get_page(self, page_id: str) -> Page:
         manifest = self.manifest
-        if page_id not in manifest.pages:
+        page_index = self._page_index_map(manifest).get(page_id)
+        if page_index is None:
             raise KeyError(f"Unknown page_id: {page_id}")
-        page_index = manifest.pages.index(page_id)
         xml_path = self.page_xml_dir / f"{page_id}.xml"
         snap = self.state_db.load_page_snapshot(page_id)
         if snap is not None:
@@ -2115,6 +2151,21 @@ class TypolithProject:
                 except OSError:
                     pass
                 return snap_page
+            stored_sha = meta.get("xml_sha256")
+            if stored_sha:
+                try:
+                    has_ctrl = any(
+                        ord(ch) < 32 and ch not in "\t\n\r"
+                        for reg in snap_page.regions
+                        for ln in reg.lines
+                        for ch in ln.text
+                    )
+                    if not has_ctrl:
+                        disk_sha = hashlib.sha256(xml_path.read_bytes()).hexdigest()
+                        if disk_sha == stored_sha:
+                            return snap_page
+                except OSError:
+                    pass
             try:
                 return read_page_xml(xml_path, page_id=page_id, index=page_index)
             except Exception:
@@ -2884,9 +2935,7 @@ class TypolithProject:
                 from typolith.engines.lex_checker import DocumentLexiconPrior
 
                 shared_doc_prior = DocumentLexiconPrior()
-                for existing_pid in self.manifest.pages:
-                    if existing_pid == page_id:
-                        continue
+                for existing_pid in self._prior_candidate_page_ids(exclude_page_ids={page_id}):
                     try:
                         existing_pg = self.get_page(existing_pid)
                         shared_doc_prior.observe_page(existing_pg)
@@ -3655,15 +3704,7 @@ class TypolithProject:
         from typolith.engines.lex_checker import DocumentLexiconPrior
 
         shared_doc_prior = DocumentLexiconPrior()
-        prior_pids: Sequence[str] = self.manifest.pages
-        state_db = getattr(self, "state_db", None)
-        if state_db is not None and hasattr(state_db, "list_verified_snapshot_page_ids"):
-            try:
-                snap_count, cand_pids = state_db.list_verified_snapshot_page_ids()
-                if snap_count == len(self.manifest.pages):
-                    prior_pids = cand_pids
-            except Exception:
-                prior_pids = self.manifest.pages
+        prior_pids: Sequence[str] = self._prior_candidate_page_ids()
         for existing_pid in prior_pids:
             try:
                 existing_pg = self.get_page(existing_pid)
@@ -3838,7 +3879,7 @@ class TypolithProject:
                 hasattr(optical_engine, "_has_active_book_adapter")
                 and optical_engine._has_active_book_adapter()
             )
-            and recognition_mode != "fast"
+            and recognition_mode not in {"fast", "quality"}
             and bool(getattr(optical_engine, "_has_gpu_ep", False))
             and bool(getattr(optical_engine, "_dynamic_batch", False))
             and len(pages) >= 2

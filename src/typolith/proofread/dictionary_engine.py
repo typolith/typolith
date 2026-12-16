@@ -40,6 +40,7 @@ _APPARATUS_LINE_RE = re.compile(
     r"^\s*(?:\d+\)|\*+\)|[†‡]|[\u03b1-\u03c9]\)|(?:v\.l\.|cod\.|codd\.|ms\.|mss\.|var\.|вар\.|ср\.)\s)",
     re.IGNORECASE,
 )
+_APPARATUS_SENSE_OR_CF_RE = re.compile(r"^\s*(?:\d+\)|ср\.\s)", re.IGNORECASE)
 _SUPPLEMENT_HEADING_RE = re.compile(
     r"(?:дополнен|прибавлен|приложен|addenda|supplement|corrigenda|поправк)",
     re.IGNORECASE,
@@ -216,12 +217,15 @@ def detect_apparatus_line_ids(pages: list[Page]) -> set[tuple[str, str]]:
                     flagged.add((page.id, ln.id))
 
             # (b) Bottom contiguous marker tail (e.g. '1) ...', 'v.l. ...')
+            # Numbered sense prefixes ('1)') and cross-refs ('ср.') in normal body font height are
+            # dictionary sense continuations, so require reduced type size for them.
             idx = len(lines) - 1
             while idx >= 0:
                 box = boxes[idx]
                 txt = unicodedata.normalize("NFC", lines[idx].text).strip()
                 in_bottom = True if box is None else (box[1] >= cutoff_y)
-                if in_bottom and _APPARATUS_LINE_RE.match(txt):
+                is_small = box is not None and (box[3] - box[1]) <= 0.85 * body_lh
+                if in_bottom and _APPARATUS_LINE_RE.match(txt) and (not _APPARATUS_SENSE_OR_CF_RE.match(txt) or is_small):
                     flagged.add((page.id, lines[idx].id))
                     idx -= 1
                 else:
@@ -249,16 +253,21 @@ def _line_features(
     tok: str,
     tok_start: int,
     tok_end: int,
+    *,
+    style_tok_start: int | None = None,
+    style_tok_end: int | None = None,
 ) -> dict[str, bool]:
     after_tok = trimmed[tok_end:]
     rest = after_tok.lstrip()
     first_after = after_tok[:1]
     rest_char = rest[:1]
     lstrip_offset = len(raw) - len(raw.lstrip())
+    st0 = tok_start if style_tok_start is None else style_tok_start
+    st1 = tok_end if style_tok_end is None else style_tok_end
     has_styled_lead = any(
         sp.kind in {"bold", "rubric", "spaced"}
-        and sp.offset <= lstrip_offset + tok_start + 1
-        and (sp.offset + sp.length) >= (lstrip_offset + tok_end)
+        and sp.offset <= lstrip_offset + st0 + 1
+        and (sp.offset + sp.length) >= (lstrip_offset + st1)
         for sp in ln.styles
     )
     has_entry_punct = (first_after in _ENTRY_PUNCT) or (rest_char in _ENTRY_PUNCT)
@@ -362,7 +371,7 @@ def detect_dictionary_headwords_advanced(
                 ln
                 for ln in sorted(reg.lines, key=lambda item: item.reading_order)
                 if unicodedata.normalize("NFC", ln.text).strip()
-                and (page.id, ln.id) not in apparatus_ids
+                and ((page.id, ln.id) not in apparatus_ids or (page.id, ln.id) in force_set)
             ]
             if not lines:
                 continue
@@ -562,8 +571,17 @@ def detect_dictionary_headwords_advanced(
                         )
                     continue
 
-                lead_offset = (len(trimmed) - len(scan_text)) + t_start
-                feat = _line_features(raw, scan_text, ln, tok, lead_offset if num_stripped else t_start, t_end)
+                prefix_len = len(trimmed) - len(scan_text)
+                feat = _line_features(
+                    raw,
+                    scan_text,
+                    ln,
+                    tok,
+                    t_start,
+                    t_end,
+                    style_tok_start=prefix_len + t_start,
+                    style_tok_end=prefix_len + t_end,
+                )
                 sk = alphabet_sort_key(tok, resolved, script_profile=script_profile)
                 if not sk:
                     if is_forced:
@@ -578,6 +596,7 @@ def detect_dictionary_headwords_advanced(
                     feat["styled"] or feat["punct"] or feat["grammar"]
                 )
                 looks_upper_or_styled = _is_upper_token(tok) or tok[0].isupper() or feat["styled"]
+                has_lexical_cue = _is_upper_token(tok) or feat["styled"] or feat["punct"] or feat["grammar"] or is_greek_valid
                 accepted = False
                 method = eff_mode
 
@@ -589,13 +608,15 @@ def detect_dictionary_headwords_advanced(
                         accepted = True
                         method = "first_line_indent"
                 elif eff_mode == "hanging":
-                    at_margin = off is None or off <= 0.15
-                    if at_margin and (looks_upper_or_styled or is_greek_valid):
+                    if (off is not None and off <= 0.15 and (looks_upper_or_styled or is_greek_valid)) or (
+                        off is None and has_lexical_cue
+                    ):
                         accepted = True
                         method = "hanging_indent"
                 elif eff_mode == "hanging_fit":
-                    at_margin = off is None or off <= 0.30
-                    if at_margin and (_is_upper_token(tok) or tok[0].isupper() or feat["styled"] or is_greek_valid):
+                    if (off is not None and off <= 0.30 and (looks_upper_or_styled or is_greek_valid)) or (
+                        off is None and has_lexical_cue
+                    ):
                         accepted = True
                         method = "hanging_fit"
 
@@ -711,12 +732,18 @@ def _build_block_anomalies(
             )
         k += 1
 
-    # Duplicate exact consecutive headwords inside block (ignoring numbered homonyms I, II, 1, 2...)
+    # Duplicate exact consecutive headwords inside block (ignoring numbered homonyms I, II, 1, 2... or ¹/²)
+    _HOMONYM_LEAD_RE = re.compile(r"^(?:[\u00B2\u00B3\u00B9\u2070\u2074-\u2079]+|\d+[.)])")
     for pos in range(1, len(block_indices)):
         cur = entries[block_indices[pos]]
         prev = entries[block_indices[pos - 1]]
         if cur["normalized"] == prev["normalized"]:
-            after = cur["line_text"][len(cur["headword"]) :].lstrip(" ,.")
+            cur_lt = cur["line_text"]
+            prev_lt = prev["line_text"]
+            if _HOMONYM_LEAD_RE.match(cur_lt) or _HOMONYM_LEAD_RE.match(prev_lt):
+                continue
+            hw_pos = cur_lt.find(cur["headword"])
+            after = (cur_lt[hw_pos + len(cur["headword"]) :] if hw_pos >= 0 else cur_lt).lstrip(" ,.")
             if re.match(r"^(?:[1-9]|I|II|III|IV)\b", after):
                 continue
             nxt = entries[block_indices[pos + 1]]["headword"] if pos + 1 < len(block_indices) else None

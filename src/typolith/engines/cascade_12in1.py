@@ -1706,7 +1706,7 @@ class BidirAedRescorer:
             self.session = ort.InferenceSession(
                 str(active_path),
                 sess_options=so,
-                providers=build_ort_provider_specs(resolved_providers, device=self.requested_device),
+                providers=build_ort_provider_specs(resolved_providers, device=self.requested_device, tune_cuda=True),
             )
         except Exception:
             self.precision = "fp32"

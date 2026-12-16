@@ -179,14 +179,17 @@ _DEFAULT_COREML_BATCH_SIZE = 1
 
 
 def _page_has_cinnabar_candidates(rgb_np: np.ndarray) -> bool:
-    """Quickly screen a page image on a 2x2 subsampled grid for red cinnabar candidates."""
+    """Quickly screen a downsampled page image for true cinnabar/rubric ink pixels."""
     if rgb_np.ndim < 3 or rgb_np.shape[2] < 3 or rgb_np.size == 0:
         return False
-    sub = np.asarray(rgb_np[::2, ::2], dtype=np.int16)
-    r = sub[:, :, 0]
-    g = sub[:, :, 1]
-    b = sub[:, :, 2]
-    return int(((r - g >= 18) & (r - b >= 18)).sum()) >= 3
+    from typolith.engines.geometry import is_rubric_mask
+
+    h, w = rgb_np.shape[:2]
+    stride = max(2, max(h, w) // 512)
+    sub = np.asarray(rgb_np[::stride, ::stride, :3], dtype=np.uint8)
+    if sub.size == 0:
+        return False
+    return int(is_rubric_mask(sub).sum()) >= 3
 
 
 def _load_page_rgb(
@@ -321,7 +324,7 @@ def _select_auto_cpu_precision(
         sess = ort.InferenceSession(
             str(model_file),
             sess_options=so,
-            providers=build_ort_provider_specs(cpu_providers, device=requested_device),
+            providers=build_ort_provider_specs(cpu_providers, device=requested_device, tune_cuda=True),
         )
         in_name = sess.get_inputs()[0].name
         out_name = sess.get_outputs()[0].name
@@ -768,12 +771,60 @@ def _build_coreml_static_model(
     return out_path, int(out_t)
 
 
+_PERF_CORE_COUNT_CACHE: tuple[int, int] | None = None
+
+
+def _default_cpu_cores(*, prefer_perf_cores: bool = False) -> int:
+    """Return physical performance cores on macOS when requested, respecting os.cpu_count()."""
+    global _PERF_CORE_COUNT_CACHE
+    logical_now = max(1, int(os.cpu_count() or 4))
+    if not prefer_perf_cores:
+        return logical_now
+    if _PERF_CORE_COUNT_CACHE is not None:
+        cached_logical, cached_perf = _PERF_CORE_COUNT_CACHE
+        if logical_now == cached_logical:
+            return cached_perf
+        return logical_now
+    if sys.platform == "darwin":
+        try:
+            proc_log = subprocess.run(
+                ["sysctl", "-n", "hw.ncpu"],
+                capture_output=True,
+                text=True,
+                timeout=1.0,
+            )
+            proc_perf = subprocess.run(
+                ["sysctl", "-n", "hw.perflevel0.physicalcpu"],
+                capture_output=True,
+                text=True,
+                timeout=1.0,
+            )
+            if proc_log.returncode == 0 and proc_perf.returncode == 0:
+                real_logical = int(proc_log.stdout.strip())
+                perf_cores = int(proc_perf.stdout.strip())
+                if real_logical >= 1 and perf_cores >= 1:
+                    eff_perf = min(perf_cores, real_logical)
+                    _PERF_CORE_COUNT_CACHE = (real_logical, eff_perf)
+                    return eff_perf if logical_now == real_logical else logical_now
+        except Exception:
+            pass
+    _PERF_CORE_COUNT_CACHE = (logical_now, logical_now)
+    return logical_now
+
+
 def resolve_onnx_threads(
     power_mode: PowerMode = "normal",
     cpu_count: int | None = None,
 ) -> tuple[int, int]:
     """Resolve (intra_op_num_threads, inter_op_num_threads) for an ONNX Runtime power mode."""
-    cores = max(1, int(cpu_count if cpu_count is not None else (os.cpu_count() or 4)))
+    cores = max(
+        1,
+        int(
+            cpu_count
+            if cpu_count is not None
+            else _default_cpu_cores(prefer_perf_cores=(power_mode == "max"))
+        ),
+    )
     if power_mode == "quiet":
         intra = 1 if cores <= 3 else min(2, max(1, cores // 4))
         return (intra, 1)
@@ -790,7 +841,14 @@ def resolve_onnx_line_workers(
     cpu_count: int | None = None,
 ) -> tuple[int, int]:
     """Resolve (line_workers, intra_op_num_threads) for parallel ONNX CTC line inference."""
-    cores = max(1, int(cpu_count if cpu_count is not None else (os.cpu_count() or 4)))
+    cores = max(
+        1,
+        int(
+            cpu_count
+            if cpu_count is not None
+            else _default_cpu_cores(prefer_perf_cores=(power_mode == "max"))
+        ),
+    )
     if power_mode == "quiet":
         intra, _ = resolve_onnx_threads("quiet", cpu_count=cores)
         return (1, intra)
@@ -1105,7 +1163,7 @@ class OnnxCtcOpticalEngine:
             created = ort.InferenceSession(
                 str(model_resolved),
                 sess_options=sess_options,
-                providers=build_ort_provider_specs(cpu_providers, device=self.requested_device),
+                providers=build_ort_provider_specs(cpu_providers, device=self.requested_device, tune_cuda=True),
             )
             with _OPTICAL_SESSION_CACHE_LOCK:
                 existing = _OPTICAL_SESSION_CACHE.get(cache_key)
@@ -1449,6 +1507,16 @@ class OnnxCtcOpticalEngine:
             and self.has_enc_feat_output
         )
 
+    def _aux_style_output_names(self, session: Any | None = None) -> list[str]:
+        """Return ``[primary_logits, aux_style_logits]`` skipping any intermediate ``enc_feat`` output."""
+        sess = self.session if session is None else session
+        outs = list(sess.get_outputs())
+        if not outs:
+            return [self.output_name]
+        primary = outs[0].name
+        aux = [o.name for o in outs[1:] if o.name != "enc_feat"][:1]
+        return [primary, *aux]
+
     def _run_outputs(self, tensor: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
         """Run inference returning primary CTC logits and optional aux style logits."""
         use_book_adapter = self._has_active_book_adapter()
@@ -1483,7 +1551,7 @@ class OnnxCtcOpticalEngine:
                 if bucket_w is not None:
                     try:
                         cm_sess, out_t, cm_in, _ = self._get_coreml_bucket_session(bucket_w)
-                        out_names = [o.name for o in cm_sess.get_outputs()[:2]]
+                        out_names = self._aux_style_output_names(cm_sess)
                         if orig_w < bucket_w:
                             pad_widths = [(0, 0)] * tensor.ndim
                             pad_widths[w_axis] = (0, bucket_w - orig_w)
@@ -1509,7 +1577,7 @@ class OnnxCtcOpticalEngine:
                         return logits, style_logits
                     except Exception:
                         self._coreml_enabled = False
-            out_names = [o.name for o in self.session.get_outputs()[:2]]
+            out_names = self._aux_style_output_names()
             outs = self.session.run(out_names, {self.input_name: tensor})
             logits = np.asarray(outs[0], dtype=np.float32)
             style_logits = np.asarray(outs[1], dtype=np.float32) if len(outs) >= 2 else None
@@ -2072,7 +2140,7 @@ class OnnxCtcOpticalEngine:
 
         def _infer_quality_one(
             entry: tuple[int, TextLine],
-        ) -> tuple[int, TextLine, np.ndarray, tuple[float, float], int]:
+        ) -> tuple[int, TextLine, np.ndarray, np.ndarray | None, tuple[float, float], int]:
             orig_idx, orig_line = entry
             base_crop = crops_by_id[orig_line.id]
             tx_span = _compute_tensor_content_span(base_crop.size[0], base_crop.size[1], self.meta)
@@ -2082,14 +2150,21 @@ class OnnxCtcOpticalEngine:
                 normalize_dark=normalize_dark,
                 restore_scan=restore_scan,
             )
-            lg_raw, enc = self._run_teacher_with_enc(ten)
-            lg_2d = lg_raw[0] if lg_raw.ndim == 3 else lg_raw
-            enc_2d = (enc[0] if enc.ndim == 3 else enc) if enc is not None else None
-            tea_lg_2d = (
-                self._book_adapter.adapt_logits(enc_2d, lg_2d)
-                if (self._book_adapter is not None and enc_2d is not None)
-                else lg_2d
-            )
+            aux_2d: np.ndarray | None = None
+            if self.has_aux_style_head:
+                lg_raw, aux_raw = self._run_outputs(ten)
+                tea_lg_2d = lg_raw[0] if lg_raw.ndim == 3 else lg_raw
+                if aux_raw is not None:
+                    aux_2d = aux_raw[0] if aux_raw.ndim == 3 else aux_raw
+            else:
+                lg_raw, enc = self._run_teacher_with_enc(ten)
+                lg_2d = lg_raw[0] if lg_raw.ndim == 3 else lg_raw
+                enc_2d = (enc[0] if enc.ndim == 3 else enc) if enc is not None else None
+                tea_lg_2d = (
+                    self._book_adapter.adapt_logits(enc_2d, lg_2d)
+                    if (self._book_adapter is not None and enc_2d is not None)
+                    else lg_2d
+                )
             dual_win = 0
             if _resolve_dual_view_restore_enabled() and restore_scan == "off" and measure_crop_contrast(base_crop) < 90.0:
                 flat_base, flat_ok = flatten_illumination_crop(base_crop, mode="restore")
@@ -2100,14 +2175,21 @@ class OnnxCtcOpticalEngine:
                         normalize_dark=normalize_dark,
                         restore_scan="off",
                     )
-                    aft_raw, aft_enc = self._run_teacher_with_enc(aft_ten)
-                    aft_raw_2d = aft_raw[0] if aft_raw.ndim == 3 else aft_raw
-                    aft_enc_2d = (aft_enc[0] if aft_enc.ndim == 3 else aft_enc) if aft_enc is not None else None
-                    aft_2d = (
-                        self._book_adapter.adapt_logits(aft_enc_2d, aft_raw_2d)
-                        if (self._book_adapter is not None and aft_enc_2d is not None)
-                        else aft_raw_2d
-                    )
+                    aft_aux_2d: np.ndarray | None = None
+                    if self.has_aux_style_head:
+                        aft_raw, aft_aux_raw = self._run_outputs(aft_ten)
+                        aft_2d = aft_raw[0] if aft_raw.ndim == 3 else aft_raw
+                        if aft_aux_raw is not None:
+                            aft_aux_2d = aft_aux_raw[0] if aft_aux_raw.ndim == 3 else aft_aux_raw
+                    else:
+                        aft_raw, aft_enc = self._run_teacher_with_enc(aft_ten)
+                        aft_raw_2d = aft_raw[0] if aft_raw.ndim == 3 else aft_raw
+                        aft_enc_2d = (aft_enc[0] if aft_enc.ndim == 3 else aft_enc) if aft_enc is not None else None
+                        aft_2d = (
+                            self._book_adapter.adapt_logits(aft_enc_2d, aft_raw_2d)
+                            if (self._book_adapter is not None and aft_enc_2d is not None)
+                            else aft_raw_2d
+                        )
                     raw_dec = decode_ctc_word_metrics(
                         tea_lg_2d,
                         self.meta.alphabet,
@@ -2127,8 +2209,9 @@ class OnnxCtcOpticalEngine:
                     _, v_src = select_best_dual_view(raw_dec, alt_dec)
                     if v_src == "restored":
                         tea_lg_2d = aft_2d
+                        aux_2d = aft_aux_2d
                         dual_win = 1
-            return orig_idx, orig_line, tea_lg_2d, tx_span, dual_win
+            return orig_idx, orig_line, tea_lg_2d, aux_2d, tx_span, dual_win
 
         can_batch_quality = (
             self._book_adapter is None
@@ -2152,8 +2235,17 @@ class OnnxCtcOpticalEngine:
                 )
                 prepped.append((orig_idx, orig_line, base_crop, tx_span, ten))
 
-            raw_logits_list = self._run_logits_batch([item[4] for item in prepped], batch_size=q_batch)
-            logits_2d_list = [lg[0] if lg.ndim == 3 else lg for lg in raw_logits_list]
+            if self.has_aux_style_head:
+                raw_pairs = self._run_outputs_batch([item[4] for item in prepped], batch_size=q_batch)
+                logits_2d_list = [lg[0] if lg.ndim == 3 else lg for lg, _ in raw_pairs]
+                aux_2d_list: list[np.ndarray | None] = [
+                    (aux[0] if aux.ndim == 3 else aux) if aux is not None else None
+                    for _, aux in raw_pairs
+                ]
+            else:
+                raw_logits_list = self._run_logits_batch([item[4] for item in prepped], batch_size=q_batch)
+                logits_2d_list = [lg[0] if lg.ndim == 3 else lg for lg in raw_logits_list]
+                aux_2d_list = [None] * len(prepped)
             dual_wins = [0] * len(prepped)
 
             if _resolve_dual_view_restore_enabled() and restore_scan == "off":
@@ -2172,10 +2264,23 @@ class OnnxCtcOpticalEngine:
                             cand_indices.append(pos)
                             aft_tensors.append(aft_ten)
                 if aft_tensors:
-                    aft_logits_list = self._run_logits_batch(aft_tensors, batch_size=q_batch)
-                    for pos, aft_raw in zip(cand_indices, aft_logits_list):
+                    if self.has_aux_style_head:
+                        aft_pairs = self._run_outputs_batch(aft_tensors, batch_size=q_batch)
+                        aft_iter = [
+                            (
+                                aft_raw[0] if aft_raw.ndim == 3 else aft_raw,
+                                (aft_aux[0] if aft_aux.ndim == 3 else aft_aux) if aft_aux is not None else None,
+                            )
+                            for aft_raw, aft_aux in aft_pairs
+                        ]
+                    else:
+                        aft_logits_list = self._run_logits_batch(aft_tensors, batch_size=q_batch)
+                        aft_iter = [
+                            (aft_raw[0] if aft_raw.ndim == 3 else aft_raw, None)
+                            for aft_raw in aft_logits_list
+                        ]
+                    for pos, (aft_2d, aft_aux_2d) in zip(cand_indices, aft_iter):
                         tea_lg_2d = logits_2d_list[pos]
-                        aft_2d = aft_raw[0] if aft_raw.ndim == 3 else aft_raw
                         raw_dec = decode_ctc_word_metrics(
                             tea_lg_2d,
                             self.meta.alphabet,
@@ -2195,12 +2300,13 @@ class OnnxCtcOpticalEngine:
                         _, v_src = select_best_dual_view(raw_dec, alt_dec)
                         if v_src == "restored":
                             logits_2d_list[pos] = aft_2d
+                            aux_2d_list[pos] = aft_aux_2d
                             dual_wins[pos] = 1
 
             q_results = [
-                (orig_idx, orig_line, tea_lg_2d, tx_span, dual_win)
-                for (orig_idx, orig_line, _base_crop, tx_span, _ten), tea_lg_2d, dual_win in zip(
-                    prepped, logits_2d_list, dual_wins
+                (orig_idx, orig_line, tea_lg_2d, aux_2d, tx_span, dual_win)
+                for (orig_idx, orig_line, _base_crop, tx_span, _ten), tea_lg_2d, aux_2d, dual_win in zip(
+                    prepped, logits_2d_list, aux_2d_list, dual_wins
                 )
             ]
         else:
@@ -2227,7 +2333,7 @@ class OnnxCtcOpticalEngine:
         m7_arbitrated = 0
         m7_changed = 0
 
-        for orig_idx, orig_line, tea_lg_2d, tx_span, dual_win in q_results:
+        for orig_idx, orig_line, tea_lg_2d, aux_lg_2d, tx_span, dual_win in q_results:
             dual_view_restored_wins += dual_win
             updated = self._decode_logits_to_line(
                 orig_line,
@@ -2240,6 +2346,7 @@ class OnnxCtcOpticalEngine:
                 doc_prior=doc_prior,
                 enable_lexical_checker=enable_lexical_checker,
                 lexicon_override=lexicon_override,
+                aux_style_logits=aux_lg_2d,
                 min_char_conf_out=min_char_confs,
                 max_blank_amb_out=max_blank_ambs,
                 aux_styled_out=aux_styled_ids,
@@ -3987,6 +4094,90 @@ class OnnxCtcOpticalEngine:
             return _GPU_DEFAULT_BATCH_SIZE
         return 1
 
+    def _run_logits_chunk(
+        self,
+        tensors: list[np.ndarray],
+        idxs: list[int],
+        results: list[np.ndarray | None],
+        *,
+        w_axis: int,
+        use_edge_bg: bool,
+        pad_val: float,
+        mult: int,
+    ) -> None:
+        chunk = [tensors[i] for i in idxs]
+        if len(chunk) == 1 or self._batch_rejected:
+            for i in idxs:
+                results[i] = self._run_logits(tensors[i])
+            return
+        orig_ws = [int(t.shape[w_axis]) for t in chunk]
+        raw_batch_w = max(orig_ws)
+        if raw_batch_w <= 4096 and (self._has_gpu_ep or (is_low_ram_host() and not use_edge_bg)):
+            batch_w = bucket_line_width(
+                raw_batch_w,
+                width_multiple=mult,
+                max_width=max(raw_batch_w, int(self.meta.max_width)),
+            )
+        else:
+            batch_w = raw_batch_w
+            if batch_w % mult:
+                batch_w += mult - batch_w % mult
+        sample_shape = list(chunk[0].shape[1:])
+        sample_shape[w_axis - 1] = batch_w
+        if use_edge_bg:
+            batch_arr = np.empty((len(chunk), *sample_shape), dtype=np.float32)
+        else:
+            batch_arr = np.full((len(chunk), *sample_shape), pad_val, dtype=np.float32)
+        for k, (ten, ow) in enumerate(zip(chunk, orig_ws)):
+            if self.meta.input_layout == "NCHW":
+                batch_arr[k, :, :, :ow] = ten[0]
+                if use_edge_bg and ow < batch_w:
+                    batch_arr[k, :, :, ow:] = ten[0, :, :, -1:]
+            else:
+                batch_arr[k, :, :ow, :] = ten[0]
+                if use_edge_bg and ow < batch_w:
+                    batch_arr[k, :, ow:, :] = ten[0, :, -1:, :]
+        try:
+            if batch_w >= 2048:
+                try:
+                    run_out = self.session.run(
+                        [self.output_name],
+                        {self.input_name: batch_arr},
+                        run_options=make_ort_run_options(shrink_arena=True, shrink_gpu=bool(self._has_gpu_ep)),
+                    )
+                except TypeError:
+                    run_out = self.session.run([self.output_name], {self.input_name: batch_arr})
+            else:
+                run_out = self.session.run([self.output_name], {self.input_name: batch_arr})
+            raw = np.asarray(run_out[0], dtype=np.float32)
+            if raw.ndim != 3 or raw.shape[0] != len(chunk):
+                raise ValueError("unexpected batched output shape")
+        except ValueError:
+            self._batch_rejected = True
+            for i in idxs:
+                results[i] = self._run_logits(tensors[i])
+            return
+        except Exception:
+            if len(idxs) <= 2:
+                self._batch_rejected = True
+                for i in idxs:
+                    results[i] = self._run_logits(tensors[i])
+                return
+            mid = len(idxs) // 2
+            self._run_logits_chunk(
+                tensors, idxs[:mid], results,
+                w_axis=w_axis, use_edge_bg=use_edge_bg, pad_val=pad_val, mult=mult,
+            )
+            self._run_logits_chunk(
+                tensors, idxs[mid:], results,
+                w_axis=w_axis, use_edge_bg=use_edge_bg, pad_val=pad_val, mult=mult,
+            )
+            return
+        out_t = int(raw.shape[1])
+        for k, i in enumerate(idxs):
+            orig_t = max(1, min(out_t, int(round(orig_ws[k] * out_t / batch_w))))
+            results[i] = raw[k : k + 1, :orig_t, :]
+
     def _run_logits_batch(self, tensors: list[np.ndarray], batch_size: int) -> list[np.ndarray]:
         """Run width-sorted micro-batches on a dynamic-batch session; falls back to B=1."""
         bs = max(1, int(batch_size))
@@ -4000,63 +4191,15 @@ class OnnxCtcOpticalEngine:
         order = sorted(range(len(tensors)), key=lambda i: -int(tensors[i].shape[w_axis]))
         results: list[np.ndarray | None] = [None] * len(tensors)
         for start in range(0, len(order), bs):
-            idxs = order[start : start + bs]
-            chunk = [tensors[i] for i in idxs]
-            if len(chunk) == 1 or self._batch_rejected:
-                for i in idxs:
-                    results[i] = self._run_logits(tensors[i])
-                continue
-            orig_ws = [int(t.shape[w_axis]) for t in chunk]
-            raw_batch_w = max(orig_ws)
-            if raw_batch_w <= 4096 and is_low_ram_host() and not use_edge_bg and not self._has_gpu_ep:
-                batch_w = bucket_line_width(
-                    raw_batch_w,
-                    width_multiple=mult,
-                    max_width=max(raw_batch_w, int(self.meta.max_width)),
-                )
-            else:
-                batch_w = raw_batch_w
-                if batch_w % mult:
-                    batch_w += mult - batch_w % mult
-            sample_shape = list(chunk[0].shape[1:])
-            sample_shape[w_axis - 1] = batch_w
-            if use_edge_bg:
-                batch_arr = np.empty((len(chunk), *sample_shape), dtype=np.float32)
-            else:
-                batch_arr = np.full((len(chunk), *sample_shape), pad_val, dtype=np.float32)
-            for k, (ten, ow) in enumerate(zip(chunk, orig_ws)):
-                if self.meta.input_layout == "NCHW":
-                    batch_arr[k, :, :, :ow] = ten[0]
-                    if use_edge_bg and ow < batch_w:
-                        batch_arr[k, :, :, ow:] = ten[0, :, :, -1:]
-                else:
-                    batch_arr[k, :, :ow, :] = ten[0]
-                    if use_edge_bg and ow < batch_w:
-                        batch_arr[k, :, ow:, :] = ten[0, :, -1:, :]
-            try:
-                if batch_w >= 2048:
-                    try:
-                        run_out = self.session.run(
-                            [self.output_name],
-                            {self.input_name: batch_arr},
-                            run_options=make_ort_run_options(shrink_arena=True),
-                        )
-                    except TypeError:
-                        run_out = self.session.run([self.output_name], {self.input_name: batch_arr})
-                else:
-                    run_out = self.session.run([self.output_name], {self.input_name: batch_arr})
-                raw = np.asarray(run_out[0], dtype=np.float32)
-                if raw.ndim != 3 or raw.shape[0] != len(chunk):
-                    raise ValueError("unexpected batched output shape")
-            except Exception:
-                self._batch_rejected = True
-                for i in idxs:
-                    results[i] = self._run_logits(tensors[i])
-                continue
-            out_t = int(raw.shape[1])
-            for k, i in enumerate(idxs):
-                orig_t = max(1, min(out_t, int(round(orig_ws[k] * out_t / batch_w))))
-                results[i] = raw[k : k + 1, :orig_t, :]
+            self._run_logits_chunk(
+                tensors,
+                order[start : start + bs],
+                results,
+                w_axis=w_axis,
+                use_edge_bg=use_edge_bg,
+                pad_val=pad_val,
+                mult=mult,
+            )
         return [r for r in results if r is not None]
 
     def _run_logits_batch_coreml(
@@ -4103,6 +4246,99 @@ class OnnxCtcOpticalEngine:
             sliced.append(raw[idx : idx + 1, :orig_t, :])
         return sliced
 
+    def _run_outputs_chunk(
+        self,
+        tensors: list[np.ndarray],
+        idxs: list[int],
+        results: list[tuple[np.ndarray, np.ndarray | None] | None],
+        *,
+        out_names: list[str],
+        w_axis: int,
+        use_edge_bg: bool,
+        pad_val: float,
+        mult: int,
+    ) -> None:
+        chunk = [tensors[i] for i in idxs]
+        if len(chunk) == 1 or self._batch_rejected:
+            for i in idxs:
+                results[i] = self._run_outputs(tensors[i])
+            return
+        orig_ws = [int(t.shape[w_axis]) for t in chunk]
+        raw_batch_w = max(orig_ws)
+        if raw_batch_w <= 4096 and (self._has_gpu_ep or (is_low_ram_host() and not use_edge_bg)):
+            batch_w = bucket_line_width(
+                raw_batch_w,
+                width_multiple=mult,
+                max_width=max(raw_batch_w, int(self.meta.max_width)),
+            )
+        else:
+            batch_w = raw_batch_w
+            if batch_w % mult:
+                batch_w += mult - batch_w % mult
+        sample_shape = list(chunk[0].shape[1:])
+        sample_shape[w_axis - 1] = batch_w
+        if use_edge_bg:
+            batch_arr = np.empty((len(chunk), *sample_shape), dtype=np.float32)
+        else:
+            batch_arr = np.full((len(chunk), *sample_shape), pad_val, dtype=np.float32)
+        for k, (ten, ow) in enumerate(zip(chunk, orig_ws)):
+            if self.meta.input_layout == "NCHW":
+                batch_arr[k, :, :, :ow] = ten[0]
+                if use_edge_bg and ow < batch_w:
+                    batch_arr[k, :, :, ow:] = ten[0, :, :, -1:]
+            else:
+                batch_arr[k, :, :ow, :] = ten[0]
+                if use_edge_bg and ow < batch_w:
+                    batch_arr[k, :, ow:, :] = ten[0, :, -1:, :]
+        try:
+            if batch_w >= 2048:
+                try:
+                    outs = self.session.run(
+                        out_names,
+                        {self.input_name: batch_arr},
+                        run_options=make_ort_run_options(shrink_arena=True, shrink_gpu=bool(self._has_gpu_ep)),
+                    )
+                except TypeError:
+                    outs = self.session.run(out_names, {self.input_name: batch_arr})
+            else:
+                outs = self.session.run(out_names, {self.input_name: batch_arr})
+            raw0 = np.asarray(outs[0], dtype=np.float32)
+            if raw0.ndim != 3 or raw0.shape[0] != len(chunk):
+                raise ValueError("unexpected batched output shape")
+            raw1 = np.asarray(outs[1], dtype=np.float32) if len(outs) >= 2 else None
+            if raw1 is not None and (raw1.ndim != 3 or raw1.shape[0] != len(chunk)):
+                raw1 = None
+        except ValueError:
+            self._batch_rejected = True
+            for i in idxs:
+                results[i] = self._run_outputs(tensors[i])
+            return
+        except Exception:
+            if len(idxs) <= 2:
+                self._batch_rejected = True
+                for i in idxs:
+                    results[i] = self._run_outputs(tensors[i])
+                return
+            mid = len(idxs) // 2
+            self._run_outputs_chunk(
+                tensors, idxs[:mid], results,
+                out_names=out_names, w_axis=w_axis, use_edge_bg=use_edge_bg, pad_val=pad_val, mult=mult,
+            )
+            self._run_outputs_chunk(
+                tensors, idxs[mid:], results,
+                out_names=out_names, w_axis=w_axis, use_edge_bg=use_edge_bg, pad_val=pad_val, mult=mult,
+            )
+            return
+        out_t = int(raw0.shape[1])
+        for k, i in enumerate(idxs):
+            orig_t = max(1, min(out_t, int(round(orig_ws[k] * out_t / batch_w))))
+            aux_k = None
+            if raw1 is not None:
+                aux_t = int(raw1.shape[1])
+                aux_orig_t = max(1, min(aux_t, int(round(orig_ws[k] * aux_t / batch_w))))
+                aux_k = raw1[k : k + 1, :aux_orig_t, :]
+            results[i] = (raw0[k : k + 1, :orig_t, :], aux_k)
+
     def _run_outputs_batch(
         self,
         tensors: list[np.ndarray],
@@ -4119,57 +4355,20 @@ class OnnxCtcOpticalEngine:
         use_edge_bg = getattr(self.meta, "pad_mode", "constant") == "edge_bg"
         pad_val = _compute_line_pad_value(self.meta)
         mult = max(1, int(self.meta.width_multiple))
-        out_names = [o.name for o in self.session.get_outputs()[:2]]
+        out_names = self._aux_style_output_names()
         order = sorted(range(len(tensors)), key=lambda i: -int(tensors[i].shape[w_axis]))
         results: list[tuple[np.ndarray, np.ndarray | None] | None] = [None] * len(tensors)
         for start in range(0, len(order), bs):
-            idxs = order[start : start + bs]
-            chunk = [tensors[i] for i in idxs]
-            if len(chunk) == 1 or self._batch_rejected:
-                for i in idxs:
-                    results[i] = self._run_outputs(tensors[i])
-                continue
-            orig_ws = [int(t.shape[w_axis]) for t in chunk]
-            batch_w = max(orig_ws)
-            if batch_w % mult:
-                batch_w += mult - batch_w % mult
-            sample_shape = list(chunk[0].shape[1:])
-            sample_shape[w_axis - 1] = batch_w
-            if use_edge_bg:
-                batch_arr = np.empty((len(chunk), *sample_shape), dtype=np.float32)
-            else:
-                batch_arr = np.full((len(chunk), *sample_shape), pad_val, dtype=np.float32)
-            for k, (ten, ow) in enumerate(zip(chunk, orig_ws)):
-                if self.meta.input_layout == "NCHW":
-                    batch_arr[k, :, :, :ow] = ten[0]
-                    if use_edge_bg and ow < batch_w:
-                        batch_arr[k, :, :, ow:] = ten[0, :, :, -1:]
-                else:
-                    batch_arr[k, :, :ow, :] = ten[0]
-                    if use_edge_bg and ow < batch_w:
-                        batch_arr[k, :, ow:, :] = ten[0, :, -1:, :]
-            try:
-                outs = self.session.run(out_names, {self.input_name: batch_arr})
-                raw0 = np.asarray(outs[0], dtype=np.float32)
-                if raw0.ndim != 3 or raw0.shape[0] != len(chunk):
-                    raise ValueError("unexpected batched output shape")
-                raw1 = np.asarray(outs[1], dtype=np.float32) if len(outs) >= 2 else None
-                if raw1 is not None and (raw1.ndim != 3 or raw1.shape[0] != len(chunk)):
-                    raw1 = None
-            except Exception:
-                self._batch_rejected = True
-                for i in idxs:
-                    results[i] = self._run_outputs(tensors[i])
-                continue
-            out_t = int(raw0.shape[1])
-            for k, i in enumerate(idxs):
-                orig_t = max(1, min(out_t, int(round(orig_ws[k] * out_t / batch_w))))
-                aux_k = None
-                if raw1 is not None:
-                    aux_t = int(raw1.shape[1])
-                    aux_orig_t = max(1, min(aux_t, int(round(orig_ws[k] * aux_t / batch_w))))
-                    aux_k = raw1[k : k + 1, :aux_orig_t, :]
-                results[i] = (raw0[k : k + 1, :orig_t, :], aux_k)
+            self._run_outputs_chunk(
+                tensors,
+                order[start : start + bs],
+                results,
+                out_names=out_names,
+                w_axis=w_axis,
+                use_edge_bg=use_edge_bg,
+                pad_val=pad_val,
+                mult=mult,
+            )
         return [r for r in results if r is not None]
 
     def _run_outputs_batch_coreml(
@@ -4208,7 +4407,7 @@ class OnnxCtcOpticalEngine:
                     batch_arr[idx, :, ow:, :] = ten[0, :, -1:, :]
 
         cm_sess, out_t, cm_in, _ = self._get_coreml_bucket_session(int(bucket_w), batch_size=bs)
-        out_names = [o.name for o in cm_sess.get_outputs()[:2]]
+        out_names = self._aux_style_output_names(cm_sess)
         outs = cm_sess.run(out_names, {cm_in: batch_arr})
         raw0 = np.asarray(outs[0], dtype=np.float32)
         if raw0.ndim == 2:
@@ -4429,6 +4628,7 @@ class OnnxCtcOpticalEngine:
         book_m7_context: Any | None = None,
         recognition_mode: RecognitionMode = "auto",
     ) -> list[TextLine]:
+        self.last_pass1_line_records = {}
         rgb_img, rgb_np = _load_page_rgb(image_path, page_image)
         if book_m7_context is not None and not bool(getattr(book_m7_context, "active", True)):
             book_m7_context = None
@@ -4692,7 +4892,7 @@ class OnnxCtcOpticalEngine:
                         )
                         for (idx, line, _, x_span), (lg, aux_lg) in zip(chunk, out_pairs):
                             raw_results.append((idx, line, lg, aux_lg, x_span))
-                    cpu_out_names = [o.name for o in self.session.get_outputs()[:2]] if self.has_aux_style_head else [self.output_name]
+                    cpu_out_names = self._aux_style_output_names() if self.has_aux_style_head else [self.output_name]
                     for idx, line, ten, x_span in cpu_overflow:
                         cpu_outs = self.session.run(cpu_out_names, {self.input_name: ten})
                         lg = np.asarray(cpu_outs[0], dtype=np.float32)
