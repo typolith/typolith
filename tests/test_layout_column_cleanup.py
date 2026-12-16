@@ -7,6 +7,7 @@ import pytest
 from PIL import Image
 
 from typolith.engines.layout_column_cleanup import (
+    detect_ink_vertical_rule_barrier,
     detect_ink_vertical_rules,
     detect_virtual_column_gutters,
     erase_vertical_separators,
@@ -14,6 +15,7 @@ from typolith.engines.layout_column_cleanup import (
     filter_bleedthrough_ghost_lines,
     split_pre_lines_at_virtual_gutters,
 )
+from typolith.engines.preprocess import _estimate_mask_bg_rgb
 
 ORIG_W = 1000
 ORIG_H = 1200
@@ -255,3 +257,133 @@ def test_filter_bleedthrough_ghost_lines() -> None:
         pale_lines.append(_line_with_contrast(100, y, 35.0))
         y += 28
     assert len(filter_bleedthrough_ghost_lines(pale_lines, pale)) == 16
+
+
+def test_virtual_gutter_wide_vostokov_gutter() -> None:
+    page = _make_two_column_page(dx=6.0, gutter_w=72)
+    p_base = _make_p_base_two_column(dx=6.0, gutter_w=72)
+
+    v_barrier, v_seps_grid, v_gutters_orig = detect_virtual_column_gutters(
+        page, p_base, 1.0, 1.0, OUT_STRIDE, []
+    )
+    assert len(v_seps_grid) == 1
+    assert len(v_gutters_orig) == 1
+    assert v_barrier.any()
+
+    merged = _make_pre_line(0, 80, ORIG_W - 80, 600)
+    out = split_pre_lines_at_virtual_gutters([merged], v_gutters_orig, page, ORIG_W)
+    assert len(out) == 2
+    left, right = sorted(out, key=lambda pl: pl["x0"])
+    assert left["x1"] < right["x0"]
+    assert len(left["bl_orig"]) >= 2
+    assert len(right["bl_orig"]) >= 2
+
+
+def _make_two_column_page_with_ink_rule(dx: float) -> tuple[np.ndarray, np.ndarray]:
+    page = np.full((ORIG_H, ORIG_W), 242, dtype=np.uint8)
+    y_mid = ORIG_H / 2.0
+    for y in range(120, ORIG_H - 120, 24):
+        page[y : y + 10, 80:488] = 40
+        page[y : y + 10, 512:920] = 40
+    for y in range(100, 1100):
+        rx = int(round(500 + dx * ((y - y_mid) / ORIG_H)))
+        page[y, rx - 1 : rx + 2] = 30
+
+    p_base = np.zeros((GRID_H, GRID_W), dtype=np.float32)
+    for gy in range(30, GRID_H - 30, 6):
+        p_base[gy : gy + 2, 20:122] = 0.9
+        p_base[gy : gy + 2, 128 : GRID_W - 20] = 0.9
+    return page, p_base
+
+
+@pytest.mark.parametrize("dx", [0.0, 10.0])
+def test_ink_vertical_rule_barrier_straight_and_tilted(dx: float) -> None:
+    page, p_base = _make_two_column_page_with_ink_rule(dx)
+
+    r_barrier, r_seps_grid, r_gutters_orig = detect_ink_vertical_rule_barrier(
+        page, p_base, 1.0, 1.0, OUT_STRIDE
+    )
+    assert len(r_seps_grid) == 1
+    assert len(r_gutters_orig) == 1
+    assert r_barrier.any()
+    assert r_gutters_orig[0].get("is_ink_rule") == 1.0
+
+    merged = _make_pre_line(0, 80, ORIG_W - 80, 600)
+    out = split_pre_lines_at_virtual_gutters([merged], r_gutters_orig, page, ORIG_W)
+    assert len(out) == 2
+    left, right = sorted(out, key=lambda pl: pl["x0"])
+    assert abs(left["x1"] - 500) < 25
+    assert abs(right["x0"] - 500) < 25
+
+    single = np.full((ORIG_H, ORIG_W), 240, dtype=np.uint8)
+    for y in range(120, ORIG_H - 120, 24):
+        single[y : y + 10, 80 : ORIG_W - 80] = 35
+    single_p_base = np.zeros((GRID_H, GRID_W), dtype=np.float32)
+    for gy in range(30, GRID_H - 30, 6):
+        single_p_base[gy : gy + 2, 20 : GRID_W - 20] = 0.9
+
+    s_barrier, s_seps_grid, s_gutters_orig = detect_ink_vertical_rule_barrier(
+        single, single_p_base, 1.0, 1.0, OUT_STRIDE
+    )
+    assert not s_barrier.any()
+    assert s_seps_grid == []
+    assert s_gutters_orig == []
+
+
+def test_estimate_mask_bg_rgb_parity() -> None:
+    rng = np.random.default_rng(0)
+    crop = np.empty((80, 900, 3), dtype=np.uint8)
+    crop[:, :, 0] = 235
+    crop[:, :, 1] = 228
+    crop[:, :, 2] = 215
+    noise = rng.integers(-6, 7, size=crop.shape, dtype=np.int16)
+    crop = np.clip(crop.astype(np.int16) + noise, 0, 255).astype(np.uint8)
+    crop[10:30, 100:400] = (30, 30, 30)
+    crop[50:70, 500:800] = (30, 30, 30)
+
+    mask = np.ones((80, 900), dtype=bool)
+    mask[10:30, 100:400] = False
+    mask[50:70, 500:800] = False
+
+    est = _estimate_mask_bg_rgb(crop, mask)
+    ref = np.percentile(crop[mask], 80.0, axis=0)
+    for ch in range(3):
+        assert abs(float(est[ch]) - float(ref[ch])) <= 2.0
+
+    assert _estimate_mask_bg_rgb(np.zeros((0, 0, 3), dtype=np.uint8), None) == (255, 255, 255)
+
+
+def test_virtual_gutter_offcenter_wide_valley_centers_and_covers_header_body() -> None:
+    page = np.full((2000, 2000), 240, dtype=np.uint8)
+    page[120:150, 700:1300] = 35
+    for y in range(200, 1840, 40):
+        page[y : y + 20, 160:820] = 35
+        if y < 1100:
+            page[y : y + 20, 870:1820] = 35
+        else:
+            page[y : y + 20, 870:985] = 35
+            page[y : y + 20, 1025:1820] = 35
+
+    grid = 2000 // OUT_STRIDE
+    p_base = np.zeros((grid, grid), dtype=np.float32)
+    p_base[120 // OUT_STRIDE : 150 // OUT_STRIDE, 700 // OUT_STRIDE : 1300 // OUT_STRIDE] = 0.9
+    for y in range(200, 1840, 40):
+        gy0 = y // OUT_STRIDE
+        gy1 = (y + 20) // OUT_STRIDE
+        p_base[gy0:gy1, 160 // OUT_STRIDE : 820 // OUT_STRIDE] = 0.9
+        if y < 1100:
+            p_base[gy0:gy1, 870 // OUT_STRIDE : 1820 // OUT_STRIDE] = 0.9
+        else:
+            p_base[gy0:gy1, 870 // OUT_STRIDE : 985 // OUT_STRIDE] = 0.9
+            p_base[gy0:gy1, 1025 // OUT_STRIDE : 1820 // OUT_STRIDE] = 0.9
+
+    v_barrier, v_seps_grid, v_gutters_orig = detect_virtual_column_gutters(
+        page, p_base, 1.0, 1.0, OUT_STRIDE, []
+    )
+    assert len(v_seps_grid) == 1
+    assert len(v_gutters_orig) == 1
+    assert v_barrier.any()
+    g = v_gutters_orig[0]
+    assert abs(g["x_top"] - 845.0) <= 12.0
+    assert abs(g["x_bot"] - 845.0) <= 12.0
+    assert g["y_bot"] - g["y_top"] >= 0.80 * (1840 - 200)

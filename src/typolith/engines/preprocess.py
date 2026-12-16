@@ -34,16 +34,26 @@ def _non_mask_pixels(rgb: np.ndarray) -> np.ndarray:
 
 def _estimate_mask_bg_rgb(crop_np: np.ndarray, mask_np: np.ndarray | None = None) -> tuple[int, int, int]:
     """Estimate natural paper RGB from inside a crop or polygon mask."""
-    if mask_np is not None and np.any(mask_np):
-        sample = crop_np[mask_np]
+    flat = crop_np.reshape(-1, 3)
+    n_tot = flat.shape[0]
+    if n_tot == 0:
+        return (255, 255, 255)
+    step = max(1, (n_tot + 2047) // 2048) if n_tot > 2048 else 1
+    sub = flat[::step]
+    if mask_np is not None:
+        m_sub = mask_np.ravel()[::step]
+        sample = sub[m_sub] if np.any(m_sub) else sub
     else:
-        fg = _non_mask_pixels(crop_np)
-        sample = crop_np[fg] if np.any(fg) else crop_np.reshape(-1, 3)
-    if sample.shape[0] > 2048:
-        step = max(1, (sample.shape[0] + 2047) // 2048)
-        sample = sample[::step]
-    vals = np.percentile(sample, 80.0, axis=0)
-    return (int(round(float(vals[0]))), int(round(float(vals[1]))), int(round(float(vals[2]))))
+        fg = ~((sub[:, 0] >= 254) & (sub[:, 1] >= 254) & (sub[:, 2] >= 254))
+        sample = sub[fg] if np.any(fg) else sub
+    if sample.shape[0] == 0:
+        return (255, 255, 255)
+    k = int(round(0.80 * max(0, sample.shape[0] - 1)))
+    return (
+        int(np.partition(sample[:, 0], k)[k]),
+        int(np.partition(sample[:, 1], k)[k]),
+        int(np.partition(sample[:, 2], k)[k]),
+    )
 
 
 def compute_adaptive_pad_x(
@@ -1067,11 +1077,11 @@ def build_neighbor_aware_crops(
     if not lines:
         return {}
 
-    eff_seps: list[tuple[int, int, int, int]] = []
-    if separator_boxes is not None:
-        eff_seps = list(separator_boxes)
-    elif erase_separators:
-        eff_seps = detect_ink_vertical_rules(rgb_image, lines)
+    eff_seps: list[tuple[int, int, int, int]] = list(separator_boxes) if separator_boxes is not None else []
+    if erase_separators:
+        ink_rules = detect_ink_vertical_rules(rgb_image, lines)
+        if ink_rules:
+            eff_seps.extend(ink_rules)
     work_img = erase_vertical_separators(rgb_image, eff_seps) if (erase_separators and eff_seps) else rgb_image
 
     poly_infos = compute_neighbor_aware_polygons(list(lines), work_img.size[1])

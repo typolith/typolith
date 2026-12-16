@@ -17,6 +17,7 @@ from PIL import Image
 
 from typolith.engines.geometry import raise_polygon_top
 from typolith.engines.layout_column_cleanup import (
+    detect_ink_vertical_rule_barrier,
     detect_virtual_column_gutters,
     filter_bleedthrough_ghost_lines,
     split_pre_lines_at_virtual_gutters,
@@ -1216,8 +1217,27 @@ def vectorize_layout(
     ink_vert_seps_orig = list(vert_seps_orig)
     v_gutters_orig: list[dict[str, float]] = []
     if page_gray is not None:
-        v_barrier, v_seps_grid, v_gutters_orig = detect_virtual_column_gutters(
-            page_gray, p_base, scale_x, scale_y, out_stride, vert_seps_grid
+        eff_vert_seps_grid = list(vert_seps_grid)
+        r_barrier, r_seps_grid, r_gutters_orig = detect_ink_vertical_rule_barrier(
+            page_gray, p_base, scale_x, scale_y, out_stride
+        )
+        if r_seps_grid:
+            barrier = barrier | r_barrier
+            r_boxes_orig = [
+                (
+                    max(0, min(orig_w - 1, int(round(sx0 * out_stride / scale_x)))),
+                    max(0, min(orig_h - 1, int(round(sy0 * out_stride / scale_y)))),
+                    max(1, min(orig_w, int(round((sx1 + 1) * out_stride / scale_x)))),
+                    max(1, min(orig_h, int(round((sy1 + 1) * out_stride / scale_y)))),
+                )
+                for sx0, sy0, sx1, sy1 in r_seps_grid
+            ]
+            vert_seps_orig.extend(r_boxes_orig)
+            ink_vert_seps_orig.extend(r_boxes_orig)
+            eff_vert_seps_grid.extend(r_seps_grid)
+            v_gutters_orig.extend(r_gutters_orig)
+        v_barrier, v_seps_grid, vg_orig = detect_virtual_column_gutters(
+            page_gray, p_base, scale_x, scale_y, out_stride, eff_vert_seps_grid
         )
         if v_seps_grid:
             barrier = barrier | v_barrier
@@ -1230,6 +1250,7 @@ def vectorize_layout(
                 )
                 for sx0, sy0, sx1, sy1 in v_seps_grid
             )
+            v_gutters_orig.extend(vg_orig)
 
     # Optional 12th channel (page_frame) suppresses desk / adjacent-page FPs outside the folio.
     # Guarded so a degenerate/empty map (<10% coverage) disables gating instead of wiping the page.
