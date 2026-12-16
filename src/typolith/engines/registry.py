@@ -9,6 +9,7 @@ import shutil
 import tempfile
 import threading
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
@@ -35,6 +36,10 @@ _AUXILIARY_ONNX_SUFFIXES = (
     ".aed.onnx",
 )
 _CHUNK_BYTES = 65536
+DEFAULT_REGISTRY_URL = "https://raw.githubusercontent.com/typolith/typolith/main/src/typolith/assets/registry.json"
+ALLOWED_REGISTRY_HOSTS = frozenset({"raw.githubusercontent.com", "github.com", "huggingface.co", "hf.co"})
+REGISTRY_CACHE_FILENAME = ".registry_cache.json"
+REGISTRY_RECEIPTS_FILENAME = ".registry_installed.json"
 
 
 class RegistryFileSpec(BaseModel):
@@ -84,6 +89,10 @@ class RegistryModelEntry(BaseModel):
     installed: bool = False
     installed_path: str | None = None
     downloadable: bool = False
+    version: str | None = None
+    legacy_filenames: list[str] = Field(default_factory=list)
+    installed_version: str | None = None
+    update_available: bool = False
 
 
 class ModelRegistry(BaseModel):
@@ -91,6 +100,16 @@ class ModelRegistry(BaseModel):
 
     version: str = "2"
     models: list[RegistryModelEntry] = Field(default_factory=list)
+
+
+class CatalogRefreshResult(BaseModel):
+    """Outcome of a model registry refresh attempt."""
+
+    registry: ModelRegistry
+    source: Literal["remote", "cache", "bundled", "local", "offline"]
+    checked_at: str | None = None
+    cached: bool = False
+    error: str | None = None
 
 
 class InstallJobState(BaseModel):
@@ -142,6 +161,26 @@ def validate_download_url(url: str) -> str:
     raise ValueError(f"Unsupported or insecure download URL: {url!r}")
 
 
+def validate_registry_url(url: str) -> str:
+    """Allow https:// URLs on approved registry hosts or http:// loopback URLs."""
+    parsed = urlparse(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if scheme == "https" and host in ALLOWED_REGISTRY_HOSTS:
+        return url
+    if scheme == "http" and host in _LOCALHOST_HOSTS:
+        return url
+    raise ValueError(f"Unsupported or insecure registry URL: {url!r}")
+
+
+def remote_registry_url() -> str:
+    """Return the configured or default registry URL after validation."""
+    override = os.environ.get("TYPOLITH_REGISTRY_URL", "").strip()
+    if not override:
+        return DEFAULT_REGISTRY_URL
+    return validate_registry_url(override)
+
+
 def resolve_entry_files(entry: RegistryModelEntry) -> list[RegistryFileSpec]:
     """Return explicit file specs or synthesize one from legacy weights_url."""
     if entry.files:
@@ -153,6 +192,294 @@ def resolve_entry_files(entry: RegistryModelEntry) -> list[RegistryFileSpec]:
     return []
 
 
+def _current_app_version() -> str:
+    """Return the installed typolith package version string."""
+    try:
+        import typolith
+
+        return str(getattr(typolith, "__version__", ""))
+    except Exception:
+        return ""
+
+
+def _utc_now() -> str:
+    """Return the current UTC timestamp in ISO-8601 Z format."""
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _read_json_dict(path: Path) -> dict:
+    """Read a JSON object from disk, returning {} when missing or unreadable."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_atomic_json(path: Path, data: dict) -> None:
+    """Write JSON to path via a temporary file and atomic os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            json.dump(data, fp, ensure_ascii=False)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _read_receipts(models_dir: Path) -> dict[str, dict]:
+    """Read install receipts keyed by model id from a models directory."""
+    data = _read_json_dict(models_dir / REGISTRY_RECEIPTS_FILENAME)
+    return {k: v for k, v in data.items() if isinstance(v, dict)}
+
+
+def _file_sha256(path: str) -> str:
+    """Return the lowercase SHA-256 hex digest of a file, or an empty string on error."""
+    hasher = hashlib.sha256()
+    try:
+        with open(path, "rb") as fp:
+            for chunk in iter(lambda: fp.read(_CHUNK_BYTES), b""):
+                hasher.update(chunk)
+    except OSError:
+        return ""
+    return hasher.hexdigest()
+
+
+def _load_raw_registry(
+    proj_models_dir: Path,
+    repo_models_dir: Path,
+    fallback_bundled: bool,
+) -> ModelRegistry | None:
+    """Resolve the highest-priority registry source (local, cache, bundled)."""
+    for path in (proj_models_dir / "registry.json", repo_models_dir / "registry.json"):
+        if path.is_file():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            try:
+                return ModelRegistry.model_validate(data)
+            except ValueError:
+                return ModelRegistry(version="2", models=[])
+
+    cache_path = repo_models_dir / REGISTRY_CACHE_FILENAME
+    if cache_path.is_file():
+        cache_data = _read_json_dict(cache_path)
+        app_version = cache_data.get("app_version")
+        stale = (
+            isinstance(app_version, str)
+            and app_version != ""
+            and app_version != _current_app_version()
+        )
+        inner = cache_data.get("registry")
+        if not stale and isinstance(inner, dict):
+            try:
+                return ModelRegistry.model_validate(inner)
+            except ValueError:
+                pass
+
+    if fallback_bundled:
+        bundled = Path(__file__).resolve().parent.parent / "assets" / "registry.json"
+        if bundled.is_file():
+            try:
+                return ModelRegistry.model_validate(json.loads(bundled.read_text(encoding="utf-8")))
+            except (OSError, json.JSONDecodeError, ValueError):
+                return None
+    return None
+
+
+def _resolve_receipt(
+    model_id: str,
+    matched_path: str | None,
+    proj_models_dir: Path,
+    repo_models_dir: Path,
+    proj_receipts: dict[str, dict],
+    repo_receipts: dict[str, dict],
+    merged_receipts: dict[str, dict],
+) -> dict | None:
+    """Pick the receipt matching the matched model's directory, else the merged fallback."""
+    if matched_path:
+        try:
+            parent = Path(matched_path).resolve().parent
+        except OSError:
+            parent = Path(matched_path).parent
+        if parent == proj_models_dir.resolve() and model_id in proj_receipts:
+            return proj_receipts[model_id]
+        if parent == repo_models_dir.resolve() and model_id in repo_receipts:
+            return repo_receipts[model_id]
+    return merged_receipts.get(model_id)
+
+
+def _pack_record(
+    entry: RegistryModelEntry,
+    matched_path: str | None,
+    proj_models_dir: Path,
+    repo_models_dir: Path,
+) -> dict | None:
+    """Look up a packs/<pack_id>/installed.json record as version fallback info."""
+    bases: list[Path] = []
+    if matched_path:
+        bases.append(Path(matched_path).parent)
+    bases.extend([proj_models_dir, repo_models_dir])
+    pack_ids = {entry.id, entry.id.replace("-", "_")}
+    for base in bases:
+        packs = base / "packs"
+        for pack_id in pack_ids:
+            record_path = packs / pack_id / "installed.json"
+            if record_path.is_file():
+                data = _read_json_dict(record_path)
+                if data:
+                    return data
+    return None
+
+
+def _entry_has_update(
+    entry: RegistryModelEntry,
+    files: list[RegistryFileSpec],
+    matched_path: str | None,
+    matched_legacy: bool,
+    receipt: dict | None,
+    pack_record: dict | None,
+) -> bool:
+    """Decide whether an installed entry should be flagged as update_available."""
+    if matched_legacy:
+        return True
+    if receipt is not None:
+        receipt_hashes = receipt.get("files_sha256")
+        if not isinstance(receipt_hashes, dict):
+            receipt_hashes = {}
+        for spec in files:
+            expected = (spec.sha256 or "").strip().lower()
+            if not expected:
+                continue
+            actual = str(receipt_hashes.get(spec.filename, "")).lower()
+            if actual != expected:
+                return True
+        receipt_version = receipt.get("version")
+        if (
+            isinstance(entry.version, str)
+            and entry.version
+            and isinstance(receipt_version, str)
+            and receipt_version
+            and entry.version != receipt_version
+        ):
+            return True
+        return False
+    if entry.format != "typolith-pack" and matched_path:
+        name = Path(matched_path).name.lower()
+        for spec in files:
+            expected = (spec.sha256 or "").strip().lower()
+            if not expected:
+                continue
+            if spec.filename.lower() == name:
+                if _file_sha256(matched_path) != expected:
+                    return True
+                break
+    pack_version = pack_record.get("version") if pack_record else None
+    if (
+        isinstance(entry.version, str)
+        and entry.version
+        and isinstance(pack_version, str)
+        and pack_version
+        and entry.version != pack_version
+    ):
+        return True
+    return False
+
+
+def _enrich_registry_entries(
+    registry: ModelRegistry,
+    proj_models_dir: Path,
+    repo_models_dir: Path,
+    local_models: list[str],
+) -> None:
+    """Enrich registry entries in place with install, receipt, and update state."""
+    proj_receipts = _read_receipts(proj_models_dir)
+    repo_receipts = _read_receipts(repo_models_dir)
+    merged_receipts = {**repo_receipts, **proj_receipts}
+
+    local_by_name: dict[str, str] = {}
+    local_set: set[str] = set(local_models)
+    for p in local_models:
+        local_by_name.setdefault(Path(p).name.lower(), p)
+
+    for entry in registry.models:
+        files = resolve_entry_files(entry)
+        primary_candidates: list[str] = []
+        if entry.local_filename:
+            primary_candidates.append(entry.local_filename)
+        for spec in files:
+            if spec.filename.lower().endswith(ALLOWED_MODEL_SUFFIXES):
+                primary_candidates.append(spec.filename)
+
+        matched_path: str | None = None
+        matched_legacy = False
+        for cname in primary_candidates:
+            hit = local_by_name.get(cname.lower())
+            if hit is not None:
+                matched_path = hit
+                break
+        if matched_path is None:
+            for cname in entry.legacy_filenames:
+                hit = local_by_name.get(cname.lower())
+                if hit is not None:
+                    matched_path = hit
+                    matched_legacy = True
+                    break
+        if matched_path is None:
+            receipt_hint = merged_receipts.get(entry.id)
+            if receipt_hint:
+                hint_path = receipt_hint.get("installed_path")
+                if isinstance(hint_path, str) and hint_path:
+                    if hint_path in local_set:
+                        matched_path = hint_path
+                        matched_legacy = True
+                    else:
+                        hit = local_by_name.get(Path(hint_path).name.lower())
+                        if hit is not None and hit in local_set:
+                            matched_path = hit
+                            matched_legacy = True
+
+        entry.downloadable = (
+            entry.status == "available"
+            and bool(files)
+            and all(bool(f.mirrors) for f in files)
+        )
+        entry.installed = matched_path is not None
+        entry.installed_path = matched_path
+
+        receipt = _resolve_receipt(
+            entry.id,
+            matched_path,
+            proj_models_dir,
+            repo_models_dir,
+            proj_receipts,
+            repo_receipts,
+            merged_receipts,
+        )
+        pack_record = _pack_record(entry, matched_path, proj_models_dir, repo_models_dir)
+
+        installed_version: str | None = None
+        if entry.installed:
+            if receipt and receipt.get("version"):
+                installed_version = str(receipt.get("version"))
+            elif pack_record and pack_record.get("version"):
+                installed_version = str(pack_record.get("version"))
+        entry.installed_version = installed_version
+
+        entry.update_available = (
+            entry.installed
+            and entry.downloadable
+            and entry.status == "available"
+            and _entry_has_update(entry, files, matched_path, matched_legacy, receipt, pack_record)
+        )
+
+
 def load_model_registry(
     proj_models_dir: Path,
     repo_models_dir: Path,
@@ -161,59 +488,104 @@ def load_model_registry(
     fallback_bundled: bool = True,
 ) -> ModelRegistry:
     """Load registry.json from project, repo, or bundled assets and enrich with local install state."""
-    candidates: list[Path] = [
-        proj_models_dir / "registry.json",
-        repo_models_dir / "registry.json",
-    ]
-    if fallback_bundled:
-        candidates.append(Path(__file__).resolve().parent.parent / "assets" / "registry.json")
-
-    raw_data: dict | None = None
-    for candidate in candidates:
-        if candidate.is_file():
-            try:
-                raw_data = json.loads(candidate.read_text(encoding="utf-8"))
-                break
-            except (OSError, json.JSONDecodeError):
-                continue
-
-    if raw_data is None:
+    registry = _load_raw_registry(proj_models_dir, repo_models_dir, fallback_bundled)
+    if registry is None:
         return ModelRegistry(version="2", models=[])
+    _enrich_registry_entries(registry, proj_models_dir, repo_models_dir, local_models)
+    return registry
 
-    try:
-        registry = ModelRegistry.model_validate(raw_data)
-    except ValueError:
-        return ModelRegistry(version="2", models=[])
 
-    local_by_name: dict[str, str] = {}
-    for p in local_models:
-        local_by_name.setdefault(Path(p).name.lower(), p)
+def _detect_local_source(proj_models_dir: Path, repo_models_dir: Path) -> str:
+    """Return the local registry source that load_model_registry would prefer."""
+    for path in (proj_models_dir / "registry.json", repo_models_dir / "registry.json"):
+        if path.is_file():
+            return "local"
+    if (repo_models_dir / REGISTRY_CACHE_FILENAME).is_file():
+        return "cache"
+    return "bundled"
 
-    for entry in registry.models:
-        files = resolve_entry_files(entry)
-        candidates: list[str] = []
-        if entry.local_filename:
-            candidates.append(entry.local_filename)
-        for spec in files:
-            if spec.filename.lower().endswith(ALLOWED_MODEL_SUFFIXES):
-                candidates.append(spec.filename)
 
-        matched_path: str | None = None
-        for cname in candidates:
-            hit = local_by_name.get(cname.lower())
-            if hit is not None:
-                matched_path = hit
-                break
+def refresh_model_registry(
+    proj_models_dir: Path,
+    repo_models_dir: Path,
+    local_models: list[str],
+    *,
+    transport: httpx.BaseTransport | None = None,
+    registry_url: str | None = None,
+    fallback_bundled: bool = True,
+) -> CatalogRefreshResult:
+    """Fetch the remote model registry, update the cache, and enrich with local install state."""
+    checked_at = _utc_now()
+    cache_path = repo_models_dir / REGISTRY_CACHE_FILENAME
+    cache_exists = cache_path.is_file()
+    local_source = _detect_local_source(proj_models_dir, repo_models_dir)
 
-        entry.installed = matched_path is not None
-        entry.installed_path = matched_path
-        entry.downloadable = (
-            entry.status == "available"
-            and bool(files)
-            and all(bool(f.mirrors) for f in files)
+    if os.environ.get("TYPOLITH_OFFLINE", "").strip().lower() in {"1", "true", "yes"}:
+        return CatalogRefreshResult(
+            registry=load_model_registry(
+                proj_models_dir,
+                repo_models_dir,
+                local_models,
+                fallback_bundled=fallback_bundled,
+            ),
+            source="offline",
+            checked_at=checked_at,
+            cached=cache_exists,
+            error=None,
         )
 
-    return registry
+    try:
+        url = (
+            validate_registry_url(registry_url)
+            if registry_url is not None
+            else remote_registry_url()
+        )
+        timeout = httpx.Timeout(connect=15.0, read=60.0, write=15.0, pool=15.0)
+        client_kwargs: dict[str, object] = {"follow_redirects": True, "timeout": timeout}
+        if transport is not None:
+            client_kwargs["transport"] = transport
+        with httpx.Client(**client_kwargs) as client:  # type: ignore[arg-type]
+            response = client.get(url)
+            response.raise_for_status()
+            raw_data = response.json()
+        if not isinstance(raw_data, dict):
+            raise ValueError("Registry payload is not a JSON object")
+        registry = ModelRegistry.model_validate(raw_data)
+    except (ValueError, httpx.HTTPError) as exc:
+        return CatalogRefreshResult(
+            registry=load_model_registry(
+                proj_models_dir,
+                repo_models_dir,
+                local_models,
+                fallback_bundled=fallback_bundled,
+            ),
+            source=local_source,  # type: ignore[arg-type]
+            checked_at=checked_at,
+            cached=cache_exists,
+            error=str(exc),
+        )
+
+    try:
+        _write_atomic_json(
+            cache_path,
+            {
+                "app_version": _current_app_version(),
+                "fetched_at": checked_at,
+                "source_url": url,
+                "registry": raw_data,
+            },
+        )
+    except OSError:
+        pass
+
+    _enrich_registry_entries(registry, proj_models_dir, repo_models_dir, local_models)
+    return CatalogRefreshResult(
+        registry=registry,
+        source="remote",
+        checked_at=checked_at,
+        cached=True,
+        error=None,
+    )
 
 
 class ModelInstaller:
@@ -237,6 +609,31 @@ class ModelInstaller:
                 return
             for key, value in changes.items():
                 setattr(job, key, value)
+
+    def _record_install_receipt(
+        self,
+        target_dir: Path,
+        entry: RegistryModelEntry,
+        files: list[RegistryFileSpec],
+        digests: dict[str, str],
+        installed_path: str | None,
+    ) -> None:
+        """Atomically record install metadata for an entry in <target_dir>/.registry_installed.json."""
+        receipt_path = target_dir / REGISTRY_RECEIPTS_FILENAME
+        existing = _read_json_dict(receipt_path)
+        existing[entry.id] = {
+            "model_id": entry.id,
+            "version": entry.version,
+            "files_sha256": {
+                spec.filename: digests.get(spec.filename, "").lower() for spec in files
+            },
+            "installed_path": installed_path,
+            "updated_at": _utc_now(),
+        }
+        try:
+            _write_atomic_json(receipt_path, existing)
+        except OSError:
+            pass
 
     def start_install(
         self,
@@ -452,6 +849,7 @@ class ModelInstaller:
                                         installed_path = str(cand.resolve())
                                         break
 
+            self._record_install_receipt(target_dir, entry, files, digests, installed_path)
             self._update_job(
                 job_id,
                 status="installed",

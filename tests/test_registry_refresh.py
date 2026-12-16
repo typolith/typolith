@@ -48,11 +48,12 @@ def _make_pack_bytes(tmp_path: Path, pack_id: str, model_filename: str, weights:
     jp.write_bytes(_meta_bytes(stem))
     out = tmp_path / f"{pack_id}_{version}.typolith-pack"
     create_pack(
+        out,
         pack_id=pack_id,
         name=pack_id,
         version=version,
-        files={"ocr_model": mp, "ocr_meta": jp},
-        out_path=out,
+        ocr_model=mp,
+        ocr_meta=jp,
     )
     return out.read_bytes()
 
@@ -284,3 +285,131 @@ def test_pack_update_detection_and_legacy_filename_upgrade(tmp_path: Path) -> No
     assert reg3.models[0].installed_path == str((shared_dir / "demo_hist_v2.onnx").resolve())
     assert reg3.models[0].update_available is False
     assert reg3.models[0].installed_version == "2.0.0"
+
+
+def test_api_refresh_model_catalog_and_install_update(tmp_path: Path, monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+
+    from typolith.api.app import create_app
+    from typolith.storage.project import TypolithProject
+
+    proj_dir = tmp_path / "proj"
+    shared_dir = tmp_path / "shared_models"
+    shared_dir.mkdir(parents=True, exist_ok=True)
+    TypolithProject.create_project(proj_dir, name="Refresh API Test")
+
+    onnx_v1 = b"API-V1" * 256
+    meta_v1 = _meta_bytes("api_demo")
+    onnx_v2 = b"API-V2" * 256
+    meta_v2 = _meta_bytes("api_demo")
+
+    catalog_state = {
+        "version": "2",
+        "models": [
+            {
+                "id": "api-demo",
+                "version": "1.0",
+                "title": "API Demo v1",
+                "script_profile": "cu-synodal",
+                "format": "onnx",
+                "status": "available",
+                "raise_top_px": 52,
+                "local_filename": "api_demo.onnx",
+                "files": [
+                    {
+                        "filename": "api_demo.onnx",
+                        "mirrors": ["https://huggingface.co/Typolith/demo/resolve/main/api_demo.onnx"],
+                        "sha256": _sha256(onnx_v1),
+                        "size_bytes": len(onnx_v1),
+                    },
+                    {
+                        "filename": "api_demo.typolith-model.json",
+                        "mirrors": ["https://huggingface.co/Typolith/demo/resolve/main/api_demo.typolith-model.json"],
+                        "sha256": _sha256(meta_v1),
+                        "size_bytes": len(meta_v1),
+                    },
+                ],
+            }
+        ],
+    }
+
+    payloads = {
+        "api_demo.onnx": onnx_v1,
+        "api_demo.typolith-model.json": meta_v1,
+        "api_demo_v2.onnx": onnx_v2,
+        "api_demo_v2.typolith-model.json": meta_v2,
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("registry.json"):
+            return httpx.Response(200, json=catalog_state)
+        name = request.url.path.rsplit("/", 1)[-1]
+        data = payloads.get(name)
+        if data is None:
+            return httpx.Response(404)
+        return httpx.Response(200, content=data, headers={"Content-Length": str(len(data))})
+
+    monkeypatch.setenv("TYPOLITH_REGISTRY_URL", "https://raw.githubusercontent.com/typolith/typolith/main/src/typolith/assets/registry.json")
+    monkeypatch.delenv("TYPOLITH_OFFLINE", raising=False)
+    installer = ModelInstaller(transport=httpx.MockTransport(handler))
+    app = create_app(
+        project_dir=proj_dir,
+        shared_models_dir=shared_dir,
+        model_installer=installer,
+    )
+    client = TestClient(app)
+
+    r1 = client.post("/api/models/catalog/refresh")
+    assert r1.status_code == 200
+    d1 = r1.json()
+    assert d1["source"] == "remote"
+    assert d1["error"] is None
+    assert [m["id"] for m in d1["registry"]["models"]] == ["api-demo"]
+    assert d1["registry"]["models"][0]["installed"] is False
+
+    # Install v1
+    start1 = client.post("/api/models/install", json={"model_id": "api-demo", "scope": "shared"})
+    assert start1.status_code == 200
+    done1 = _poll_installer(installer, start1.json()["job"]["job_id"])
+    assert done1.status == "installed"
+
+    # Remote catalog updates to v2
+    catalog_state["models"][0]["version"] = "2.0"
+    catalog_state["models"][0]["title"] = "API Demo v2"
+    catalog_state["models"][0]["local_filename"] = "api_demo_v2.onnx"
+    catalog_state["models"][0]["legacy_filenames"] = ["api_demo.onnx"]
+    catalog_state["models"][0]["files"] = [
+        {
+            "filename": "api_demo_v2.onnx",
+            "mirrors": ["https://huggingface.co/Typolith/demo/resolve/main/api_demo_v2.onnx"],
+            "sha256": _sha256(onnx_v2),
+            "size_bytes": len(onnx_v2),
+        },
+        {
+            "filename": "api_demo_v2.typolith-model.json",
+            "mirrors": ["https://huggingface.co/Typolith/demo/resolve/main/api_demo_v2.typolith-model.json"],
+            "sha256": _sha256(meta_v2),
+            "size_bytes": len(meta_v2),
+        },
+    ]
+
+    r2 = client.post("/api/models/catalog/refresh")
+    assert r2.status_code == 200
+    d2 = r2.json()
+    entry2 = d2["registry"]["models"][0]
+    assert entry2["installed"] is True
+    assert entry2["update_available"] is True
+    assert entry2["installed_version"] == "1.0"
+
+    # Install update via /api/models/install
+    start2 = client.post("/api/models/install", json={"model_id": "api-demo", "scope": "shared"})
+    assert start2.status_code == 200
+    done2 = _poll_installer(installer, start2.json()["job"]["job_id"])
+    assert done2.status == "installed"
+
+    eng = client.get("/api/engines").json()
+    entry3 = eng["registry"]["models"][0]
+    assert entry3["installed"] is True
+    assert entry3["update_available"] is False
+    assert entry3["installed_version"] == "2.0"
+    assert entry3["installed_path"].endswith("api_demo_v2.onnx")

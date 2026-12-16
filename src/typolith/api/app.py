@@ -43,7 +43,7 @@ from typolith.engines.layout_onnx import discover_layout_models
 from typolith.engines.optical import OnnxModelMeta, available_optical_backends
 from typolith.engines.preprocess import DEFAULT_RESTORE_MODE, RestoreMode
 from typolith.engines.quantize import detect_hardware_profile
-from typolith.engines.registry import ModelInstaller, load_model_registry
+from typolith.engines.registry import ModelInstaller, load_model_registry, refresh_model_registry
 from typolith.engines.restore_onnx import resolve_default_restore_model_path
 from typolith.engines.router import is_companion_optical_artifact
 from typolith.engines.style_onnx import resolve_default_style_model_path
@@ -3705,6 +3705,33 @@ def create_app(
             "local_models": local_models,
             "registry": registry.model_dump(),
         }
+
+    @app.post("/api/models/catalog/refresh")
+    async def refresh_model_catalog_endpoint() -> dict:
+        def _refresh() -> dict:
+            local_models = _discover_local_models()
+            proj_profile = ""
+            try:
+                proj_profile = _project().manifest.script_profile
+            except HTTPException:
+                pass
+            result = refresh_model_registry(
+                proj_models_dir,
+                repo_models_dir,
+                local_models,
+                transport=getattr(installer, "_transport", None),
+            )
+            ordered = _sort_models_for_profile(local_models, result.registry, proj_profile)
+            return {
+                "registry": result.registry.model_dump(),
+                "local_models": ordered,
+                "source": result.source,
+                "checked_at": result.checked_at,
+                "cached": result.cached,
+                "error": result.error,
+            }
+
+        return await run_in_threadpool(_refresh)
 
     @app.post("/api/models/install")
     def install_model_endpoint(body: InstallModelRequest) -> dict:

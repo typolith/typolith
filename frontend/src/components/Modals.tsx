@@ -2382,6 +2382,10 @@ interface ModelCatalogModalProps {
     localModels: string[],
     registry: EnginesInfo["registry"]
   ) => void;
+  onCatalogRefreshed?: (
+    localModels: string[],
+    registry: EnginesInfo["registry"]
+  ) => void;
   onUploadModel: (files: FileList, scope: "shared" | "project") => Promise<boolean>;
   onImportKraken: (
     file: File,
@@ -2424,6 +2428,7 @@ export function ModelCatalogModal({
   busy,
   onSelectModel,
   onModelInstalled,
+  onCatalogRefreshed,
   onUploadModel,
   onImportKraken,
   onClose,
@@ -2431,6 +2436,8 @@ export function ModelCatalogModal({
   const [profileFilter, setProfileFilter] = useState<string>("all");
   const [installScope, setInstallScope] = useState<"shared" | "project">("shared");
   const [jobsByModel, setJobsByModel] = useState<Record<string, ModelInstallJob>>({});
+  const [refreshingCatalog, setRefreshingCatalog] = useState(false);
+  const [refreshStatus, setRefreshStatus] = useState<{ text: string; isError: boolean } | null>(null);
   const [customFiles, setCustomFiles] = useState<FileList | null>(null);
   const [customInputKey, setCustomInputKey] = useState(0);
   const [krakenFile, setKrakenFile] = useState<File | null>(null);
@@ -2497,6 +2504,60 @@ export function ModelCatalogModal({
     if (existing !== undefined) {
       window.clearInterval(existing);
       delete pollTimersRef.current[modelId];
+    }
+  }
+
+  async function refreshCatalog() {
+    if (refreshingCatalog) return;
+    setRefreshingCatalog(true);
+    setRefreshStatus(null);
+    try {
+      const res = await fetch(apiUrl("/api/models/catalog/refresh"), {
+        method: "POST",
+      });
+      if (!res.ok) {
+        throw await extractApiError(res, lang, "installModel");
+      }
+      const data = (await res.json()) as {
+        registry?: EnginesInfo["registry"];
+        local_models?: string[];
+        source?: string;
+        error?: string | null;
+      };
+      if (data.registry && data.local_models && onCatalogRefreshed) {
+        onCatalogRefreshed(data.local_models, data.registry);
+      }
+      const updatesCount = (data.registry?.models ?? []).filter(
+        (m) => Boolean(m.installed && m.update_available)
+      ).length;
+      if (data.error) {
+        setRefreshStatus({
+          text: `${t.catalogRefreshFailed} ${data.error}`,
+          isError: true,
+        });
+      } else if (data.source === "offline") {
+        setRefreshStatus({
+          text: t.catalogRefreshOffline,
+          isError: false,
+        });
+      } else if (updatesCount > 0) {
+        setRefreshStatus({
+          text: `${t.catalogRefreshUpdatesFound} ${updatesCount}`,
+          isError: false,
+        });
+      } else {
+        setRefreshStatus({
+          text: t.catalogRefreshUpToDate,
+          isError: false,
+        });
+      }
+    } catch (err) {
+      setRefreshStatus({
+        text: `${t.catalogRefreshFailed} ${formatUserError(err, lang, "installModel")}`,
+        isError: true,
+      });
+    } finally {
+      setRefreshingCatalog(false);
     }
   }
 
@@ -2614,16 +2675,40 @@ export function ModelCatalogModal({
           ))}
         </div>
 
-        <div className="catalog-scope">
-          <CustomSelect
-            size="sm"
-            value={installScope}
-            options={scopeOptions}
-            onChange={setInstallScope}
-            ariaLabel={t.modelScopeLabel}
-          />
+        <div className="catalog-toolbar-right">
+          <button
+            type="button"
+            className="tb-btn catalog-refresh-btn"
+            disabled={refreshingCatalog}
+            onClick={() => void refreshCatalog()}
+          >
+            {refreshingCatalog ? (
+              <Loader2 size={14} className="spin" />
+            ) : (
+              <RefreshCw size={14} />
+            )}
+            <span>{refreshingCatalog ? t.catalogCheckingUpdates : t.catalogCheckUpdatesBtn}</span>
+          </button>
+          <div className="catalog-scope">
+            <CustomSelect
+              size="sm"
+              value={installScope}
+              options={scopeOptions}
+              onChange={setInstallScope}
+              ariaLabel={t.modelScopeLabel}
+            />
+          </div>
         </div>
       </div>
+
+      {refreshStatus && (
+        <div
+          className={`catalog-refresh-status${refreshStatus.isError ? " is-error" : ""}`}
+          role="status"
+        >
+          {refreshStatus.text}
+        </div>
+      )}
 
       {visibleEntries.length === 0 ? (
         <p className="field-help">{t.catalogEmpty}</p>
@@ -2646,6 +2731,7 @@ export function ModelCatalogModal({
 
             const isInstalled = Boolean(entry.installed && entry.installed_path);
             const isSelected = Boolean(isInstalled && entry.installed_path === selectedModel);
+            const hasUpdate = Boolean(isInstalled && entry.update_available && entry.downloadable);
             const isComingSoon = !isInstalled && entry.status === "coming_soon";
             const job = jobsByModel[entry.id];
             const isDownloading =
@@ -2683,6 +2769,12 @@ export function ModelCatalogModal({
                         <span className="catalog-badge catalog-badge-ok">
                           <CheckCircle2 size={11} />
                           <span>{t.catalogBadgeInstalled}</span>
+                        </span>
+                      )}
+                      {hasUpdate && (
+                        <span className="catalog-badge catalog-badge-update">
+                          <RefreshCw size={11} />
+                          <span>{t.catalogBadgeUpdate}</span>
                         </span>
                       )}
                       {isComingSoon && (
@@ -2769,15 +2861,32 @@ export function ModelCatalogModal({
 
                   <div className="catalog-footer-right">
                     {isInstalled && entry.installed_path ? (
-                      <button
-                        type="button"
-                        className={isSelected ? "tb-btn" : "btn-primary"}
-                        disabled={isSelected}
-                        onClick={() => onSelectModel(entry.installed_path!, title)}
-                      >
-                        <Check size={14} />
-                        <span>{isSelected ? t.catalogActiveBtn : t.catalogUseBtn}</span>
-                      </button>
+                      <>
+                        {hasUpdate && (
+                          <button
+                            type="button"
+                            className="btn-primary"
+                            disabled={Boolean(isDownloading)}
+                            onClick={() => void startDownload(entry)}
+                          >
+                            {isDownloading ? (
+                              <Loader2 size={14} className="spin" />
+                            ) : (
+                              <Download size={14} />
+                            )}
+                            <span>{t.catalogUpdateBtn}</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className={isSelected ? "tb-btn" : hasUpdate ? "tb-btn" : "btn-primary"}
+                          disabled={isSelected}
+                          onClick={() => onSelectModel(entry.installed_path!, title)}
+                        >
+                          <Check size={14} />
+                          <span>{isSelected ? t.catalogActiveBtn : t.catalogUseBtn}</span>
+                        </button>
+                      </>
                     ) : isComingSoon ? (
                       <button
                         type="button"

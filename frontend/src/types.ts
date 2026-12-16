@@ -220,6 +220,10 @@ export interface RegistryModelEntry {
   metrics?: RegistryMetrics | null;
   notes?: string | null;
   notes_ru?: string | null;
+  version?: string | null;
+  legacy_filenames?: string[];
+  installed_version?: string | null;
+  update_available?: boolean;
   installed?: boolean;
   installed_path?: string | null;
   downloadable?: boolean;
