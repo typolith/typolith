@@ -41,10 +41,13 @@ from typolith.fonts.registry import verify_bundled_fonts
 from typolith.proofread import (
     VALID_ALPHABET_PROFILES,
     VALID_CLUSTER_FILTERS,
+    VALID_LAYOUT_MODES,
+    VALID_NUMBERING_MODES,
     analyze_word_clusters,
     apply_book_lexicon,
     apply_word_cluster_batch,
     audit_dictionary_order,
+    audit_dictionary_quality,
     collate_witnesses,
     delete_book_char_lm,
     delete_book_optical_adapter,
@@ -1022,9 +1025,27 @@ def _cmd_qa(args: argparse.Namespace) -> int:
 
 def _cmd_dict_audit(args: argparse.Namespace) -> int:
     proj = TypolithProject.open_project(Path(args.project))
-    report = audit_dictionary_order(
-        proj, alphabet_profile=args.alphabet, limit_entries=args.limit
+    use_qa = (
+        args.qa
+        or args.layout_mode != "auto"
+        or args.numbering != "auto"
+        or args.no_multi_alphabet
+        or args.keep_apparatus
     )
+    if use_qa:
+        report = audit_dictionary_quality(
+            proj,
+            alphabet_profile=args.alphabet,
+            layout_mode=args.layout_mode,
+            numbering_mode=args.numbering,
+            allow_multi_alphabet=not args.no_multi_alphabet,
+            exclude_apparatus=not args.keep_apparatus,
+            limit_entries=args.limit,
+        )
+    else:
+        report = audit_dictionary_order(
+            proj, alphabet_profile=args.alphabet, limit_entries=args.limit
+        )
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0
 
@@ -1036,6 +1057,8 @@ def _cmd_dictionary(args: argparse.Namespace) -> int:
         proj,
         alphabet_profile=args.alphabet,
         dehyphenate=dehyphen,
+        layout_mode=args.layout_mode,
+        exclude_apparatus=not args.keep_apparatus,
     )
     extra_exports: dict[str, object] = {}
     if args.out_json:
@@ -2160,6 +2183,29 @@ def build_parser() -> argparse.ArgumentParser:
         default=300,
         help="Maximum detected headwords and anomalies to include in JSON output",
     )
+    p_da.add_argument("--qa", action="store_true", help="Run full dictionary QA checks")
+    p_da.add_argument(
+        "--layout-mode",
+        choices=list(VALID_LAYOUT_MODES),
+        default="auto",
+        help="Headword layout detection mode (default: auto)",
+    )
+    p_da.add_argument(
+        "--numbering",
+        choices=list(VALID_NUMBERING_MODES),
+        default="auto",
+        help="Continuous page or column numbering mode (default: auto)",
+    )
+    p_da.add_argument(
+        "--no-multi-alphabet",
+        action="store_true",
+        help="Disable automatic splitting into main and supplement alphabet blocks",
+    )
+    p_da.add_argument(
+        "--keep-apparatus",
+        action="store_true",
+        help="Include bottom critical apparatus / footnotes instead of excluding them",
+    )
     p_da.set_defaults(func=_cmd_dict_audit)
 
     p_dp = sub.add_parser(
@@ -2172,6 +2218,17 @@ def build_parser() -> argparse.ArgumentParser:
         choices=list(VALID_ALPHABET_PROFILES),
         default="auto",
         help="Historical alphabet profile (default: auto)",
+    )
+    p_dp.add_argument(
+        "--layout-mode",
+        choices=list(VALID_LAYOUT_MODES),
+        default="auto",
+        help="Headword layout detection mode (default: auto)",
+    )
+    p_dp.add_argument(
+        "--keep-apparatus",
+        action="store_true",
+        help="Include bottom critical apparatus / footnotes when grouping entries",
     )
     p_dp.add_argument(
         "--no-dehyphenate",

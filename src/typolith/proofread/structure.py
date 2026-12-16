@@ -30,6 +30,7 @@ VALID_ALPHABET_PROFILES = (
     "sreznevsky",
     "belarusian-hist",
     "modern-ru",
+    "greek-polytonic",
 )
 
 _BREAK_HYPHENS = frozenset(
@@ -262,6 +263,34 @@ _MODERN_RU_GROUPS: tuple[tuple[str, ...], ...] = (
 )
 
 
+_GREEK_POLYTONIC_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("α",),
+    ("β", "ϐ"),
+    ("γ",),
+    ("δ",),
+    ("ε", "ϵ"),
+    ("ζ",),
+    ("η",),
+    ("θ", "ϑ"),
+    ("ι", "ι"),
+    ("κ", "ϰ"),
+    ("λ",),
+    ("μ",),
+    ("ν",),
+    ("ξ",),
+    ("ο",),
+    ("π", "ϖ"),
+    ("ρ", "ϱ"),
+    ("σ", "ς", "ϲ"),
+    ("τ",),
+    ("υ",),
+    ("φ", "ϕ"),
+    ("χ",),
+    ("ψ",),
+    ("ω",),
+)
+
+
 def _build_rank_map(groups: tuple[tuple[str, ...], ...]) -> dict[str, int]:
     mapping: dict[str, int] = {}
     for rank, chars in enumerate(groups, start=1):
@@ -276,6 +305,7 @@ _RANK_MAPS: dict[str, dict[str, int]] = {
     "sreznevsky": _build_rank_map(_CU_SYNODAL_GROUPS),
     "belarusian-hist": _build_rank_map(_BELARUSIAN_GROUPS),
     "modern-ru": _build_rank_map(_MODERN_RU_GROUPS),
+    "greek-polytonic": _build_rank_map(_GREEK_POLYTONIC_GROUPS),
 }
 
 _SPACED_LETTERS_RE = re.compile(
@@ -973,6 +1003,8 @@ def resolve_alphabet_profile(
         return "cu-synodal"
     if script_profile == "belarusian-hist":
         return "belarusian-hist"
+    if script_profile in {"greek-polytonic", "el-polytonic", "grc", "greek"}:
+        return "greek-polytonic"
     return "pre-1918"
 
 

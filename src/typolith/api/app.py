@@ -61,6 +61,7 @@ from typolith.proofread import (
     apply_word_cluster_batch,
     apply_word_cluster_fix,
     audit_dictionary_order,
+    audit_dictionary_quality,
     build_book_vocabulary,
     build_dehyphenated_page,
     build_quick_review_queue,
@@ -2316,10 +2317,35 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
 
+    @app.get("/api/project/dictionary-qa")
+    def project_dictionary_qa_endpoint(
+        alphabet: str = Query(default="auto"),
+        layout_mode: str = Query(default="auto"),
+        numbering_mode: str = Query(default="auto"),
+        allow_multi_alphabet: bool = Query(default=True),
+        exclude_apparatus: bool = Query(default=True),
+        limit: int = Query(default=300, ge=1, le=2000),
+    ) -> dict:
+        proj = _project()
+        try:
+            return audit_dictionary_quality(
+                proj,
+                alphabet_profile=alphabet,
+                layout_mode=layout_mode,
+                numbering_mode=numbering_mode,
+                allow_multi_alphabet=allow_multi_alphabet,
+                exclude_apparatus=exclude_apparatus,
+                limit_entries=limit,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+
     @app.get("/api/project/dictionary-entries")
     def project_dictionary_entries_endpoint(
         alphabet: str = Query(default="auto"),
         dehyphenate: bool = Query(default=True),
+        layout_mode: str = Query(default="auto"),
+        exclude_apparatus: bool = Query(default=True),
         q: str = Query(default=""),
         limit: int = Query(default=200, ge=1, le=2000),
     ) -> dict:
@@ -2329,6 +2355,8 @@ def create_app(
                 proj,
                 alphabet_profile=alphabet,
                 dehyphenate=dehyphenate,
+                layout_mode=layout_mode,
+                exclude_apparatus=exclude_apparatus,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc

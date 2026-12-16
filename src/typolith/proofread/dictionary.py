@@ -9,12 +9,15 @@ from typing import TYPE_CHECKING, Any
 
 from typolith.ir.models import ColorSpan, Page, TextLine
 from typolith.ir.text import normalize_text_and_spans
+from typolith.proofread.dictionary_engine import (
+    detect_apparatus_line_ids,
+    detect_dictionary_headwords_advanced,
+)
 from typolith.proofread.structure import (
     _BREAK_HYPHENS,
     _is_letter,
     _strip_combining,
     build_book_vocabulary,
-    detect_dictionary_headwords,
     join_region_lines_dehyphenated,
     resolve_alphabet_profile,
 )
@@ -702,6 +705,8 @@ def parse_dictionary_entries(
     book_words: Mapping[str, int] | None = None,
     book_hyphenated: Mapping[str, int] | None = None,
     include_styles: bool = False,
+    layout_mode: str = "auto",
+    exclude_apparatus: bool = True,
 ) -> dict[str, Any]:
     """Parse dictionary pages into structured headword/sense/citation entries."""
     ordered_pages = sorted(pages, key=lambda p: p.index)
@@ -712,15 +717,18 @@ def parse_dictionary_entries(
     else:
         bw, bh = book_words, book_hyphenated
 
-    headwords = detect_dictionary_headwords(
+    headwords, _line_flags = detect_dictionary_headwords_advanced(
         ordered_pages,
         alphabet_profile=resolved,
         script_profile=script_profile,
+        layout_mode=layout_mode,
+        exclude_apparatus=exclude_apparatus,
     )
     hw_by_line = {
         (str(h["page_id"]), str(h["region_id"]), str(h["line_id"])): h for h in headwords
     }
     catchword_keys = _detect_page_catchwords(ordered_pages)
+    apparatus_keys = detect_apparatus_line_ids(ordered_pages) if exclude_apparatus else set()
 
     parsed_entries: list[dict[str, Any]] = []
     cur_hw: dict[str, Any] | None = None
@@ -755,6 +763,8 @@ def parse_dictionary_entries(
             for ln in sorted(reg.lines, key=lambda item: item.reading_order):
                 if not unicodedata.normalize("NFC", ln.text).strip():
                     continue
+                if (page.id, ln.id) in apparatus_keys:
+                    continue
                 if (page.id, reg.id, ln.id) in catchword_keys:
                     catchwords_stripped += 1
                     continue
@@ -766,13 +776,16 @@ def parse_dictionary_entries(
                 elif cur_hw is not None:
                     cur_lines.append((page.id, reg.id, ln))
     _flush()
+    apparatus_lines_excluded = len(apparatus_keys)
 
     return {
         "alphabet_profile": resolved,
+        "layout_mode": layout_mode,
         "pages_scanned": len(ordered_pages),
         "total_entries": len(parsed_entries),
         "multi_page_entries": sum(1 for e in parsed_entries if e["spans_multiple_pages"]),
         "catchwords_stripped": catchwords_stripped,
+        "apparatus_lines_excluded": apparatus_lines_excluded,
         "with_variants": sum(1 for e in parsed_entries if e["variants"]),
         "with_grammar_labels": sum(1 for e in parsed_entries if e["grammar_labels"]),
         "with_multiple_senses": sum(1 for e in parsed_entries if len(e["senses"]) >= 2),
@@ -791,6 +804,8 @@ def parse_project_dictionary(
     page_ids: list[str] | None = None,
     alphabet_profile: str = "auto",
     dehyphenate: bool = True,
+    layout_mode: str = "auto",
+    exclude_apparatus: bool = True,
 ) -> dict[str, Any]:
     """Parse dictionary entries across all or selected pages of a TypolithProject."""
     targets = page_ids if page_ids is not None else list(project.manifest.pages)
@@ -806,4 +821,6 @@ def parse_project_dictionary(
         dehyphenate=dehyphenate,
         book_words=bw,
         book_hyphenated=bh,
+        layout_mode=layout_mode,
+        exclude_apparatus=exclude_apparatus,
     )
