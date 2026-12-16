@@ -43,8 +43,11 @@ import type {
   DehyphenatedPageResponse,
   DetectStylesResponse,
   DictionaryAlphabetProfile,
-  DictionaryAuditResponse,
   DictionaryEntriesResponse,
+  DictionaryLayoutMode,
+  DictionaryNumberingMode,
+  DictionaryOverridesResponse,
+  DictionaryQaResponse,
   GeometryJobState,
   LangCode,
   MedievalLayoutReport,
@@ -108,8 +111,16 @@ export function StructureModal({
 }: StructureModalProps) {
   const [tab, setTab] = useState<StructureTab>(initialTab);
   const [alphabet, setAlphabet] = useState<DictionaryAlphabetProfile>("auto");
-  const [showAllHeadwords, setShowAllHeadwords] = useState(false);
-  const [auditData, setAuditData] = useState<DictionaryAuditResponse | null>(null);
+  const [layoutMode, setLayoutMode] = useState<DictionaryLayoutMode>("auto");
+  const [numberingMode, setNumberingMode] = useState<DictionaryNumberingMode>("auto");
+  const [excludeApparatus, setExcludeApparatus] = useState(true);
+  const [qaSubTab, setQaSubTab] = useState<"anomalies" | "flags" | "pages" | "all">("anomalies");
+  const [qaData, setQaData] = useState<DictionaryQaResponse | null>(null);
+  const [overridesData, setOverridesData] = useState<DictionaryOverridesResponse | null>(null);
+  const [dictSettingsReady, setDictSettingsReady] = useState(false);
+  const [overrideBusy, setOverrideBusy] = useState(false);
+  const [showEntryCrops, setShowEntryCrops] = useState(true);
+  const [expandedSplitEntryId, setExpandedSplitEntryId] = useState<string | null>(null);
   const [entriesQuery, setEntriesQuery] = useState("");
   const [entriesData, setEntriesData] = useState<DictionaryEntriesResponse | null>(null);
   const [dictExportBusy, setDictExportBusy] = useState(false);
@@ -179,34 +190,88 @@ export function StructureModal({
       { value: "sreznevsky", label: t.structAlphaSreznevsky },
       { value: "belarusian-hist", label: t.structAlphaBel },
       { value: "modern-ru", label: t.structAlphaModern },
+      { value: "greek-polytonic", label: t.structAlphaGreek },
     ],
     [t]
   );
 
-  const loadAudit = useCallback(async (profile: DictionaryAlphabetProfile) => {
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await fetch(
-        apiUrl(`/api/project/dictionary-audit?alphabet=${encodeURIComponent(profile)}&limit=300`)
-      );
-      if (!res.ok) throw await extractApiError(res, lang, "structure");
-      setAuditData((await res.json()) as DictionaryAuditResponse);
-    } catch (err) {
-      setError(formatUserError(err, lang, "structure"));
-    } finally {
-      setLoading(false);
-    }
-  }, [lang]);
+  const layoutModeOptions = useMemo<Array<SelectOption<DictionaryLayoutMode>>>(
+    () => [
+      { value: "auto", label: t.structDictLayoutAuto },
+      { value: "hanging_fit", label: t.structDictLayoutHangingFit },
+      { value: "hanging", label: t.structDictLayoutHanging },
+      { value: "indent", label: t.structDictLayoutIndent },
+      { value: "numbered", label: t.structDictLayoutNumbered },
+    ],
+    [t]
+  );
 
-  const loadEntries = useCallback(
-    async (profile: DictionaryAlphabetProfile, query: string) => {
+  const numberingModeOptions = useMemo<Array<SelectOption<DictionaryNumberingMode>>>(
+    () => [
+      { value: "auto", label: t.structDictNumberingAuto },
+      { value: "page", label: t.structDictNumberingPage },
+      { value: "column", label: t.structDictNumberingColumn },
+    ],
+    [t]
+  );
+
+  const loadDictionaryOverrides = useCallback(async () => {
+    try {
+      const res = await fetch(apiUrl("/api/project/dictionary-overrides"));
+      if (!res.ok) return null;
+      const payload = (await res.json()) as DictionaryOverridesResponse;
+      setOverridesData(payload);
+      setAlphabet(payload.settings.alphabet_profile);
+      setLayoutMode(payload.settings.layout_mode);
+      setNumberingMode(payload.settings.numbering_mode);
+      setExcludeApparatus(Boolean(payload.settings.exclude_apparatus));
+      setDictSettingsReady(true);
+      return payload;
+    } catch {
+      setDictSettingsReady(true);
+      return null;
+    }
+  }, []);
+
+  const loadQa = useCallback(
+    async (
+      profile: DictionaryAlphabetProfile,
+      layout: DictionaryLayoutMode,
+      numbering: DictionaryNumberingMode,
+      excludeApp: boolean
+    ) => {
       setLoading(true);
       setError(null);
       try {
         const res = await fetch(
           apiUrl(
-            `/api/project/dictionary-entries?alphabet=${encodeURIComponent(profile)}&dehyphenate=true&q=${encodeURIComponent(query)}&limit=150`
+            `/api/project/dictionary-qa?alphabet=${encodeURIComponent(profile)}&layout_mode=${encodeURIComponent(layout)}&numbering_mode=${encodeURIComponent(numbering)}&exclude_apparatus=${excludeApp ? "true" : "false"}&limit=300`
+          )
+        );
+        if (!res.ok) throw await extractApiError(res, lang, "structure");
+        setQaData((await res.json()) as DictionaryQaResponse);
+      } catch (err) {
+        setError(formatUserError(err, lang, "structure"));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [lang]
+  );
+
+  const loadEntries = useCallback(
+    async (
+      profile: DictionaryAlphabetProfile,
+      layout: DictionaryLayoutMode,
+      excludeApp: boolean,
+      query: string
+    ) => {
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await fetch(
+          apiUrl(
+            `/api/project/dictionary-entries?alphabet=${encodeURIComponent(profile)}&layout_mode=${encodeURIComponent(layout)}&exclude_apparatus=${excludeApp ? "true" : "false"}&dehyphenate=true&q=${encodeURIComponent(query)}&limit=150`
           )
         );
         if (!res.ok) throw await extractApiError(res, lang, "structure");
@@ -220,8 +285,71 @@ export function StructureModal({
     [lang]
   );
 
+  const updateDictionarySettings = useCallback(
+    async (
+      patch: Partial<{
+        alphabet_profile: DictionaryAlphabetProfile;
+        layout_mode: DictionaryLayoutMode;
+        numbering_mode: DictionaryNumberingMode;
+        exclude_apparatus: boolean;
+      }>
+    ) => {
+      if (patch.alphabet_profile !== undefined) setAlphabet(patch.alphabet_profile);
+      if (patch.layout_mode !== undefined) setLayoutMode(patch.layout_mode);
+      if (patch.numbering_mode !== undefined) setNumberingMode(patch.numbering_mode);
+      if (patch.exclude_apparatus !== undefined) setExcludeApparatus(patch.exclude_apparatus);
+      try {
+        const res = await fetch(apiUrl("/api/project/dictionary-overrides"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ settings: patch }),
+        });
+        if (!res.ok) throw await extractApiError(res, lang, "structure");
+        setOverridesData((await res.json()) as DictionaryOverridesResponse);
+      } catch (err) {
+        setError(formatUserError(err, lang, "structure"));
+      }
+    },
+    [lang]
+  );
+
+  const applyDictionaryOverride = useCallback(
+    async (
+      action: "force" | "suppress" | "clear" | "reset_overrides",
+      pageId?: string,
+      lineId?: string
+    ) => {
+      setOverrideBusy(true);
+      setError(null);
+      try {
+        const res = await fetch(apiUrl("/api/project/dictionary-overrides"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action,
+            page_id: pageId ?? null,
+            line_id: lineId ?? null,
+          }),
+        });
+        if (!res.ok) throw await extractApiError(res, lang, "structure");
+        const nextOverrides = (await res.json()) as DictionaryOverridesResponse;
+        setOverridesData(nextOverrides);
+        setExpandedSplitEntryId(null);
+        await Promise.all([
+          loadQa(alphabet, layoutMode, numberingMode, excludeApparatus),
+          loadEntries(alphabet, layoutMode, excludeApparatus, entriesQuery),
+        ]);
+      } catch (err) {
+        setError(formatUserError(err, lang, "structure"));
+      } finally {
+        setOverrideBusy(false);
+      }
+    },
+    [alphabet, layoutMode, numberingMode, excludeApparatus, entriesQuery, lang, loadQa, loadEntries]
+  );
+
   const downloadDictionaryExport = useCallback(
-    async (fmt: "dict-json" | "dict-sqlite") => {
+    async (fmt: "dict-json" | "dict-sqlite" | "tei-lex0") => {
       setDictExportBusy(true);
       setError(null);
       try {
@@ -234,8 +362,13 @@ export function StructureModal({
         const blob = await res.blob();
         const disp = res.headers.get("Content-Disposition") ?? "";
         const match = /filename="([^"]+)"/.exec(disp);
-        const filename =
-          match?.[1] ?? (fmt === "dict-json" ? "dictionary.json" : "dictionary.sqlite");
+        const defaultName =
+          fmt === "dict-json"
+            ? "dictionary.json"
+            : fmt === "dict-sqlite"
+              ? "dictionary.sqlite"
+              : "dictionary.lex0.tei.xml";
+        const filename = match?.[1] ?? defaultName;
         const url = URL.createObjectURL(blob);
         const anchor = document.createElement("a");
         anchor.href = url;
@@ -1016,10 +1149,16 @@ export function StructureModal({
   }, [activePageId]);
 
   useEffect(() => {
-    if (tab === "alphabet") {
-      void loadAudit(alphabet);
-    } else if (tab === "entries") {
-      void loadEntries(alphabet, entriesQuery);
+    if (tab === "alphabet" || tab === "entries") {
+      if (!dictSettingsReady) {
+        void loadDictionaryOverrides();
+        return;
+      }
+      if (tab === "alphabet") {
+        void loadQa(alphabet, layoutMode, numberingMode, excludeApparatus);
+      } else {
+        void loadEntries(alphabet, layoutMode, excludeApparatus, entriesQuery);
+      }
     } else if (tab === "dehyphen" && activePageId) {
       void loadDehyphen(activePageId);
     } else if (tab === "lexicon") {
@@ -1038,10 +1177,15 @@ export function StructureModal({
     }
   }, [
     tab,
+    dictSettingsReady,
     alphabet,
+    layoutMode,
+    numberingMode,
+    excludeApparatus,
     entriesQuery,
     activePageId,
-    loadAudit,
+    loadDictionaryOverrides,
+    loadQa,
     loadEntries,
     loadDehyphen,
     loadLexicon,
@@ -1241,101 +1385,443 @@ export function StructureModal({
                 size="sm"
                 value={alphabet}
                 options={alphabetOptions}
-                onChange={setAlphabet}
+                onChange={(val) => void updateDictionarySettings({ alphabet_profile: val })}
                 ariaLabel={t.structAlphaLabel}
+              />
+            </label>
+            <label className="struct-select-wrap">
+              <span>{t.structDictLayoutLabel}</span>
+              <CustomSelect
+                size="sm"
+                value={layoutMode}
+                options={layoutModeOptions}
+                onChange={(val) => void updateDictionarySettings({ layout_mode: val })}
+                ariaLabel={t.structDictLayoutLabel}
+              />
+            </label>
+            <label className="struct-select-wrap">
+              <span>{t.structDictNumberingLabel}</span>
+              <CustomSelect
+                size="sm"
+                value={numberingMode}
+                options={numberingModeOptions}
+                onChange={(val) => void updateDictionarySettings({ numbering_mode: val })}
+                ariaLabel={t.structDictNumberingLabel}
               />
             </label>
             <label className="checkbox-field">
               <input
                 type="checkbox"
-                checked={showAllHeadwords}
-                onChange={(e) => setShowAllHeadwords(e.target.checked)}
+                checked={excludeApparatus}
+                onChange={(e) =>
+                  void updateDictionarySettings({ exclude_apparatus: e.target.checked })
+                }
               />
-              <span>{t.structShowAllHeadwords}</span>
+              <span>{t.structDictExcludeApparatus}</span>
             </label>
+            {((overridesData?.force_headwords.length ?? 0) +
+              (overridesData?.suppress_headwords.length ?? 0) >
+              0 ||
+              (qaData &&
+                qaData.override_counts.forced + qaData.override_counts.suppressed > 0)) && (
+              <button
+                type="button"
+                className="mini-link-btn"
+                disabled={overrideBusy}
+                onClick={() => void applyDictionaryOverride("reset_overrides")}
+              >
+                <RotateCcw size={13} />
+                <span>{t.structEntriesResetOverridesBtn}</span>
+              </button>
+            )}
           </div>
 
-          {auditData && (
+          {qaData && (
             <>
               <div className="struct-kpis">
                 <span className="struct-kpi">
-                  <strong>{auditData.total_headwords}</strong> {t.structHeadwordsLabel}
+                  <strong>{qaData.total_headwords}</strong> {t.structHeadwordsLabel}
                 </span>
-                <span className={auditData.anomaly_count > 0 ? "struct-kpi warn" : "struct-kpi ok"}>
-                  <strong>{auditData.anomaly_count}</strong> {t.structAnomaliesLabel}
+                <span className={qaData.overall_lnds_pct >= 98 ? "struct-kpi ok" : "struct-kpi warn"}>
+                  <strong>{qaData.overall_lnds_pct.toFixed(1)}%</strong> {t.structDictLndsLabel}
                 </span>
-                {auditData.column_swap_suspects > 0 && (
+                {qaData.block_count > 1 && (
+                  <span className="struct-kpi">
+                    <strong>{qaData.block_count}</strong> {t.structDictBlocksLabel}
+                  </span>
+                )}
+                <span className={qaData.anomaly_count > 0 ? "struct-kpi warn" : "struct-kpi ok"}>
+                  <strong>{qaData.anomaly_count}</strong> {t.structAnomaliesLabel}
+                </span>
+                {qaData.line_flag_count > 0 && (
                   <span className="struct-kpi warn">
-                    <strong>{auditData.column_swap_suspects}</strong> {t.structColSwapsLabel}
+                    <strong>{qaData.line_flag_count}</strong> {t.structDictFlagsLabel}
+                  </span>
+                )}
+                {qaData.numbering.issue_count > 0 && (
+                  <span className="struct-kpi warn">
+                    <strong>{qaData.numbering.issue_count}</strong> {t.structDictNumIssuesLabel}
+                  </span>
+                )}
+                {qaData.page_line_counts.issue_count > 0 && (
+                  <span className="struct-kpi warn">
+                    <strong>{qaData.page_line_counts.issue_count}</strong>{" "}
+                    {t.structDictPageIssuesLabel}
+                  </span>
+                )}
+                {qaData.apparatus_lines_excluded > 0 && (
+                  <span className="struct-kpi">
+                    <strong>{qaData.apparatus_lines_excluded}</strong> {t.structDictApparatusKpi}
                   </span>
                 )}
               </div>
 
-              <div className="struct-list">
-                {auditData.anomaly_count === 0 && !showAllHeadwords ? (
-                  <div className="struct-ok-box">
-                    <CheckCircle2 size={18} />
-                    <span>
-                      {auditData.total_headwords > 0 ? t.structOrderOk : t.structNoHeadwords}
+              {qaData.blocks.length > 1 && (
+                <div className="struct-dict-blocks">
+                  {qaData.blocks.map((blk) => (
+                    <span
+                      key={`blk-${blk.index}`}
+                      className={blk.anomaly_count > 0 ? "struct-kpi warn" : "struct-kpi"}
+                    >
+                      #{blk.index + 1} ({blk.kind}): {blk.entry_count} · {blk.lnds_pct.toFixed(1)}%
+                      {blk.heading ? ` · ${blk.heading}` : ""}
                     </span>
-                  </div>
-                ) : showAllHeadwords ? (
-                  auditData.entries.map((entry) => (
+                  ))}
+                </div>
+              )}
+
+              <div className="struct-dict-subtabs">
+                <button
+                  type="button"
+                  className={qaSubTab === "anomalies" ? "tb-btn active" : "tb-btn"}
+                  onClick={() => setQaSubTab("anomalies")}
+                >
+                  {t.structDictSubAnomalies} ({qaData.anomaly_count})
+                </button>
+                <button
+                  type="button"
+                  className={qaSubTab === "flags" ? "tb-btn active" : "tb-btn"}
+                  onClick={() => setQaSubTab("flags")}
+                >
+                  {t.structDictSubFlags} ({qaData.line_flag_count})
+                </button>
+                <button
+                  type="button"
+                  className={qaSubTab === "pages" ? "tb-btn active" : "tb-btn"}
+                  onClick={() => setQaSubTab("pages")}
+                >
+                  {t.structDictSubPages} (
+                  {qaData.numbering.issue_count + qaData.page_line_counts.issue_count})
+                </button>
+                <button
+                  type="button"
+                  className={qaSubTab === "all" ? "tb-btn active" : "tb-btn"}
+                  onClick={() => setQaSubTab("all")}
+                >
+                  {t.structDictSubAll} ({qaData.total_headwords})
+                </button>
+              </div>
+
+              <div className="struct-list">
+                {qaSubTab === "anomalies" &&
+                  (qaData.anomaly_count === 0 ? (
+                    <div className="struct-ok-box">
+                      <CheckCircle2 size={18} />
+                      <span>
+                        {qaData.total_headwords > 0 ? t.structOrderOk : t.structNoHeadwords}
+                      </span>
+                    </div>
+                  ) : (
+                    qaData.anomalies.map((an, i) => (
+                      <div key={`${an.page_id}-${an.line_id}-${i}`} className="struct-row warn">
+                        <div className="struct-row-main">
+                          <div className="struct-row-title">
+                            <AlertTriangle size={14} />
+                            <strong className="archival-text">{an.headword}</strong>
+                            <span className="cluster-reason-tag">
+                              {an.kind === "column_order_swap"
+                                ? t.structAnomalySwap
+                                : an.kind === "duplicate_headword"
+                                  ? t.structAnomalyDup
+                                  : t.structAnomalyOrder}
+                            </span>
+                          </div>
+                          <div className="muted archival-text">
+                            {an.prev_headword ?? "∅"} → <strong>{an.headword}</strong> →{" "}
+                            {an.next_headword ?? "∅"} ({an.page_id})
+                          </div>
+                        </div>
+                        <div className="struct-dict-actions-col">
+                          <button
+                            type="button"
+                            className="mini-link-btn"
+                            disabled={overrideBusy}
+                            onClick={() =>
+                              void applyDictionaryOverride("suppress", an.page_id, an.line_id)
+                            }
+                          >
+                            {t.structEntriesMergeBtn}
+                          </button>
+                          <button
+                            type="button"
+                            className="mini-link-btn"
+                            onClick={() => {
+                              onJumpLine(an.page_id, an.line_id);
+                              onClose();
+                            }}
+                          >
+                            {t.accuracyJumpBtn}
+                          </button>
+                        </div>
+                      </div>
+                    ))
+                  ))}
+
+                {qaSubTab === "flags" &&
+                  (qaData.line_flags.length === 0 ? (
+                    <div className="struct-ok-box">
+                      <CheckCircle2 size={18} />
+                      <span>{t.structDictNoFlags}</span>
+                    </div>
+                  ) : (
+                    qaData.line_flags.map((flg, idx) => (
+                      <div
+                        key={`${flg.page_id}-${flg.line_id}-${idx}`}
+                        className="struct-row warn"
+                      >
+                        <div className="struct-row-main">
+                          <div className="struct-row-title">
+                            <AlertTriangle size={14} />
+                            <span className="cluster-reason-tag">
+                              {flg.kind === "indent_head"
+                                ? t.structDictFlagIndentHead
+                                : flg.kind === "far_left"
+                                  ? t.structDictFlagFarLeft
+                                  : t.structDictFlagFlushLow}
+                            </span>
+                            <span className="muted mono-num">
+                              {flg.page_id} · offset {flg.margin_offset.toFixed(2)}
+                            </span>
+                          </div>
+                          <img
+                            className="struct-dict-crop"
+                            loading="lazy"
+                            src={apiUrl(
+                              `/api/pages/${encodeURIComponent(flg.page_id)}/lines/${encodeURIComponent(flg.line_id)}/crop?pad=4`
+                            )}
+                            alt=""
+                          />
+                          <div className="archival-text">{flg.text}</div>
+                        </div>
+                        <div className="struct-dict-actions-col">
+                          {flg.kind === "far_left" ? (
+                            <button
+                              type="button"
+                              className="mini-link-btn"
+                              disabled={overrideBusy}
+                              onClick={() =>
+                                void applyDictionaryOverride("suppress", flg.page_id, flg.line_id)
+                              }
+                            >
+                              {t.structEntriesMergeBtn}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="mini-link-btn"
+                              disabled={overrideBusy}
+                              onClick={() =>
+                                void applyDictionaryOverride("force", flg.page_id, flg.line_id)
+                              }
+                            >
+                              {t.structDictMakeHeadBtn}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="mini-link-btn"
+                            onClick={() => {
+                              onJumpLine(flg.page_id, flg.line_id);
+                              onClose();
+                            }}
+                          >
+                            {t.accuracyJumpBtn}
+                          </button>
+                        </div>
+                      </div>
+                    ))
+                  ))}
+
+                {qaSubTab === "pages" && (
+                  <>
+                    <div className="struct-row">
+                      <div className="struct-row-main">
+                        <span className="muted mono-num">
+                          {t.structDictNumModePrefix} {qaData.numbering.detected_mode}
+                          {qaData.numbering.observed_range
+                            ? ` · ${t.structDictNumRangePrefix} ${qaData.numbering.observed_range[0]}–${qaData.numbering.observed_range[1]}`
+                            : ""}
+                          {` · median ${qaData.page_line_counts.median_lines} lines/page`}
+                        </span>
+                      </div>
+                    </div>
+                    {qaData.numbering.issue_count === 0 &&
+                    qaData.page_line_counts.issue_count === 0 ? (
+                      <div className="struct-ok-box">
+                        <CheckCircle2 size={18} />
+                        <span>{t.structDictNoPageIssues}</span>
+                      </div>
+                    ) : (
+                      <>
+                        {qaData.numbering.gaps.map((gap, gi) => (
+                          <div key={`gap-${gi}`} className="struct-row warn">
+                            <div className="struct-row-main">
+                              <strong>
+                                {t.structDictNumGapLabel}: {gap.from}–{gap.to} ({gap.count})
+                              </strong>
+                              <span className="muted mono-num">
+                                {gap.after_page_id} → {gap.before_page_id}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              className="mini-link-btn"
+                              onClick={() => {
+                                onJumpLine(gap.before_page_id, "");
+                                onClose();
+                              }}
+                            >
+                              {t.structDictOpenPageBtn}
+                            </button>
+                          </div>
+                        ))}
+                        {qaData.numbering.duplicate_numbers.map((dup, di) => (
+                          <div key={`dup-${di}`} className="struct-row warn">
+                            <div className="struct-row-main">
+                              <strong>
+                                {t.structDictNumDupLabel}: #{dup.number}
+                              </strong>
+                              <span className="muted mono-num">
+                                {dup.prev_page_id} / {dup.page_id}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              className="mini-link-btn"
+                              onClick={() => {
+                                onJumpLine(dup.page_id, "");
+                                onClose();
+                              }}
+                            >
+                              {t.structDictOpenPageBtn}
+                            </button>
+                          </div>
+                        ))}
+                        {qaData.numbering.reversals.map((rev, ri) => (
+                          <div key={`rev-${ri}`} className="struct-row warn">
+                            <div className="struct-row-main">
+                              <strong>
+                                {t.structDictNumRevLabel}: {rev.prev} → {rev.cur}
+                              </strong>
+                              <span className="muted mono-num">
+                                {rev.prev_page_id} → {rev.page_id}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              className="mini-link-btn"
+                              onClick={() => {
+                                onJumpLine(rev.page_id, "");
+                                onClose();
+                              }}
+                            >
+                              {t.structDictOpenPageBtn}
+                            </button>
+                          </div>
+                        ))}
+                        {qaData.page_line_counts.issues.map((pi, idx) => (
+                          <div key={`pl-${pi.page_id}-${idx}`} className="struct-row warn">
+                            <div className="struct-row-main">
+                              <strong>
+                                {pi.kind === "empty_page"
+                                  ? t.structDictPageEmptyLabel
+                                  : `${t.structDictPageLowLabel}: ${pi.line_count} (median ${pi.median})`}
+                              </strong>
+                              <span className="muted mono-num">{pi.page_id}</span>
+                            </div>
+                            <button
+                              type="button"
+                              className="mini-link-btn"
+                              onClick={() => {
+                                onJumpLine(pi.page_id, "");
+                                onClose();
+                              }}
+                            >
+                              {t.structDictOpenPageBtn}
+                            </button>
+                          </div>
+                        ))}
+                      </>
+                    )}
+                  </>
+                )}
+
+                {qaSubTab === "all" &&
+                  qaData.entries.map((entry) => (
                     <div
                       key={`${entry.page_id}-${entry.line_id}`}
                       className={entry.out_of_order ? "struct-row warn" : "struct-row"}
                     >
                       <div className="struct-row-main">
-                        <strong className="archival-text">{entry.headword}</strong>
-                        <span className="muted mono-num">
-                          {entry.page_id} · {entry.method}
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        className="mini-link-btn"
-                        onClick={() => {
-                          onJumpLine(entry.page_id, entry.line_id);
-                          onClose();
-                        }}
-                      >
-                        {t.accuracyJumpBtn}
-                      </button>
-                    </div>
-                  ))
-                ) : (
-                  auditData.anomalies.map((an, i) => (
-                    <div key={`${an.page_id}-${an.line_id}-${i}`} className="struct-row warn">
-                      <div className="struct-row-main">
                         <div className="struct-row-title">
-                          <AlertTriangle size={14} />
-                          <strong className="archival-text">{an.headword}</strong>
-                          <span className="cluster-reason-tag">
-                            {an.kind === "column_order_swap"
-                              ? t.structAnomalySwap
-                              : an.kind === "duplicate_headword"
-                                ? t.structAnomalyDup
-                                : t.structAnomalyOrder}
+                          <strong className="archival-text">{entry.headword}</strong>
+                          {entry.manual_override === "forced" && (
+                            <span className="cluster-reason-tag">
+                              {t.structEntriesManualBadge}
+                            </span>
+                          )}
+                          <span className="muted mono-num">
+                            {entry.page_id} · {entry.method}
                           </span>
                         </div>
-                        <div className="muted archival-text">
-                          {an.prev_headword ?? "∅"} → <strong>{an.headword}</strong> →{" "}
-                          {an.next_headword ?? "∅"} ({an.page_id})
-                        </div>
                       </div>
-                      <button
-                        type="button"
-                        className="mini-link-btn"
-                        onClick={() => {
-                          onJumpLine(an.page_id, an.line_id);
-                          onClose();
-                        }}
-                      >
-                        {t.accuracyJumpBtn}
-                      </button>
+                      <div className="struct-dict-actions-col">
+                        {entry.manual_override === "forced" ? (
+                          <button
+                            type="button"
+                            className="mini-link-btn"
+                            disabled={overrideBusy}
+                            onClick={() =>
+                              void applyDictionaryOverride("clear", entry.page_id, entry.line_id)
+                            }
+                          >
+                            {t.structEntriesUndoOverrideBtn}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="mini-link-btn"
+                            disabled={overrideBusy}
+                            onClick={() =>
+                              void applyDictionaryOverride("suppress", entry.page_id, entry.line_id)
+                            }
+                          >
+                            {t.structEntriesMergeBtn}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="mini-link-btn"
+                          onClick={() => {
+                            onJumpLine(entry.page_id, entry.line_id);
+                            onClose();
+                          }}
+                        >
+                          {t.accuracyJumpBtn}
+                        </button>
+                      </div>
                     </div>
-                  ))
-                )}
+                  ))}
               </div>
             </>
           )}
@@ -1351,9 +1837,37 @@ export function StructureModal({
                 size="sm"
                 value={alphabet}
                 options={alphabetOptions}
-                onChange={setAlphabet}
+                onChange={(val) => void updateDictionarySettings({ alphabet_profile: val })}
                 ariaLabel={t.structAlphaLabel}
               />
+            </label>
+            <label className="struct-select-wrap">
+              <span>{t.structDictLayoutLabel}</span>
+              <CustomSelect
+                size="sm"
+                value={layoutMode}
+                options={layoutModeOptions}
+                onChange={(val) => void updateDictionarySettings({ layout_mode: val })}
+                ariaLabel={t.structDictLayoutLabel}
+              />
+            </label>
+            <label className="checkbox-field">
+              <input
+                type="checkbox"
+                checked={excludeApparatus}
+                onChange={(e) =>
+                  void updateDictionarySettings({ exclude_apparatus: e.target.checked })
+                }
+              />
+              <span>{t.structDictExcludeApparatus}</span>
+            </label>
+            <label className="checkbox-field">
+              <input
+                type="checkbox"
+                checked={showEntryCrops}
+                onChange={(e) => setShowEntryCrops(e.target.checked)}
+              />
+              <span>{t.structEntriesShowCrops}</span>
             </label>
             <div className="struct-entries-search">
               <Search size={14} />
@@ -1365,6 +1879,19 @@ export function StructureModal({
               />
             </div>
             <div className="struct-actions">
+              {(overridesData?.force_headwords.length ?? 0) +
+                (overridesData?.suppress_headwords.length ?? 0) >
+                0 && (
+                <button
+                  type="button"
+                  className="mini-link-btn"
+                  disabled={overrideBusy}
+                  onClick={() => void applyDictionaryOverride("reset_overrides")}
+                >
+                  <RotateCcw size={13} />
+                  <span>{t.structEntriesResetOverridesBtn}</span>
+                </button>
+              )}
               <button
                 type="button"
                 className="tb-btn"
@@ -1382,6 +1909,15 @@ export function StructureModal({
               >
                 <Download size={14} />
                 <span>{t.structEntriesExportSqlite}</span>
+              </button>
+              <button
+                type="button"
+                className="tb-btn"
+                disabled={dictExportBusy}
+                onClick={() => void downloadDictionaryExport("tei-lex0")}
+              >
+                <Download size={14} />
+                <span>{t.structEntriesExportTeiLex0}</span>
               </button>
             </div>
           </div>
@@ -1416,87 +1952,180 @@ export function StructureModal({
                     {t.structEntriesCatchwordsKpi}
                   </span>
                 )}
+                {(entriesData.apparatus_lines_excluded ?? 0) > 0 && (
+                  <span className="struct-kpi">
+                    <strong>{entriesData.apparatus_lines_excluded}</strong>{" "}
+                    {t.structDictApparatusKpi}
+                  </span>
+                )}
               </div>
 
               {entriesData.entries.length === 0 ? (
                 <div className="struct-ok-box">{t.structEntriesEmpty}</div>
               ) : (
                 <div className="struct-list">
-                  {entriesData.entries.map((entry) => (
-                    <div key={entry.id} className="struct-row struct-dict-card">
-                      <div className="struct-row-main">
-                        <div className="struct-row-title struct-dict-head">
-                          <strong className="archival-text">{entry.headword}</strong>
-                          {entry.variants.length > 0 && (
-                            <span className="muted archival-text">
-                              ({entry.variants.join(", ")})
+                  {entriesData.entries.map((entry) => {
+                    const contLines = entry.lines ? entry.lines.slice(1) : [];
+                    const splitOpen = expandedSplitEntryId === entry.id;
+                    return (
+                      <div key={entry.id} className="struct-row struct-dict-card">
+                        <div className="struct-row-main">
+                          <div className="struct-row-title struct-dict-head">
+                            <strong className="archival-text">{entry.headword}</strong>
+                            {entry.variants.length > 0 && (
+                              <span className="muted archival-text">
+                                ({entry.variants.join(", ")})
+                              </span>
+                            )}
+                            {entry.grammar_labels.map((lbl, li) => (
+                              <span key={`${entry.id}-g-${li}`} className="cluster-reason-tag">
+                                {lbl}
+                              </span>
+                            ))}
+                            {entry.is_cross_ref_only && (
+                              <span className="cluster-reason-tag">
+                                {t.structEntriesCrossRefTag}
+                              </span>
+                            )}
+                            {entry.manual_override === "forced" && (
+                              <span className="cluster-reason-tag">
+                                {t.structEntriesManualBadge}
+                              </span>
+                            )}
+                            <span className="muted mono-num">
+                              {entry.page_ids && entry.page_ids.length > 1
+                                ? `${entry.page_ids[0]} → ${entry.page_ids[entry.page_ids.length - 1]}`
+                                : entry.page_id === entry.end_page_id
+                                  ? entry.page_id
+                                  : `${entry.page_id}–${entry.end_page_id}`}
                             </span>
-                          )}
-                          {entry.grammar_labels.map((lbl, li) => (
-                            <span key={`${entry.id}-g-${li}`} className="cluster-reason-tag">
-                              {lbl}
-                            </span>
-                          ))}
-                          {entry.is_cross_ref_only && (
-                            <span className="cluster-reason-tag">
-                              {t.structEntriesCrossRefTag}
-                            </span>
-                          )}
-                          <span className="muted mono-num">
-                            {entry.page_ids && entry.page_ids.length > 1
-                              ? `${entry.page_ids[0]} → ${entry.page_ids[entry.page_ids.length - 1]}`
-                              : entry.page_id === entry.end_page_id
-                                ? entry.page_id
-                                : `${entry.page_id}–${entry.end_page_id}`}
-                          </span>
-                        </div>
-                        <div className="struct-dict-senses">
-                          {entry.senses.map((sense, si) => (
-                            <div key={`${entry.id}-s-${si}`} className="struct-dict-sense">
-                              {entry.senses.length > 1 && (
-                                <strong className="mono-num">{sense.index}.</strong>
-                              )}{" "}
-                              <span className="archival-text">{sense.definition}</span>
-                              {sense.citations.length > 0 && (
-                                <span className="struct-dict-cits muted archival-text">
-                                  {" "}
-                                  [
-                                  {sense.citations
-                                    .map((c) =>
-                                      c.source
-                                        ? c.quote
-                                          ? `«${c.quote}» (${c.source})`
-                                          : c.source
-                                        : `«${c.quote}»`
-                                    )
-                                    .join("; ")}
-                                  ]
-                                </span>
+                          </div>
+                          {showEntryCrops && (
+                            <img
+                              className="struct-dict-crop"
+                              loading="lazy"
+                              src={apiUrl(
+                                `/api/pages/${encodeURIComponent(entry.page_id)}/lines/${encodeURIComponent(entry.line_id)}/crop?pad=4`
                               )}
-                            </div>
-                          ))}
-                          {entry.cross_refs.length > 0 && (
-                            <div className="struct-dict-xrs muted archival-text">
-                              →{" "}
-                              {entry.cross_refs
-                                .map((xr) => `${xr.marker} ${xr.target}`)
-                                .join(" · ")}
+                              alt=""
+                            />
+                          )}
+                          <div className="struct-dict-senses">
+                            {entry.senses.map((sense, si) => (
+                              <div key={`${entry.id}-s-${si}`} className="struct-dict-sense">
+                                {entry.senses.length > 1 && (
+                                  <strong className="mono-num">{sense.index}.</strong>
+                                )}{" "}
+                                <span className="archival-text">{sense.definition}</span>
+                                {sense.citations.length > 0 && (
+                                  <span className="struct-dict-cits muted archival-text">
+                                    {" "}
+                                    [
+                                    {sense.citations
+                                      .map((c) =>
+                                        c.source
+                                          ? c.quote
+                                            ? `«${c.quote}» (${c.source})`
+                                            : c.source
+                                          : `«${c.quote}»`
+                                      )
+                                      .join("; ")}
+                                    ]
+                                  </span>
+                                )}
+                              </div>
+                            ))}
+                            {entry.cross_refs.length > 0 && (
+                              <div className="struct-dict-xrs muted archival-text">
+                                →{" "}
+                                {entry.cross_refs
+                                  .map((xr) => `${xr.marker} ${xr.target}`)
+                                  .join(" · ")}
+                              </div>
+                            )}
+                          </div>
+                          {splitOpen && contLines.length > 0 && (
+                            <div className="struct-dict-split-box">
+                              <span className="muted">{t.structEntriesSplitHint}</span>
+                              {contLines.map((ln) => (
+                                <div
+                                  key={`${ln.page_id}-${ln.line_id}`}
+                                  className="struct-dict-split-row"
+                                >
+                                  <span className="archival-text">{ln.text}</span>
+                                  <button
+                                    type="button"
+                                    className="mini-link-btn"
+                                    disabled={overrideBusy}
+                                    onClick={() =>
+                                      void applyDictionaryOverride(
+                                        "force",
+                                        ln.page_id,
+                                        ln.line_id
+                                      )
+                                    }
+                                  >
+                                    {t.structEntriesSplitHereBtn}
+                                  </button>
+                                </div>
+                              ))}
                             </div>
                           )}
+                        </div>
+                        <div className="struct-dict-actions-col">
+                          {entry.seq > 1 && (
+                            <button
+                              type="button"
+                              className="mini-link-btn"
+                              disabled={overrideBusy}
+                              onClick={() =>
+                                void applyDictionaryOverride(
+                                  "suppress",
+                                  entry.page_id,
+                                  entry.line_id
+                                )
+                              }
+                            >
+                              {t.structEntriesMergeBtn}
+                            </button>
+                          )}
+                          {contLines.length > 0 && (
+                            <button
+                              type="button"
+                              className="mini-link-btn"
+                              onClick={() =>
+                                setExpandedSplitEntryId(splitOpen ? null : entry.id)
+                              }
+                            >
+                              {t.structEntriesSplitToggle}
+                            </button>
+                          )}
+                          {entry.manual_override === "forced" && (
+                            <button
+                              type="button"
+                              className="mini-link-btn"
+                              disabled={overrideBusy}
+                              onClick={() =>
+                                void applyDictionaryOverride("clear", entry.page_id, entry.line_id)
+                              }
+                            >
+                              {t.structEntriesUndoOverrideBtn}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="mini-link-btn"
+                            onClick={() => {
+                              onJumpLine(entry.page_id, entry.line_id);
+                              onClose();
+                            }}
+                          >
+                            {t.accuracyJumpBtn}
+                          </button>
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        className="mini-link-btn"
-                        onClick={() => {
-                          onJumpLine(entry.page_id, entry.line_id);
-                          onClose();
-                        }}
-                      >
-                        {t.accuracyJumpBtn}
-                      </button>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </>

@@ -153,7 +153,10 @@ def fit_column_margin_offsets(
         e_sorted = sorted(float(v) for v in x1s)
         top = e_sorted[max(0, int(len(e_sorted) * 0.9) - 1)]
         tight_ratio = sum(1 for e in e_sorted if e >= top - line_height) / len(e_sorted)
-        if tight_ratio < 0.55:
+        deeper_count = sum(
+            1 for x, y in zip(xs, ys) if x - (a0 + gap + slope * (y - my)) >= 0.35 * line_height
+        )
+        if tight_ratio < 0.55 or deeper_count >= 2:
             a0 += gap
 
     return [(float(x) - (a0 + slope * (float(y) - my))) / line_height for x, y in zip(xs, ys)]
@@ -300,6 +303,31 @@ def _make_entry(
     }
 
 
+def _force_entry_from_line(
+    page: Page,
+    reg_id: str,
+    ln: TextLine,
+    resolved: str,
+    script_profile: str,
+    margin_offset: float | None,
+) -> dict[str, Any]:
+    """Create a manual headword entry from any non-empty line."""
+    trimmed = unicodedata.normalize("NFC", ln.text).strip()
+    tok_info = _first_token_span(trimmed)
+    if tok_info is not None:
+        tok = tok_info[0]
+    else:
+        raw_first = trimmed.split()[0] if trimmed.split() else trimmed
+        tok = raw_first.strip(".,;:!?()[]«»„“—–-\"'") or raw_first
+    plain_tok = _strip_combining(tok).lower()
+    sk = alphabet_sort_key(tok, resolved, script_profile=script_profile) or (0,)
+    entry = _make_entry(
+        page, reg_id, ln, tok, plain_tok, "manual_split", trimmed, sk, margin_offset
+    )
+    entry["manual_override"] = "forced"
+    return entry
+
+
 def detect_dictionary_headwords_advanced(
     pages: list[Page],
     *,
@@ -308,6 +336,8 @@ def detect_dictionary_headwords_advanced(
     layout_mode: str = "auto",
     exclude_apparatus: bool = True,
     ink_x0_map: Mapping[tuple[str, str], float] | None = None,
+    force_headwords: set[tuple[str, str]] | None = None,
+    suppress_headwords: set[tuple[str, str]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Detect dictionary headwords with sloped margin fitting, mode selection, and suspect flags."""
     if layout_mode not in VALID_LAYOUT_MODES:
@@ -316,6 +346,8 @@ def detect_dictionary_headwords_advanced(
         )
     resolved = resolve_alphabet_profile(alphabet_profile, script_profile=script_profile)
     apparatus_ids = detect_apparatus_line_ids(pages) if exclude_apparatus else set()
+    suppress_set = set(suppress_headwords or ())
+    force_set = set(force_headwords or ()) - suppress_set
     ordered_pages = sorted(pages, key=lambda p: p.index)
 
     # Fast backward-compatible path for unpositioned or legacy-like auto regions
@@ -419,15 +451,28 @@ def detect_dictionary_headwords_advanced(
                 legacy_by_id = {str(h["line_id"]): h for h in legacy_hits}
                 prev_trimmed = ""
                 for idx, ln in enumerate(lines):
+                    key = (page.id, ln.id)
                     trimmed = unicodedata.normalize("NFC", ln.text).strip()
                     wrapped = bool(prev_trimmed and _should_join_hyphen(prev_trimmed, trimmed)[0])
                     prev_trimmed = trimmed
+                    if key in suppress_set:
+                        continue
+                    is_forced = key in force_set
                     hit = legacy_by_id.get(ln.id)
                     if hit is not None:
                         hit["margin_offset"] = (
                             round(offsets_by_idx[idx], 3) if idx in offsets_by_idx else None
                         )
+                        if is_forced:
+                            hit["manual_override"] = "forced"
                         entries.append(hit)
+                        continue
+                    if is_forced:
+                        entries.append(
+                            _force_entry_from_line(
+                                page, reg.id, ln, resolved, script_profile, offsets_by_idx.get(idx)
+                            )
+                        )
                         continue
                     if wrapped or resolved != "greek-polytonic":
                         continue
@@ -453,11 +498,22 @@ def detect_dictionary_headwords_advanced(
             # Explicit/bimodal modes
             prev_trimmed = ""
             for idx, ln in enumerate(lines):
+                key = (page.id, ln.id)
                 raw = unicodedata.normalize("NFC", ln.text)
                 trimmed = raw.strip()
                 wrapped = bool(prev_trimmed and _should_join_hyphen(prev_trimmed, trimmed)[0])
                 prev_trimmed = trimmed
+                if key in suppress_set:
+                    continue
+                is_forced = key in force_set
+                off = offsets_by_idx.get(idx)
                 if wrapped:
+                    if is_forced:
+                        entries.append(
+                            _force_entry_from_line(
+                                page, reg.id, ln, resolved, script_profile, off
+                            )
+                        )
                     continue
 
                 scan_text = trimmed
@@ -465,28 +521,57 @@ def detect_dictionary_headwords_advanced(
                 if eff_mode == "numbered":
                     m_num = _NUMBER_PREFIX_RE.match(trimmed)
                     if not m_num:
+                        if is_forced:
+                            entries.append(
+                                _force_entry_from_line(
+                                    page, reg.id, ln, resolved, script_profile, off
+                                )
+                            )
                         continue
                     scan_text = trimmed[m_num.end() :]
                     num_stripped = True
 
                 tok_info = _first_token_span(scan_text)
                 if tok_info is None:
+                    if is_forced:
+                        entries.append(
+                            _force_entry_from_line(
+                                page, reg.id, ln, resolved, script_profile, off
+                            )
+                        )
                     continue
                 tok, t_start, t_end = tok_info
                 plain_tok = _strip_combining(tok).lower()
                 if plain_tok in _ROMAN_NUMERALS:
+                    if is_forced:
+                        entries.append(
+                            _force_entry_from_line(
+                                page, reg.id, ln, resolved, script_profile, off
+                            )
+                        )
                     continue
 
                 # Skip multi-word all-caps headers (>4 all-caps words)
                 words = [w for w in re.split(r"\s+", scan_text) if any(_is_letter(c) for c in w)]
                 if len(words) > 4 and sum(1 for w in words if _is_upper_token(w)) >= 5:
+                    if is_forced:
+                        entries.append(
+                            _force_entry_from_line(
+                                page, reg.id, ln, resolved, script_profile, off
+                            )
+                        )
                     continue
 
                 lead_offset = (len(trimmed) - len(scan_text)) + t_start
                 feat = _line_features(raw, scan_text, ln, tok, lead_offset if num_stripped else t_start, t_end)
-                off = offsets_by_idx.get(idx)
                 sk = alphabet_sort_key(tok, resolved, script_profile=script_profile)
                 if not sk:
+                    if is_forced:
+                        entries.append(
+                            _force_entry_from_line(
+                                page, reg.id, ln, resolved, script_profile, off
+                            )
+                        )
                     continue
 
                 is_greek_valid = resolved == "greek-polytonic" and _is_greek_word(tok) and (
@@ -514,11 +599,22 @@ def detect_dictionary_headwords_advanced(
                         accepted = True
                         method = "hanging_fit"
 
-                if accepted:
-                    entries.append(
-                        _make_entry(page, reg.id, ln, tok, plain_tok, method, trimmed, sk, off)
+                if accepted or is_forced:
+                    entry = _make_entry(
+                        page,
+                        reg.id,
+                        ln,
+                        tok,
+                        plain_tok,
+                        method if accepted else "manual_split",
+                        trimmed,
+                        sk,
+                        off,
                     )
-                    if eff_mode == "hanging_fit" and off is not None and off < -0.80:
+                    if is_forced:
+                        entry["manual_override"] = "forced"
+                    entries.append(entry)
+                    if accepted and eff_mode == "hanging_fit" and off is not None and off < -0.80:
                         line_flags.append(
                             {
                                 "page_id": page.id,
@@ -903,25 +999,51 @@ def audit_page_line_counts(pages: list[Page]) -> dict[str, Any]:
 def audit_dictionary_quality(
     project_or_pages: TypolithProject | list[Page],
     *,
-    alphabet_profile: str = "auto",
+    alphabet_profile: str | None = None,
     script_profile: str | None = None,
-    layout_mode: str = "auto",
-    numbering_mode: str = "auto",
-    allow_multi_alphabet: bool = True,
-    exclude_apparatus: bool = True,
+    layout_mode: str | None = None,
+    numbering_mode: str | None = None,
+    allow_multi_alphabet: bool | None = None,
+    exclude_apparatus: bool | None = None,
     limit_entries: int = 300,
 ) -> dict[str, Any]:
     """Run unified dictionary QA: headword geometry, multi-alphabet LNDS, numbering, line counts."""
+    from typolith.proofread.dictionary_overrides import resolve_effective_dictionary_options
+
     if hasattr(project_or_pages, "get_page"):
         pages = [project_or_pages.get_page(pid) for pid in project_or_pages.manifest.pages]
         effective_script = script_profile or project_or_pages.manifest.script_profile
+        opts = resolve_effective_dictionary_options(
+            project_or_pages,
+            alphabet_profile=alphabet_profile,
+            layout_mode=layout_mode,
+            numbering_mode=numbering_mode,
+            exclude_apparatus=exclude_apparatus,
+            allow_multi_alphabet=allow_multi_alphabet,
+        )
     else:
         pages = list(project_or_pages)
         effective_script = script_profile or "cu-synodal"
+        opts = resolve_effective_dictionary_options(
+            None,
+            alphabet_profile=alphabet_profile,
+            layout_mode=layout_mode,
+            numbering_mode=numbering_mode,
+            exclude_apparatus=exclude_apparatus,
+            allow_multi_alphabet=allow_multi_alphabet,
+        )
+
+    eff_alpha = str(opts["alphabet_profile"])
+    eff_layout = str(opts["layout_mode"])
+    eff_numbering = str(opts["numbering_mode"])
+    eff_multi = bool(opts["allow_multi_alphabet"])
+    eff_exclude = bool(opts["exclude_apparatus"])
+    force_set: set[tuple[str, str]] = opts["force_headwords"]
+    suppress_set: set[tuple[str, str]] = opts["suppress_headwords"]
 
     ordered_pages = sorted(pages, key=lambda p: p.index)
-    resolved = resolve_alphabet_profile(alphabet_profile, script_profile=effective_script)
-    apparatus_count = len(detect_apparatus_line_ids(ordered_pages)) if exclude_apparatus else 0
+    resolved = resolve_alphabet_profile(eff_alpha, script_profile=effective_script)
+    apparatus_count = len(detect_apparatus_line_ids(ordered_pages)) if eff_exclude else 0
 
     page_headings: dict[str, list[str]] = {}
     for p in ordered_pages:
@@ -939,22 +1061,38 @@ def audit_dictionary_quality(
         ordered_pages,
         alphabet_profile=resolved,
         script_profile=effective_script,
-        layout_mode=layout_mode,
-        exclude_apparatus=exclude_apparatus,
+        layout_mode=eff_layout,
+        exclude_apparatus=eff_exclude,
+        force_headwords=force_set,
+        suppress_headwords=suppress_set,
     )
     block_res = segment_alphabet_blocks(
         entries,
-        allow_multi_alphabet=allow_multi_alphabet,
+        allow_multi_alphabet=eff_multi,
         page_headings=page_headings,
     )
-    numbering_res = audit_numbering_continuity(ordered_pages, numbering_mode=numbering_mode)
+    numbering_res = audit_numbering_continuity(ordered_pages, numbering_mode=eff_numbering)
     line_count_res = audit_page_line_counts(ordered_pages)
 
     shown_entries = entries[:limit_entries]
     return {
-        "alphabet_profile": alphabet_profile,
+        "alphabet_profile": eff_alpha,
         "resolved_profile": resolved,
-        "layout_mode": layout_mode,
+        "layout_mode": eff_layout,
+        "numbering_mode": eff_numbering,
+        "settings": {
+            "alphabet_profile": eff_alpha,
+            "layout_mode": eff_layout,
+            "numbering_mode": eff_numbering,
+            "exclude_apparatus": eff_exclude,
+            "allow_multi_alphabet": eff_multi,
+        },
+        "override_counts": {
+            "forced": len(force_set),
+            "suppressed": len(suppress_set),
+        },
+        "forced_keys": sorted([p, l] for p, l in force_set),
+        "suppressed_keys": sorted([p, l] for p, l in suppress_set),
         "total_pages": len(ordered_pages),
         "total_headwords": len(entries),
         "overall_lnds_pct": block_res["overall_lnds_pct"],

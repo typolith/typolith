@@ -81,6 +81,7 @@ from typolith.proofread import (
     learn_book_lexicon,
     link_book_notes,
     link_page_notes,
+    load_dictionary_overrides,
     parse_project_dictionary,
     resolve_quick_review_item,
     run_book_self_adaptation,
@@ -88,6 +89,7 @@ from typolith.proofread import (
     set_book_lm_enabled,
     train_book_char_lm,
     train_book_optical_adapter,
+    update_dictionary_overrides,
 )
 from typolith.proofread.canonical_check import (
     apply_canonical_ocr_fixes,
@@ -419,6 +421,13 @@ class FieldGateScanRequest(BaseModel):
     blur_threshold: float = 45.0
     near_dup_hamming: int = 4
     max_side: int = 1024
+
+
+class DictionaryOverrideRequest(BaseModel):
+    action: str | None = None
+    page_id: str | None = None
+    line_id: str | None = None
+    settings: dict[str, Any] | None = None
 
 
 class MissedTextActionRequest(BaseModel):
@@ -2317,13 +2326,32 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
 
+    @app.get("/api/project/dictionary-overrides")
+    def project_dictionary_overrides_get_endpoint() -> dict:
+        proj = _project()
+        return load_dictionary_overrides(proj)
+
+    @app.post("/api/project/dictionary-overrides")
+    def project_dictionary_overrides_post_endpoint(req: DictionaryOverrideRequest) -> dict:
+        proj = _project()
+        try:
+            return update_dictionary_overrides(
+                proj,
+                action=req.action,
+                page_id=req.page_id,
+                line_id=req.line_id,
+                settings=req.settings,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+
     @app.get("/api/project/dictionary-qa")
     def project_dictionary_qa_endpoint(
-        alphabet: str = Query(default="auto"),
-        layout_mode: str = Query(default="auto"),
-        numbering_mode: str = Query(default="auto"),
-        allow_multi_alphabet: bool = Query(default=True),
-        exclude_apparatus: bool = Query(default=True),
+        alphabet: str | None = Query(default=None),
+        layout_mode: str | None = Query(default=None),
+        numbering_mode: str | None = Query(default=None),
+        allow_multi_alphabet: bool | None = Query(default=None),
+        exclude_apparatus: bool | None = Query(default=None),
         limit: int = Query(default=300, ge=1, le=2000),
     ) -> dict:
         proj = _project()
@@ -2342,10 +2370,10 @@ def create_app(
 
     @app.get("/api/project/dictionary-entries")
     def project_dictionary_entries_endpoint(
-        alphabet: str = Query(default="auto"),
+        alphabet: str | None = Query(default=None),
         dehyphenate: bool = Query(default=True),
-        layout_mode: str = Query(default="auto"),
-        exclude_apparatus: bool = Query(default=True),
+        layout_mode: str | None = Query(default=None),
+        exclude_apparatus: bool | None = Query(default=None),
         q: str = Query(default=""),
         limit: int = Query(default=200, ge=1, le=2000),
     ) -> dict:

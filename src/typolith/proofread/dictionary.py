@@ -13,6 +13,7 @@ from typolith.proofread.dictionary_engine import (
     detect_apparatus_line_ids,
     detect_dictionary_headwords_advanced,
 )
+from typolith.proofread.dictionary_overrides import resolve_effective_dictionary_options
 from typolith.proofread.structure import (
     _BREAK_HYPHENS,
     _is_letter,
@@ -96,6 +97,38 @@ _GRAMMAR_LABELS = frozenset(
         "разм.",
         "кніжн.",
         "царк.",
+        # Latin & Ancient Greek grammatical labels
+        "f.",
+        "m.",
+        "n.",
+        "adj.",
+        "adv.",
+        "prep.",
+        "praep.",
+        "conj.",
+        "pron.",
+        "part.",
+        "v.",
+        "verb.",
+        "subst.",
+        "gen.",
+        "dat.",
+        "acc.",
+        "nom.",
+        "pl.",
+        "sg.",
+        "indecl.",
+        "ἀρσ.",
+        "θηλ.",
+        "οὐδ.",
+        "ἐπίθ.",
+        "ἐπίρ.",
+        "ῥῆμ.",
+        "πρόθ.",
+        "σύνδ.",
+        "ἀντ.",
+        "πληθ.",
+        "ἑν.",
     }
 )
 
@@ -146,6 +179,20 @@ _CROSS_REF_MARKERS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "гл.",
         re.compile(
             r"(?<![^\W\d_])(гл\.)\s+([^\s,;:.!?()«»„“]+)",
+            re.IGNORECASE | re.UNICODE,
+        ),
+    ),
+    (
+        "cf.",
+        re.compile(
+            r"(?<![^\W\d_])(cf\.|vid\.|s\.v\.)\s+([^\s,;:.!?()«»„“]+)",
+            re.IGNORECASE | re.UNICODE,
+        ),
+    ),
+    (
+        "πβ.",
+        re.compile(
+            r"(?<![^\W\d_])(πβ\.|ἰδ\.|ὅρ\.)\s+([^\s,;:.!?()«»„“]+)",
             re.IGNORECASE | re.UNICODE,
         ),
     ),
@@ -642,6 +689,15 @@ def _build_parsed_entry(
         "region_id": first_reg_id,
         "line_id": first_line.id,
         "line_ids": [{"page_id": pid, "line_id": ln.id} for pid, _rid, ln in line_records],
+        "lines": [
+            {
+                "page_id": pid,
+                "line_id": ln.id,
+                "text": unicodedata.normalize("NFC", ln.text).strip(),
+            }
+            for pid, _rid, ln in line_records
+        ],
+        "manual_override": headword_info.get("manual_override"),
         "raw_text": raw_text,
     }
     if include_styles:
@@ -707,6 +763,8 @@ def parse_dictionary_entries(
     include_styles: bool = False,
     layout_mode: str = "auto",
     exclude_apparatus: bool = True,
+    force_headwords: set[tuple[str, str]] | None = None,
+    suppress_headwords: set[tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Parse dictionary pages into structured headword/sense/citation entries."""
     ordered_pages = sorted(pages, key=lambda p: p.index)
@@ -723,6 +781,8 @@ def parse_dictionary_entries(
         script_profile=script_profile,
         layout_mode=layout_mode,
         exclude_apparatus=exclude_apparatus,
+        force_headwords=force_headwords,
+        suppress_headwords=suppress_headwords,
     )
     hw_by_line = {
         (str(h["page_id"]), str(h["region_id"]), str(h["line_id"])): h for h in headwords
@@ -802,12 +862,18 @@ def parse_project_dictionary(
     project: TypolithProject,
     *,
     page_ids: list[str] | None = None,
-    alphabet_profile: str = "auto",
+    alphabet_profile: str | None = None,
     dehyphenate: bool = True,
-    layout_mode: str = "auto",
-    exclude_apparatus: bool = True,
+    layout_mode: str | None = None,
+    exclude_apparatus: bool | None = None,
 ) -> dict[str, Any]:
     """Parse dictionary entries across all or selected pages of a TypolithProject."""
+    opts = resolve_effective_dictionary_options(
+        project,
+        alphabet_profile=alphabet_profile,
+        layout_mode=layout_mode,
+        exclude_apparatus=exclude_apparatus,
+    )
     targets = page_ids if page_ids is not None else list(project.manifest.pages)
     pages = [project.get_page(pid) for pid in targets]
     if dehyphenate:
@@ -816,11 +882,13 @@ def parse_project_dictionary(
         bw, bh = None, None
     return parse_dictionary_entries(
         pages,
-        alphabet_profile=alphabet_profile,
+        alphabet_profile=str(opts["alphabet_profile"]),
         script_profile=project.manifest.script_profile,
         dehyphenate=dehyphenate,
         book_words=bw,
         book_hyphenated=bh,
-        layout_mode=layout_mode,
-        exclude_apparatus=exclude_apparatus,
+        layout_mode=str(opts["layout_mode"]),
+        exclude_apparatus=bool(opts["exclude_apparatus"]),
+        force_headwords=opts["force_headwords"],
+        suppress_headwords=opts["suppress_headwords"],
     )

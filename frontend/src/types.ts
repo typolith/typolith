@@ -1040,7 +1040,32 @@ export type DictionaryAlphabetProfile =
   | "cu-synodal"
   | "sreznevsky"
   | "belarusian-hist"
-  | "modern-ru";
+  | "modern-ru"
+  | "greek-polytonic";
+
+export type DictionaryLayoutMode =
+  | "auto"
+  | "hanging"
+  | "hanging_fit"
+  | "indent"
+  | "numbered";
+
+export type DictionaryNumberingMode = "auto" | "page" | "column";
+
+export interface DictionarySettings {
+  alphabet_profile: DictionaryAlphabetProfile;
+  layout_mode: DictionaryLayoutMode;
+  numbering_mode: DictionaryNumberingMode;
+  exclude_apparatus: boolean;
+  allow_multi_alphabet: boolean;
+}
+
+export interface DictionaryOverridesResponse {
+  version: number;
+  settings: DictionarySettings;
+  force_headwords: Array<[string, string]>;
+  suppress_headwords: Array<[string, string]>;
+}
 
 export interface DictionaryHeadwordEntry {
   page_id: string;
@@ -1050,10 +1075,12 @@ export interface DictionaryHeadwordEntry {
   reading_order: number;
   headword: string;
   normalized: string;
-  method: "all_caps" | "styled_lead" | "hanging_indent" | "entry_pattern";
+  method: string;
   line_text: string;
   sort_key: number[];
   out_of_order: boolean;
+  margin_offset?: number | null;
+  manual_override?: string | null;
 }
 
 export interface DictionaryOrderAnomaly {
@@ -1068,6 +1095,61 @@ export interface DictionaryOrderAnomaly {
   next_headword: string | null;
 }
 
+export interface DictionaryLineFlag {
+  page_id: string;
+  region_id: string;
+  line_id: string;
+  kind: "indent_head" | "flush_low" | "far_left";
+  margin_offset: number;
+  text: string;
+}
+
+export interface DictionaryAlphabetBlock {
+  index: number;
+  kind: "main" | "supplement";
+  entry_count: number;
+  lnds_pct: number;
+  anomaly_count: number;
+  start_page_id: string | null;
+  end_page_id: string | null;
+  heading?: string | null;
+}
+
+export interface DictionaryNumberingReport {
+  requested_mode: DictionaryNumberingMode;
+  detected_mode: string;
+  numbered_pages: number;
+  observed_range: [number, number] | null;
+  missing_numbers: number[];
+  missing_truncated: number;
+  duplicate_numbers: Array<{ number: number; page_id: string; prev_page_id: string }>;
+  reversals: Array<{ prev: number; cur: number; page_id: string; prev_page_id: string }>;
+  gaps: Array<{
+    from: number;
+    to: number;
+    count: number;
+    after_page_id: string;
+    before_page_id: string;
+  }>;
+  issue_count: number;
+}
+
+export interface DictionaryPageLineIssue {
+  kind: "empty_page" | "low_line_count";
+  page_id: string;
+  line_count: number;
+  median: number;
+}
+
+export interface DictionaryPageLineCountsReport {
+  total_pages: number;
+  median_lines: number;
+  empty_pages: string[];
+  low_line_pages: string[];
+  issues: DictionaryPageLineIssue[];
+  issue_count: number;
+}
+
 export interface DictionaryAuditResponse {
   alphabet_profile: DictionaryAlphabetProfile;
   resolved_profile: string;
@@ -1078,6 +1160,35 @@ export interface DictionaryAuditResponse {
   truncated_entries: number;
   entries: DictionaryHeadwordEntry[];
   anomalies: DictionaryOrderAnomaly[];
+}
+
+export interface DictionaryQaResponse {
+  alphabet_profile: DictionaryAlphabetProfile;
+  resolved_profile: string;
+  layout_mode: DictionaryLayoutMode;
+  numbering_mode: DictionaryNumberingMode;
+  settings: DictionarySettings;
+  override_counts: {
+    forced: number;
+    suppressed: number;
+  };
+  forced_keys: Array<[string, string]>;
+  suppressed_keys: Array<[string, string]>;
+  total_pages: number;
+  total_headwords: number;
+  overall_lnds_pct: number;
+  block_count: number;
+  blocks: DictionaryAlphabetBlock[];
+  anomaly_count: number;
+  column_swap_suspects: number;
+  anomalies: DictionaryOrderAnomaly[];
+  line_flag_count: number;
+  line_flags: DictionaryLineFlag[];
+  apparatus_lines_excluded: number;
+  numbering: DictionaryNumberingReport;
+  page_line_counts: DictionaryPageLineCountsReport;
+  truncated_entries: number;
+  entries: DictionaryHeadwordEntry[];
 }
 
 export interface DehyphenationJoin {
@@ -1379,11 +1490,15 @@ export interface DictionaryEntryItem {
   region_id: string;
   line_id: string;
   line_ids: Array<{ page_id: string; line_id: string }>;
+  lines?: Array<{ page_id: string; line_id: string; text: string }>;
+  manual_override?: string | null;
   raw_text: string;
 }
 
 export interface DictionaryEntriesResponse {
   alphabet_profile: string;
+  layout_mode?: string;
+  apparatus_lines_excluded?: number;
   pages_scanned: number;
   total_entries: number;
   with_variants: number;

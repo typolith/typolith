@@ -20,8 +20,10 @@ def export_dictionary_json(
     out_path: Path,
     page_ids: list[str] | None = None,
     *,
-    alphabet_profile: str = "auto",
+    alphabet_profile: str | None = None,
     dehyphenate: bool = True,
+    layout_mode: str | None = None,
+    exclude_apparatus: bool | None = None,
 ) -> dict[str, int]:
     """Export parsed dictionary entries as structured UTF-8 JSON."""
     targets = page_ids if page_ids is not None else list(project.manifest.pages)
@@ -33,6 +35,8 @@ def export_dictionary_json(
         page_ids=targets,
         alphabet_profile=alphabet_profile,
         dehyphenate=dehyphenate,
+        layout_mode=layout_mode,
+        exclude_apparatus=exclude_apparatus,
     )
     entries = parsed["entries"]
     senses_count = sum(len(e["senses"]) for e in entries)
@@ -91,8 +95,10 @@ def export_dictionary_sqlite(
     out_path: Path,
     page_ids: list[str] | None = None,
     *,
-    alphabet_profile: str = "auto",
+    alphabet_profile: str | None = None,
     dehyphenate: bool = True,
+    layout_mode: str | None = None,
+    exclude_apparatus: bool | None = None,
 ) -> dict[str, int]:
     """Export parsed dictionary entries into an indexed SQLite + FTS5 database."""
     targets = page_ids if page_ids is not None else list(project.manifest.pages)
@@ -104,6 +110,8 @@ def export_dictionary_sqlite(
         page_ids=targets,
         alphabet_profile=alphabet_profile,
         dehyphenate=dehyphenate,
+        layout_mode=layout_mode,
+        exclude_apparatus=exclude_apparatus,
     )
     entries = parsed["entries"]
     senses_count = 0

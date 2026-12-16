@@ -13,6 +13,11 @@ from lxml import etree
 
 from typolith.ir.models import ColorSpan, TextLine
 from typolith.proofread.dictionary import parse_dictionary_entries
+from typolith.proofread.dictionary_engine import (
+    detect_apparatus_line_ids,
+    detect_dictionary_headwords_advanced,
+)
+from typolith.proofread.dictionary_overrides import resolve_effective_dictionary_options
 
 from ._complex_layout import (
     build_dropcap_stitches,
@@ -542,30 +547,53 @@ def export_tei_lex0(
     out_path: Path,
     page_ids: list[str] | None = None,
     *,
-    alphabet_profile: str = "auto",
+    alphabet_profile: str | None = None,
     dehyphenate: bool = False,
+    layout_mode: str | None = None,
+    exclude_apparatus: bool | None = None,
 ) -> dict[str, int]:
     """Export a dictionary project in TEI Lex-0 structured ``<entry>`` markup."""
     targets = page_ids if page_ids is not None else list(project.manifest.pages)
     if not targets:
         raise ValueError("No pages to export")
 
+    opts = resolve_effective_dictionary_options(
+        project,
+        alphabet_profile=alphabet_profile,
+        layout_mode=layout_mode,
+        exclude_apparatus=exclude_apparatus,
+    )
+    eff_alpha = str(opts["alphabet_profile"])
+    eff_layout = str(opts["layout_mode"])
+    eff_exclude = bool(opts["exclude_apparatus"])
+    force_set: set[tuple[str, str]] = opts["force_headwords"]
+    suppress_set: set[tuple[str, str]] = opts["suppress_headwords"]
+
     pages = [project.get_page(pid) for pid in targets]
     script_profile = project.manifest.script_profile
     bw, bh = build_book_vocabulary(project) if dehyphenate else (None, None)
-    headwords = detect_dictionary_headwords(
+    headwords, _line_flags = detect_dictionary_headwords_advanced(
         pages,
-        alphabet_profile=alphabet_profile,
+        alphabet_profile=eff_alpha,
         script_profile=script_profile,
+        layout_mode=eff_layout,
+        exclude_apparatus=eff_exclude,
+        force_headwords=force_set,
+        suppress_headwords=suppress_set,
     )
     hw_by_line = {(h["page_id"], h["line_id"]): h for h in headwords}
+    apparatus_keys = detect_apparatus_line_ids(pages) if eff_exclude else set()
     parsed_dict = parse_dictionary_entries(
         pages,
-        alphabet_profile=alphabet_profile,
+        alphabet_profile=eff_alpha,
         script_profile=script_profile,
         dehyphenate=dehyphenate,
         book_words=bw,
         book_hyphenated=bh,
+        layout_mode=eff_layout,
+        exclude_apparatus=eff_exclude,
+        force_headwords=force_set,
+        suppress_headwords=suppress_set,
     )
     parsed_by_line = {(e["page_id"], e["line_id"]): e for e in parsed_dict["entries"]}
 
@@ -689,6 +717,8 @@ def export_tei_lex0(
 
             pending: list[TextLine] = []
             for ln in sorted_lines:
+                if (page.id, ln.id) in apparatus_keys:
+                    continue
                 hw = hw_by_line.get((page.id, ln.id))
                 if hw is None:
                     pending.append(ln)
