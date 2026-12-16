@@ -481,8 +481,9 @@ def compute_neighbor_bounded_pad_x(
     height_ratio: float = 0.18,
     max_pad_x: int = 24,
     neighbor_gap_ratio: float = 0.40,
+    separator_boxes: Sequence[tuple[int, int, int, int]] | None = None,
 ) -> tuple[int, int]:
-    """Horizontal padding bounded by neighbouring lines and image edges."""
+    """Horizontal padding bounded by neighbouring lines, vertical separators, and image edges."""
     bb = _bbox(line.polygon or line.baseline)
     if bb is None:
         return (0, 0)
@@ -514,6 +515,15 @@ def compute_neighbor_bounded_pad_x(
                 2, int(math.floor(neighbor_gap_ratio * gap))
             )
             pad_right = min(pad_right, int(allowed))
+    if separator_boxes:
+        for sx0, sy0, sx1, sy1 in separator_boxes:
+            v_ov = min(y1, float(sy1)) - max(y0, float(sy0)) + 1.0
+            if v_ov < 0.25 * line_h:
+                continue
+            if sx1 <= x0:
+                pad_left = min(pad_left, max(0, int(x0 - sx1) - 2))
+            elif sx0 >= x1:
+                pad_right = min(pad_right, max(0, int(sx0 - x1) - 2))
     pad_left = min(pad_left, max(0, int(x0)))
     pad_right = min(pad_right, max(0, int(image_w - 1 - x1)))
     return (int(pad_left), int(pad_right))

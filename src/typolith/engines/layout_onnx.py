@@ -16,6 +16,11 @@ import numpy as np
 from PIL import Image
 
 from typolith.engines.geometry import raise_polygon_top
+from typolith.engines.layout_column_cleanup import (
+    detect_virtual_column_gutters,
+    filter_bleedthrough_ghost_lines,
+    split_pre_lines_at_virtual_gutters,
+)
 from typolith.engines.memory_budget import register_session_cache_clearer
 from typolith.engines.optical import (
     PowerMode,
@@ -1208,6 +1213,23 @@ def vectorize_layout(
         )
         for sx0, sy0, sx1, sy1 in vert_seps_grid
     ]
+    ink_vert_seps_orig = list(vert_seps_orig)
+    v_gutters_orig: list[dict[str, float]] = []
+    if page_gray is not None:
+        v_barrier, v_seps_grid, v_gutters_orig = detect_virtual_column_gutters(
+            page_gray, p_base, scale_x, scale_y, out_stride, vert_seps_grid
+        )
+        if v_seps_grid:
+            barrier = barrier | v_barrier
+            vert_seps_orig.extend(
+                (
+                    max(0, min(orig_w - 1, int(round(sx0 * out_stride / scale_x)))),
+                    max(0, min(orig_h - 1, int(round(sy0 * out_stride / scale_y)))),
+                    max(1, min(orig_w, int(round((sx1 + 1) * out_stride / scale_x)))),
+                    max(1, min(orig_h, int(round((sy1 + 1) * out_stride / scale_y)))),
+                )
+                for sx0, sy0, sx1, sy1 in v_seps_grid
+            )
 
     # Optional 12th channel (page_frame) suppresses desk / adjacent-page FPs outside the folio.
     # Guarded so a degenerate/empty map (<10% coverage) disables gating instead of wiping the page.
@@ -1339,6 +1361,9 @@ def vectorize_layout(
             }
         )
 
+    if page_gray is not None and v_gutters_orig:
+        pre_lines = split_pre_lines_at_virtual_gutters(pre_lines, v_gutters_orig, page_gray, orig_w)
+
     pre_lines = _deduplicate_overlapping_baselines(pre_lines)
 
     # Apply titlo-safe +1.5px roof cushion clamped below the baseline above.
@@ -1389,6 +1414,7 @@ def vectorize_layout(
             orig_w=orig_w,
             orig_h=orig_h,
         )
+        built_lines = filter_bleedthrough_ghost_lines(built_lines, page_gray)
 
     struct_regions: list[dict[str, Any]] = []
     for cls_name in ("drop-capital", "ornament", "separator"):
@@ -1410,6 +1436,23 @@ def vectorize_layout(
                 continue
             struct_regions.append({"region_type": cls_name, "polygon": poly})
 
+    existing_sep_polys = [
+        sr["polygon"] for sr in struct_regions if sr.get("region_type") == "separator"
+    ]
+    for sx0, sy0, sx1, sy1 in ink_vert_seps_orig:
+        if any(
+            min(sx1, max(p[0] for p in ep)) > max(sx0, min(p[0] for p in ep))
+            and min(sy1, max(p[1] for p in ep)) > max(sy0, min(p[1] for p in ep))
+            for ep in existing_sep_polys
+        ):
+            continue
+        struct_regions.append(
+            {
+                "region_type": "separator",
+                "polygon": [(sx0, sy0), (sx1, sy0), (sx1, sy1), (sx0, sy1)],
+            }
+        )
+
     is_spread, ordered_lines, regions = _assign_lines_reading_order(
         built_lines,
         page_w=orig_w,
@@ -1424,6 +1467,7 @@ def vectorize_layout(
         "lines": ordered_lines,
         "regions": regions,
         "structural_regions": struct_regions,
+        "vert_separators": ink_vert_seps_orig,
     }
 
 

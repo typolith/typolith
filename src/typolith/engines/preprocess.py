@@ -16,6 +16,10 @@ from typolith.engines.enhance_guard import (
 )
 from typolith.engines.geometry import compute_neighbor_aware_polygons
 from typolith.engines.geometry_wave2 import compute_neighbor_bounded_pad_x
+from typolith.engines.layout_column_cleanup import (
+    detect_ink_vertical_rules,
+    erase_vertical_separators,
+)
 from typolith.ir.models import TextLine
 
 RestoreMode = Literal["off", "auto", "restore", "neural"]
@@ -1056,12 +1060,21 @@ def build_neighbor_aware_crops(
     min_pad_top: int = 5,
     pad_bot_ratio: float = 0.04,
     min_pad_bot: int = 3,
+    separator_boxes: Sequence[tuple[int, int, int, int]] | None = None,
+    erase_separators: bool = True,
 ) -> dict[str, Image.Image]:
     """Crop lines using neighbor-bounded polygons while leaving the input lines untouched."""
     if not lines:
         return {}
 
-    poly_infos = compute_neighbor_aware_polygons(list(lines), rgb_image.size[1])
+    eff_seps: list[tuple[int, int, int, int]] = []
+    if separator_boxes is not None:
+        eff_seps = list(separator_boxes)
+    elif erase_separators:
+        eff_seps = detect_ink_vertical_rules(rgb_image, lines)
+    work_img = erase_vertical_separators(rgb_image, eff_seps) if (erase_separators and eff_seps) else rgb_image
+
+    poly_infos = compute_neighbor_aware_polygons(list(lines), work_img.size[1])
     result: dict[str, Image.Image] = {}
     for ln, pinfo in zip(lines, poly_infos):
         if only_line_ids is not None and ln.id not in only_line_ids:
@@ -1073,14 +1086,14 @@ def build_neighbor_aware_crops(
             }
         )
         eff_pad_x: int | tuple[int, int] = (
-            compute_neighbor_bounded_pad_x(tmp_ln, lines, rgb_image.size[0])
+            compute_neighbor_bounded_pad_x(tmp_ln, lines, work_img.size[0], separator_boxes=eff_seps)
             if pad_x is None
             else _normalize_pad_x(tmp_ln.polygon or tmp_ln.baseline, pad_x)
         )
         if dewarp:
-            cropped = dewarp_baseline_crop(rgb_image, tmp_ln, pad_x=eff_pad_x)[0]
+            cropped = dewarp_baseline_crop(work_img, tmp_ln, pad_x=eff_pad_x)[0]
         else:
-            cropped = crop_masked_line(rgb_image, tmp_ln, pad_x=eff_pad_x)
+            cropped = crop_masked_line(work_img, tmp_ln, pad_x=eff_pad_x)
         result[ln.id] = add_vertical_paper_padding(
             cropped,
             pad_top_ratio=pad_top_ratio,
