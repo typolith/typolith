@@ -2123,15 +2123,89 @@ class OnnxCtcOpticalEngine:
                         dual_win = 1
             return orig_idx, orig_line, tea_lg_2d, tx_span, dual_win
 
-        q_workers = (
-            1
-            if self.power_mode == "quiet"
-            else (min(2, self.line_workers) if self._coreml_enabled else self.line_workers)
+        can_batch_quality = (
+            self._book_adapter is None
+            and self._has_gpu_ep
+            and self.precision == "fp32"
+            and self._dynamic_batch
+            and not self._batch_rejected
+            and len(pending_items) > 1
         )
-        if q_workers > 1 and len(pending_items) > 1:
-            q_results = list(_get_optical_pool(min(q_workers, len(pending_items))).map(_infer_quality_one, pending_items))
+        if can_batch_quality:
+            q_batch = max(1, min(16, self._resolve_batch_size(True)))
+            prepped: list[tuple[int, TextLine, Image.Image, tuple[float, float], np.ndarray]] = []
+            for orig_idx, orig_line in pending_items:
+                base_crop = crops_by_id[orig_line.id]
+                tx_span = _compute_tensor_content_span(base_crop.size[0], base_crop.size[1], self.meta)
+                ten = self._prepare_tensor(
+                    base_crop,
+                    rubric_preprocess=effective_rubric_preprocess,
+                    normalize_dark=normalize_dark,
+                    restore_scan=restore_scan,
+                )
+                prepped.append((orig_idx, orig_line, base_crop, tx_span, ten))
+
+            raw_logits_list = self._run_logits_batch([item[4] for item in prepped], batch_size=q_batch)
+            logits_2d_list = [lg[0] if lg.ndim == 3 else lg for lg in raw_logits_list]
+            dual_wins = [0] * len(prepped)
+
+            if _resolve_dual_view_restore_enabled() and restore_scan == "off":
+                cand_indices: list[int] = []
+                aft_tensors: list[np.ndarray] = []
+                for pos, (_orig_idx, _orig_line, base_crop, _tx_span, _ten) in enumerate(prepped):
+                    if measure_crop_contrast(base_crop) < 90.0:
+                        flat_base, flat_ok = flatten_illumination_crop(base_crop, mode="restore")
+                        if flat_ok:
+                            aft_ten = self._prepare_tensor(
+                                flat_base,
+                                rubric_preprocess=effective_rubric_preprocess,
+                                normalize_dark=normalize_dark,
+                                restore_scan="off",
+                            )
+                            cand_indices.append(pos)
+                            aft_tensors.append(aft_ten)
+                if aft_tensors:
+                    aft_logits_list = self._run_logits_batch(aft_tensors, batch_size=q_batch)
+                    for pos, aft_raw in zip(cand_indices, aft_logits_list):
+                        tea_lg_2d = logits_2d_list[pos]
+                        aft_2d = aft_raw[0] if aft_raw.ndim == 3 else aft_raw
+                        raw_dec = decode_ctc_word_metrics(
+                            tea_lg_2d,
+                            self.meta.alphabet,
+                            blank_index=self.meta.blank_index,
+                            normalize_unicode=self.meta.normalize_unicode,
+                            temperature=float(self.meta.temperature),
+                            with_beam=False,
+                        )
+                        alt_dec = decode_ctc_word_metrics(
+                            aft_2d,
+                            self.meta.alphabet,
+                            blank_index=self.meta.blank_index,
+                            normalize_unicode=self.meta.normalize_unicode,
+                            temperature=float(self.meta.temperature),
+                            with_beam=False,
+                        )
+                        _, v_src = select_best_dual_view(raw_dec, alt_dec)
+                        if v_src == "restored":
+                            logits_2d_list[pos] = aft_2d
+                            dual_wins[pos] = 1
+
+            q_results = [
+                (orig_idx, orig_line, tea_lg_2d, tx_span, dual_win)
+                for (orig_idx, orig_line, _base_crop, tx_span, _ten), tea_lg_2d, dual_win in zip(
+                    prepped, logits_2d_list, dual_wins
+                )
+            ]
         else:
-            q_results = [_infer_quality_one(entry) for entry in pending_items]
+            q_workers = (
+                1
+                if self.power_mode == "quiet"
+                else (min(2, self.line_workers) if self._coreml_enabled else self.line_workers)
+            )
+            if q_workers > 1 and len(pending_items) > 1:
+                q_results = list(_get_optical_pool(min(q_workers, len(pending_items))).map(_infer_quality_one, pending_items))
+            else:
+                q_results = [_infer_quality_one(entry) for entry in pending_items]
 
         min_char_confs: dict[str, float] = {}
         max_blank_ambs: dict[str, float] = {}
@@ -3908,6 +3982,7 @@ class OnnxCtcOpticalEngine:
             return [self._run_logits(t) for t in tensors]
 
         w_axis = 3 if self.meta.input_layout == "NCHW" else 2
+        use_edge_bg = getattr(self.meta, "pad_mode", "constant") == "edge_bg"
         pad_val = _compute_line_pad_value(self.meta)
         mult = max(1, int(self.meta.width_multiple))
         order = sorted(range(len(tensors)), key=lambda i: -int(tensors[i].shape[w_axis]))
@@ -3921,7 +3996,7 @@ class OnnxCtcOpticalEngine:
                 continue
             orig_ws = [int(t.shape[w_axis]) for t in chunk]
             raw_batch_w = max(orig_ws)
-            if raw_batch_w <= 4096 and is_low_ram_host():
+            if raw_batch_w <= 4096 and is_low_ram_host() and not use_edge_bg and not self._has_gpu_ep:
                 batch_w = bucket_line_width(
                     raw_batch_w,
                     width_multiple=mult,
@@ -3933,12 +4008,19 @@ class OnnxCtcOpticalEngine:
                     batch_w += mult - batch_w % mult
             sample_shape = list(chunk[0].shape[1:])
             sample_shape[w_axis - 1] = batch_w
-            batch_arr = np.full((len(chunk), *sample_shape), pad_val, dtype=np.float32)
+            if use_edge_bg:
+                batch_arr = np.empty((len(chunk), *sample_shape), dtype=np.float32)
+            else:
+                batch_arr = np.full((len(chunk), *sample_shape), pad_val, dtype=np.float32)
             for k, (ten, ow) in enumerate(zip(chunk, orig_ws)):
                 if self.meta.input_layout == "NCHW":
                     batch_arr[k, :, :, :ow] = ten[0]
+                    if use_edge_bg and ow < batch_w:
+                        batch_arr[k, :, :, ow:] = ten[0, :, :, -1:]
                 else:
                     batch_arr[k, :, :ow, :] = ten[0]
+                    if use_edge_bg and ow < batch_w:
+                        batch_arr[k, :, ow:, :] = ten[0, :, -1:, :]
             try:
                 if batch_w >= 2048:
                     try:

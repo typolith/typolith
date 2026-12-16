@@ -506,3 +506,142 @@ def test_cu_synodal_v3_meta_enables_auto_int8_cpu() -> None:
     meta_path = Path(__file__).resolve().parents[1] / "models" / "cu_synodal_v3.typolith-model.json"
     meta = OnnxModelMeta.model_validate_json(meta_path.read_text(encoding="utf-8"))
     assert meta.auto_int8_cpu is True
+
+
+def test_microbatch_edge_bg_vs_constant_padding(tmp_path: Path) -> None:
+    eng_edge = OnnxCtcOpticalEngine(
+        _build_dynamic_model(tmp_path / "edge.onnx", meta_extra={"pad_mode": "edge_bg"})
+    )
+    eng_const = OnnxCtcOpticalEngine(
+        _build_dynamic_model(tmp_path / "const.onnx", meta_extra={"pad_mode": "constant"})
+    )
+
+    short = np.zeros((1, 1, 48, 40), dtype=np.float32)
+    short[0, :, :, -1] = 0.25
+    long = np.full((1, 1, 48, 80), 0.7, dtype=np.float32)
+
+    captured: list[np.ndarray] = []
+
+    def _capture(eng: OnnxCtcOpticalEngine) -> None:
+        real_run = eng.session.run
+
+        def _spy(names: Any, feed: dict[str, np.ndarray], **_kw: Any) -> Any:
+            captured.append(next(iter(feed.values())).copy())
+            return real_run(names, feed)
+
+        eng.session = type(
+            "_SpySess",
+            (),
+            {
+                "get_inputs": eng.session.get_inputs,
+                "get_outputs": eng.session.get_outputs,
+                "run": staticmethod(_spy),
+            },
+        )()
+
+    _capture(eng_edge)
+    eng_edge._run_logits_batch([long, short], 4)
+    assert len(captured) == 1
+    assert np.allclose(captured[0][1, :, :, 40:], 0.25)
+
+    captured.clear()
+    _capture(eng_const)
+    eng_const._run_logits_batch([long, short], 4)
+    assert len(captured) == 1
+    expected_pad = (1.0 - float(eng_const.meta.mean)) / float(eng_const.meta.std)
+    assert np.allclose(captured[0][1, :, :, 40:], expected_pad)
+
+
+def test_recognize_lines_quality_batched_gpu_fp32_and_fallbacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PIL import Image
+
+    from typolith.ir.models import TextLine
+
+    eng = OnnxCtcOpticalEngine(
+        _build_dynamic_model(tmp_path / "q.onnx", meta_extra={"pad_mode": "edge_bg"})
+    )
+    img_path = tmp_path / "page.png"
+    arr = np.full((180, 400, 3), 240, dtype=np.uint8)
+    arr[22:32, 30:180] = 200  # low contrast line 1 (<90)
+    arr[85:95, 30:180] = 20   # normal high-contrast line 2
+    Image.fromarray(arr).save(img_path)
+
+    lines = [
+        TextLine(
+            id="l1",
+            reading_order=0,
+            baseline=[(20, 45), (220, 45)],
+            polygon=[(20, 10), (220, 10), (220, 50), (20, 50)],
+            text="",
+        ),
+        TextLine(
+            id="l2",
+            reading_order=1,
+            baseline=[(20, 110), (220, 110)],
+            polygon=[(20, 75), (220, 75), (220, 115), (20, 115)],
+            text="",
+        ),
+    ]
+
+    monkeypatch.setattr(optical, "_resolve_dual_view_restore_enabled", lambda: True)
+    monkeypatch.setattr(optical, "flatten_illumination_crop", lambda crop, mode="restore": (crop, True))
+    monkeypatch.setattr(
+        optical,
+        "measure_crop_contrast",
+        lambda c: 40.0 if float(np.min(np.asarray(c))) > 100.0 else 180.0,
+    )
+
+    batch_calls: list[int] = []
+    single_calls = 0
+
+    orig_batch = eng._run_logits_batch
+    orig_single = eng._run_teacher_with_enc
+
+    def _spy_batch(tensors: list[np.ndarray], batch_size: int) -> list[np.ndarray]:
+        batch_calls.append(len(tensors))
+        return orig_batch(tensors, batch_size)
+
+    def _spy_single(ten: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+        nonlocal single_calls
+        single_calls += 1
+        return orig_single(ten)
+
+    monkeypatch.setattr(eng, "_run_logits_batch", _spy_batch)
+    monkeypatch.setattr(eng, "_run_teacher_with_enc", _spy_single)
+
+    # 1) GPU + fp32 + dynamic_batch + no book adapter -> batched main pass + batched dual_view
+    eng._has_gpu_ep = True
+    eng.precision = "fp32"
+    eng._book_adapter = None
+    out = eng.recognize_lines(img_path, lines, detect_rubric=False, recognition_mode="quality")
+    assert len(out) == 2
+    assert single_calls == 0
+    assert batch_calls == [2, 1]
+
+    # 2) int8 fallback -> uses single-line path
+    batch_calls.clear()
+    single_calls = 0
+    eng.precision = "int8"
+    eng.recognize_lines(img_path, lines, detect_rubric=False, recognition_mode="quality")
+    assert batch_calls == []
+    assert single_calls >= 2
+
+    # 3) active book_adapter fallback -> uses single-line path
+    from types import SimpleNamespace
+
+    batch_calls.clear()
+    single_calls = 0
+    eng.precision = "fp32"
+    eng._book_adapter = SimpleNamespace(
+        is_ready=False,
+        blend_alpha=0.0,
+        _dirty=False,
+        _total_frames=0,
+        min_total_frames=999,
+        adapt_logits=lambda _e, lg: lg,
+    )  # type: ignore[assignment]
+    eng.recognize_lines(img_path, lines, detect_rubric=False, recognition_mode="quality")
+    assert batch_calls == []
+    assert single_calls >= 2
