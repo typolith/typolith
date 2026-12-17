@@ -29,11 +29,17 @@ from typolith.engines.lex_checker import DocumentLexiconPrior
 
 PUNCT_STRIP = ".,;:!?()[]«»\"'’—–-·•"
 _LATIN_HOMOGLYPHS_SINGLE = frozenset("ABCEHIKMOPTXaceiopx")
+_CIT_MARKERS = {
+    "л", "т", "в", "ч", "кн", "стр", "вып", "ст", "г", "восток", "слов",
+    "новг", "псков", "дѣян", "пс", "быт", "исх", "мф", "мк", "лк", "ин",
+    "рим", "гл", "стх",
+}
 
 _NEG_INF = -1e30
 _PUNCT_CORE_RE = re.compile(r"[\s.,;:!?()\[\]«»\"'’—–\-·•]+")
 _PUNCT_SEQ_RE = re.compile(r"[\(\)\[\]«»:]")
 _PUNCT_SEQ2_RE = re.compile(r"[\(\)\[\]«»:\.]")
+_ROMAN_NUMERAL_RE = re.compile(r"^[IVXLCDM]+$")
 
 DEFAULT_M7_MIN_LINES = 80
 DEFAULT_M7_MIN_CONF_LINES = 50
@@ -67,6 +73,10 @@ def _is_latin_code(code: int) -> bool:
         or (0x00C0 <= code <= 0x024F)
         or (0x1E00 <= code <= 0x1EFF)
     )
+
+
+def _is_greek_code(code: int) -> bool:
+    return (0x0370 <= code <= 0x03FF) or (0x1F00 <= code <= 0x1FFF)
 
 
 def lev_dist(a: str, b: str, max_dist: int | None = None) -> int:
@@ -124,19 +134,39 @@ def _script_counts(text: str) -> tuple[int, int]:
     return cyr, lat
 
 
+def _script_counts_3(text: str) -> tuple[int, int, int]:
+    cyr = 0
+    lat = 0
+    grc = 0
+    for ch in text:
+        if unicodedata.combining(ch):
+            continue
+        code = ord(ch)
+        if _is_cyrillic_code(code):
+            cyr += 1
+        elif _is_latin_code(code):
+            lat += 1
+        elif _is_greek_code(code):
+            grc += 1
+    return cyr, lat, grc
+
+
 def detect_book_cyrillic_dominant(lines_meta: Sequence[Mapping[str, Any]]) -> bool:
     """Detect automatically from Pass-1 lines whether the book is Cyrillic-dominant."""
     all_cyr = 0
     all_lat = 0
+    all_grc = 0
     conf_cyr = 0
     conf_lat = 0
+    conf_grc = 0
     for row in lines_meta:
         text = str(row.get("tea_pred") or row.get("cascade_pred") or row.get("text") or "")
         if not text:
             continue
-        cyr, lat = _script_counts(text)
+        cyr, lat, grc = _script_counts_3(text)
         all_cyr += cyr
         all_lat += lat
+        all_grc += grc
         raw_conf = row.get("tea_mean_conf")
         if raw_conf is None:
             raw_conf = row.get("conf")
@@ -145,24 +175,55 @@ def detect_book_cyrillic_dominant(lines_meta: Sequence[Mapping[str, Any]]) -> bo
                 if float(raw_conf) >= 0.88:
                     conf_cyr += cyr
                     conf_lat += lat
+                    conf_grc += grc
             except (TypeError, ValueError):
                 pass
-    tot_c, tot_l = (conf_cyr, conf_lat) if (conf_cyr + conf_lat) >= 20 else (all_cyr, all_lat)
-    total = tot_c + tot_l
+    tot_c, tot_l, tot_g = (
+        (conf_cyr, conf_lat, conf_grc)
+        if (conf_cyr + conf_lat + conf_grc) >= 20
+        else (all_cyr, all_lat, all_grc)
+    )
+    total = tot_c + tot_l + tot_g
     if total < 10:
         return False
     return (tot_c / float(total)) >= 0.70
 
 
+def _is_roman_citation_numeral(
+    clean: str,
+    cleaned_tokens: Sequence[str],
+    idx: int,
+) -> bool:
+    """True when a 1-letter uppercase Roman numeral sits beside a citation marker or number."""
+    if not (clean.isupper() and _ROMAN_NUMERAL_RE.match(clean)):
+        return False
+    for ni in (idx - 1, idx + 1):
+        if ni < 0 or ni >= len(cleaned_tokens):
+            continue
+        nbr = cleaned_tokens[ni]
+        if not nbr:
+            continue
+        low = nbr.lower()
+        if any("0" <= ch <= "9" for ch in low):
+            return True
+        if low in _CIT_MARKERS:
+            return True
+        if len(nbr) >= 2 and _ROMAN_NUMERAL_RE.match(nbr):
+            return True
+    return False
+
+
 def script_homoglyph_penalty(text: str, book_cyrillic_dominant: bool) -> float:
-    """Count mixed Cyrillic+Latin tokens or 1-char Latin homoglyphs inside Cyrillic lines."""
+    """Count mixed Cyrillic+Latin/Greek tokens or 1-char Latin homoglyphs inside Cyrillic lines."""
     if not book_cyrillic_dominant or not text:
         return 0.0
-    line_cyr, line_lat = _script_counts(text)
-    if line_cyr < line_lat or line_cyr < 1:
+    line_cyr, line_lat, line_grc = _script_counts_3(text)
+    if line_cyr < (line_lat + line_grc) or line_cyr < 1:
         return 0.0
+    tokens = text.split()
+    cleaned = [t.strip(PUNCT_STRIP) for t in tokens]
     offending = 0
-    for raw_tok in text.split():
+    for idx, raw_tok in enumerate(tokens):
         clean = raw_tok.strip(PUNCT_STRIP)
         if not clean:
             continue
@@ -171,9 +232,12 @@ def script_homoglyph_penalty(text: str, book_cyrillic_dominant: bool) -> float:
             continue
         has_cyr = any(_is_cyrillic_code(ord(ch)) for ch in letters)
         has_lat = any(_is_latin_code(ord(ch)) for ch in letters)
-        if has_cyr and has_lat:
+        has_grc = any(_is_greek_code(ord(ch)) for ch in letters)
+        if (int(has_cyr) + int(has_lat) + int(has_grc)) >= 2:
             offending += 1
         elif len(letters) == 1 and letters[0] in _LATIN_HOMOGLYPHS_SINGLE:
+            if _is_roman_citation_numeral(clean, cleaned, idx):
+                continue
             offending += 1
     return float(offending)
 
@@ -349,9 +413,11 @@ class BookWordClusters:
         self,
         counts: Counter[str],
         doc_prior: DocumentLexiconPrior,
+        disable_neighbors: bool = False,
     ) -> None:
         self.counts = Counter(counts)
         self.doc_prior = doc_prior
+        self.disable_neighbors = bool(disable_neighbors)
         self._skel_index: dict[str, list[str]] = defaultdict(list)
         self._by_len: dict[int, list[str]] = defaultdict(list)
         for w, cnt in self.counts.most_common():
@@ -367,9 +433,14 @@ class BookWordClusters:
 
     def neighbors(self, query_word: str, *, max_ed: int = 2, limit: int = 4) -> list[tuple[str, int, bool]]:
         """Return ``(cand_word, count, same_skeleton)`` sorted by quality."""
+        if self.disable_neighbors:
+            return []
         q_clean = (query_word or "").strip(PUNCT_STRIP)
         if len(q_clean) < 2:
             return []
+        if any(_is_latin_code(ord(ch)) or _is_greek_code(ord(ch)) for ch in q_clean):
+            return []
+        q_is_upper = q_clean.isupper()
         q_skel = base_skeleton(q_clean)
         q_cf = q_clean.casefold()
         seen: set[str] = {query_word, q_clean}
@@ -378,6 +449,8 @@ class BookWordClusters:
         if q_skel in self._skel_index:
             for cand in self._skel_index[q_skel]:
                 if cand in seen:
+                    continue
+                if q_is_upper and not cand.isupper():
                     continue
                 if unicodedata.normalize("NFC", cand) == unicodedata.normalize("NFC", q_clean):
                     continue
@@ -389,6 +462,8 @@ class BookWordClusters:
         for tgt_l in range(max(2, ql - 1), ql + 2):
             for cand in self._by_len.get(tgt_l, ())[:600]:
                 if cand in seen:
+                    continue
+                if q_is_upper and not cand.isupper():
                     continue
                 if (
                     ql >= 4
@@ -428,6 +503,7 @@ def build_book_lexicon_and_clusters(
     override_texts: Mapping[str, str] | None = None,
     *,
     normalize_unicode: str = "NFC",
+    disable_neighbors: bool = False,
 ) -> tuple[BookWordClusters, CharNgramLM | None]:
     """Build BookWordClusters and BookCharLM purely from confident Pass-1 lines."""
     doc_prior = DocumentLexiconPrior(
@@ -489,7 +565,7 @@ def build_book_lexicon_and_clusters(
             if len(txt.strip()) >= 6:
                 lm_texts.append(txt)
 
-    clusters = BookWordClusters(raw_counts, doc_prior)
+    clusters = BookWordClusters(raw_counts, doc_prior, disable_neighbors=disable_neighbors)
     book_lm: CharNgramLM | None = None
     if len(lm_texts) >= 12:
         min_c = 1 if len(lm_texts) < 60 else 2
@@ -521,6 +597,8 @@ def build_book_m7_context(
     normalize_unicode: str = "NFC",
     min_lines: int = 0,
     min_conf_lines: int = 0,
+    script_profile: str | None = None,
+    disable_lexicon_neighbors: bool | None = None,
 ) -> BookM7Context:
     """Build all M7 book calibration resources from Pass-1 line metadata."""
     rows = list(lines_meta)
@@ -529,14 +607,21 @@ def build_book_m7_context(
     n_conf = int(rel_info.get("n_conf_lines", 0) or 0)
     eff_min_lines = max(0, int(min_lines))
     eff_min_conf = max(0, int(min_conf_lines))
+    eff_disable = bool(disable_lexicon_neighbors) or (
+        (script_profile or "").strip().lower()
+        in ("acad_dict", "acad-dict", "academic_dict", "academic-dict")
+    )
     rel_info["total_lines"] = total_lines
     rel_info["min_lines"] = eff_min_lines
     rel_info["min_conf_lines"] = eff_min_conf
+    rel_info["m7_disable_lexicon_neighbors"] = eff_disable
 
     if eff_min_lines > 0 and total_lines < eff_min_lines:
         rel_info["book_lm_weight"] = 0.0
         rel_info["m7_active"] = False
-        empty_clusters = BookWordClusters(Counter(), DocumentLexiconPrior())
+        empty_clusters = BookWordClusters(
+            Counter(), DocumentLexiconPrior(), disable_neighbors=eff_disable
+        )
         return BookM7Context(
             clusters=empty_clusters,
             book_lm=None,
@@ -548,7 +633,9 @@ def build_book_m7_context(
     if eff_min_conf > 0 and n_conf < eff_min_conf:
         rel_info["book_lm_weight"] = 0.0
         rel_info["m7_active"] = False
-        empty_clusters = BookWordClusters(Counter(), DocumentLexiconPrior())
+        empty_clusters = BookWordClusters(
+            Counter(), DocumentLexiconPrior(), disable_neighbors=eff_disable
+        )
         return BookM7Context(
             clusters=empty_clusters,
             book_lm=None,
@@ -559,7 +646,9 @@ def build_book_m7_context(
         )
 
     clusters, book_lm = build_book_lexicon_and_clusters(
-        rows, normalize_unicode=normalize_unicode
+        rows,
+        normalize_unicode=normalize_unicode,
+        disable_neighbors=eff_disable,
     )
     rel_info["m7_active"] = True
     return BookM7Context(
@@ -581,6 +670,8 @@ def build_book_m7_context_from_pages(
     override_book_weight: float | None = None,
     min_lines: int | None = None,
     min_conf_lines: int | None = None,
+    script_profile: str | None = None,
+    disable_lexicon_neighbors: bool | None = None,
 ) -> BookM7Context:
     """Build ``BookM7Context`` directly from project ``Page`` objects and optional Pass-1 records."""
     lines_meta: list[dict[str, Any]] = []
@@ -615,6 +706,8 @@ def build_book_m7_context_from_pages(
         normalize_unicode=normalize_unicode,
         min_lines=eff_min_lines,
         min_conf_lines=eff_min_conf,
+        script_profile=script_profile,
+        disable_lexicon_neighbors=disable_lexicon_neighbors,
     )
     if override_book_lm is not None:
         ctx.book_lm = override_book_lm

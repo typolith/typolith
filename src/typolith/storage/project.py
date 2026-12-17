@@ -3257,6 +3257,13 @@ class TypolithProject:
                 normalize_unicode=norm_u,
                 override_book_lm=ov_lm,
                 override_book_weight=ov_w,
+                script_profile=(
+                    getattr(eng_meta, "script_profile", None)
+                    or getattr(self.manifest, "script_profile", None)
+                ),
+                disable_lexicon_neighbors=bool(
+                    getattr(eng_meta, "m7_disable_lexicon_neighbors", False)
+                ),
             )
             if not bool(getattr(book_m7_context, "active", True)):
                 book_m7_context = None

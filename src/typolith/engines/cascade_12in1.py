@@ -33,6 +33,8 @@ from typolith.engines.decoder import (
     _ctc_prefix_beam_from_probs,
     _to_probs_and_log_probs,
     _to_probs_only,
+    alphabet_script_count,
+    apply_word_script_logit_mask,
     compute_structural_penalty,
 )
 
@@ -351,6 +353,7 @@ def decode_ctc_word_metrics(
     with_beam: bool = False,
     beam_width: int = 8,
     top_k_per_step: int = 8,
+    word_script_mask_threshold: float | None = None,
 ) -> dict[str, Any]:
     """Decode CTC logits returning per-character confidences, margins, frame bounds, and blank ambiguity."""
     arr = np.asarray(logits, dtype=np.float32)
@@ -368,6 +371,19 @@ def decode_ctc_word_metrics(
             "max_blank_ambiguity": 0.0,
             "candidates": [],
         }
+
+    eff_mask_thresh = (
+        (0.68 if alphabet_script_count(alphabet, blank_index=blank_index) >= 3 else 0.0)
+        if word_script_mask_threshold is None
+        else float(word_script_mask_threshold)
+    )
+    if eff_mask_thresh > 0.0:
+        arr = apply_word_script_logit_mask(
+            arr,
+            alphabet,
+            blank_index=blank_index,
+            threshold=eff_mask_thresh,
+        )
 
     if with_beam:
         probs, log_probs = _to_probs_and_log_probs(arr, temperature=temperature)

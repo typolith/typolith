@@ -20,7 +20,7 @@ import unicodedata
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Literal, Sequence
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -1616,10 +1616,17 @@ class OnnxCtcOpticalEngine:
         if self.meta.crop_mode == "standard":
             return False
         profile = (self.meta.script_profile or "").strip().lower()
-        if profile == "cu_early_print":
+        if profile in ("cu_early_print", "acad_dict", "acad-dict"):
             return True
         model_id = (self.meta.model_id or "").lower()
-        return any(tok in model_id for tok in ("early_cyrillic", "early-cyrillic", "cu_early_print"))
+        return any(
+            tok in model_id
+            for tok in (
+                "early_cyrillic",
+                "early-cyrillic",
+                "cu_early_print",
+            )
+        )
 
     def _has_active_book_adapter(self) -> bool:
         """Return True when a calibrated non-noop book adapter is ready on Teacher enc_feat."""
@@ -4750,6 +4757,7 @@ class OnnxCtcOpticalEngine:
         review_strictness: str | float | None = None,
         book_m7_context: Any | None = None,
         recognition_mode: RecognitionMode = "auto",
+        separator_boxes: Sequence[tuple[int, int, int, int]] | None = None,
     ) -> list[TextLine]:
         self.last_pass1_line_records = {}
         rgb_img, rgb_np = _load_page_rgb(image_path, page_image)
@@ -4781,7 +4789,12 @@ class OnnxCtcOpticalEngine:
             missing_ids = {it[1].id for it in pending_items if it[1].id not in crops_by_id}
             if missing_ids:
                 crops_by_id.update(
-                    build_neighbor_aware_crops(rgb_img, lines, only_line_ids=missing_ids)
+                    build_neighbor_aware_crops(
+                        rgb_img,
+                        lines,
+                        only_line_ids=missing_ids,
+                        separator_boxes=separator_boxes,
+                    )
                 )
         if eff_recognition_mode == "quality" and not fast_draft and pending_items and not self._has_active_book_adapter():
             missing_crop_lines = [it[1] for it in pending_items if it[1].id not in crops_by_id]
