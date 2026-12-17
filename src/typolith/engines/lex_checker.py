@@ -21,6 +21,50 @@ _LEXICON_CACHE: "OrderedDict[tuple[str, int, int], CompactLexicon]" = OrderedDic
 _LEXICON_CACHE_LOCK = threading.Lock()
 
 
+class _WordSpan:
+    """Lightweight match-like wrapper for a Unicode-aware word span."""
+
+    __slots__ = ("_text", "_start", "_end")
+
+    def __init__(self, text: str, start: int, end: int) -> None:
+        self._text = text
+        self._start = start
+        self._end = end
+
+    def group(self, index: int = 0) -> str:
+        if index != 0:
+            raise IndexError("only group 0 is supported")
+        return self._text[self._start : self._end]
+
+    def start(self) -> int:
+        return self._start
+
+    def end(self) -> int:
+        return self._end
+
+
+def _iter_word_spans(text: str) -> list[_WordSpan]:
+    """Scan ``text`` into word spans, keeping combining marks attached to their base."""
+    spans: list[_WordSpan] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch.isalpha() and unicodedata.category(ch) not in ("Mn", "Me"):
+            start = i
+            i += 1
+            while i < n:
+                ch2 = text[i]
+                if ch2.isalpha() or unicodedata.category(ch2) in ("Mn", "Me"):
+                    i += 1
+                else:
+                    break
+            spans.append(_WordSpan(text, start, i))
+        else:
+            i += 1
+    return spans
+
+
 def _levenshtein(a: str, b: str, max_dist: int | None = None) -> int:
     """Compute Levenshtein edit distance with an optional early cutoff."""
     if a == b:
@@ -92,9 +136,10 @@ class CompactLexicon:
         ctr: Counter[str] = Counter()
         for line in texts:
             norm = unicodedata.normalize("NFC", str(line))
-            for m in _WORD_SPAN_RE.finditer(norm):
-                w = m.group(0).casefold()
-                if len(w) >= min_word_len:
+            for m in _iter_word_spans(norm):
+                w = unicodedata.normalize("NFC", m.group(0)).strip().casefold()
+                base_len = sum(1 for c in w if unicodedata.category(c) not in ("Mn", "Me"))
+                if base_len >= min_word_len:
                     ctr[w] += 1
         return cls(dict(ctr))
 
@@ -196,7 +241,7 @@ class DocumentLexiconPrior:
         norm = unicodedata.normalize("NFC", text)
         weight = 2 if verified else 1
         words: list[str] = []
-        for m in _WORD_SPAN_RE.finditer(norm):
+        for m in _iter_word_spans(norm):
             w = m.group(0)
             if len(w) < self.min_word_len:
                 continue
@@ -286,7 +331,7 @@ class VisualLexicalChecker:
             if all(float(c) >= self.uncertain_char_conf for c in char_confs):  # type: ignore[arg-type]
                 return norm_base, []
 
-        word_matches = list(_WORD_SPAN_RE.finditer(norm_base))
+        word_matches = _iter_word_spans(norm_base)
         if not word_matches:
             return norm_base, []
         base_words = [m.group(0) for m in word_matches]
@@ -312,7 +357,7 @@ class VisualLexicalChecker:
             vis_delta = float(cand_lp) - float(best_base_lp)
             if vis_delta < -self.max_visual_drop:
                 continue
-            cand_words = [m.group(0) for m in _WORD_SPAN_RE.finditer(norm_cand)]
+            cand_words = [m.group(0) for m in _iter_word_spans(norm_cand)]
             if not cand_words:
                 continue
             if len(base_words) == 1 and len(cand_words) == 1:

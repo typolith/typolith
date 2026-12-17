@@ -445,6 +445,82 @@ BUILTIN_DOMAIN_PROFILES: dict[str, dict[str, Any]] = {
         ],
         "custom_rules": [],
     },
+    "acad_dict": {
+        "id": "acad_dict",
+        "name": "Академические словари XIX в. (ЦС / др.-рус. / греч. / лат.)",
+        "strip_final_hard_sign": False,
+        "char_map": {
+            **_SHARED_CYRILLIC_MAP,
+            **_GREEK_MAP,
+        },
+        "digraph_map": {"оу": "у"},
+        "abbreviations": {
+            "ср": "сравни",
+            "см": "смотри",
+            "лат": "латинский",
+            "греч": "греческий",
+            "церк": "церковный",
+            "ст-сл": "старославянский",
+            "мн": "множественное",
+            "ед": "единственное",
+            "род": "родительный",
+            "дат": "дательный",
+            "вин": "винительный",
+            "твор": "творительный",
+            "предл": "предложный",
+            "г": "год",
+            "л": "лист",
+            "т": "том",
+            "в": "век",
+            "op": "opere",
+            "cf": "confer",
+            "cod": "codex",
+        },
+        "palette": [
+            {
+                "group": "Старославянские и церковнославянские литеры",
+                "chars": [
+                    {"char": "ѣ", "label": "ѣ (ять)"},
+                    {"char": "і", "label": "і (и десятиричное)"},
+                    {"char": "ѵ", "label": "ѵ (ижица)"},
+                    {"char": "ѡ", "label": "ѡ (омега)"},
+                    {"char": "ѿ", "label": "ѿ (от)"},
+                    {"char": "ѧ", "label": "ѧ (юс малый)"},
+                    {"char": "ѫ", "label": "ѫ (юс большой)"},
+                    {"char": "ѯ", "label": "ѯ (кси)"},
+                    {"char": "ѱ", "label": "ѱ (пси)"},
+                    {"char": "ѳ", "label": "ѳ (фита)"},
+                    {"char": "ꙗ", "label": "ꙗ (я йотированное)"},
+                    {"char": "ꙋ", "label": "ꙋ (ук)"},
+                    {"char": "ѥ", "label": "ѥ (е йотированное)"},
+                    {"char": "\u0483", "label": "◌҃ (титло)"},
+                ],
+            },
+            {
+                "group": "Политоническая греческая диакритика",
+                "chars": [
+                    {"char": "\u0313", "label": "◌̓ (тонкое придыхание)"},
+                    {"char": "\u0314", "label": "◌̔ (густое придыхание)"},
+                    {"char": "\u0301", "label": "◌́ (оксия)"},
+                    {"char": "\u0300", "label": "◌̀ (вария)"},
+                    {"char": "\u0342", "label": "◌͂ (периспомена)"},
+                    {"char": "\u0345", "label": "◌ͅ (подписная йота)"},
+                    {"char": "ς", "label": "ς (конечная сигма)"},
+                ],
+            },
+            {
+                "group": "Словарные и латинские знаки",
+                "chars": [
+                    {"char": "—", "label": "— (длинное тире)"},
+                    {"char": "–", "label": "– (среднее тире)"},
+                    {"char": "◊", "label": "◊ (словарный ромб)"},
+                    {"char": "ʹ", "label": "ʹ (мягкий знак-штрих)"},
+                    {"char": "͵", "label": "͵ (числовой знак тысяч)"},
+                ],
+            },
+        ],
+        "custom_rules": [],
+    },
 }
 
 _PROFILE_ALIASES: dict[str, str] = {
@@ -482,6 +558,11 @@ _PROFILE_ALIASES: dict[str, str] = {
     "en-liturgical": "en_liturgical",
     "en_liturgical": "en_liturgical",
     "english-liturgical": "en_liturgical",
+    "acad_dict": "acad_dict",
+    "acad-dict": "acad_dict",
+    "academic_dict": "acad_dict",
+    "academic-dict": "acad_dict",
+    "acad_dict_v1": "acad_dict",
 }
 
 _PREREFORM_I_EXCEPTIONS_RE = re.compile(
@@ -547,6 +628,8 @@ def resolve_domain_profile_key(script_profile: str | None) -> str:
         return "el_polytonic"
     if "english" in raw or "liturgical" in raw or raw.startswith("en-") or raw.startswith("en_"):
         return "en_liturgical"
+    if any(tok in raw for tok in ("acad_dict", "acad-dict", "academic_dict", "academic-dict")):
+        return "acad_dict"
     return "cu_synodal"
 
 
@@ -716,8 +799,24 @@ def lint_text_for_profile(
     for tok, start, end in tokenize_words(text):
         has_cyr = any("CYRILLIC" in unicodedata.name(c, "") for c in tok if c.isalpha())
         has_lat = any("LATIN" in unicodedata.name(c, "") for c in tok if c.isalpha())
+        has_grc = any("GREEK" in unicodedata.name(c, "") for c in tok if c.isalpha())
 
-        if has_cyr and has_lat and _LATIN_LOOKALIKE_RE.search(tok) and not _is_roman_numeral_inflection(tok):
+        if pid == "acad_dict":
+            mixed = (
+                (int(has_cyr) + int(has_lat) + int(has_grc)) >= 2
+                and not _is_roman_numeral_inflection(tok)
+            )
+            mixed_msg = "Смешаны буквы разных алфавитов в одном слове"
+        else:
+            mixed = (
+                has_cyr
+                and has_lat
+                and _LATIN_LOOKALIKE_RE.search(tok) is not None
+                and not _is_roman_numeral_inflection(tok)
+            )
+            mixed_msg = "Смешаны латинские и кириллические буквы в одном слове"
+
+        if mixed:
             issues.append(
                 {
                     "offset": start,
@@ -725,7 +824,7 @@ def lint_text_for_profile(
                     "word": tok,
                     "rule": "mixed_script_lookalike",
                     "severity": "error",
-                    "message": "Смешаны латинские и кириллические буквы в одном слове",
+                    "message": mixed_msg,
                     "suggestion": None,
                 }
             )
@@ -741,7 +840,7 @@ def lint_text_for_profile(
                     broken_dia = True
                     break
                 comb_run += 1
-                if comb_run >= 3:
+                if comb_run >= (4 if pid == "acad_dict" else 3):
                     broken_dia = True
                     break
             elif _is_word_base(ch):

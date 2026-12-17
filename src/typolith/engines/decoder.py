@@ -15,7 +15,7 @@ import threading
 import unicodedata
 from collections import Counter, OrderedDict, defaultdict
 from pathlib import Path
-from typing import Iterable, Literal, NamedTuple
+from typing import Iterable, Literal, NamedTuple, Sequence
 
 import numpy as np
 
@@ -346,6 +346,25 @@ _WORD_RE = re.compile(r"[^\W\d_]+", flags=re.UNICODE)
 _NEG_INF = -1e30
 
 
+def _iter_words(text: str) -> list[str]:
+    words: list[str] = []
+    cur: list[str] = []
+    for ch in text:
+        cat = unicodedata.category(ch)
+        if cat in ("Mn", "Me"):
+            if cur:
+                cur.append(ch)
+            continue
+        if cat.startswith("L"):
+            cur.append(ch)
+        elif cur:
+            words.append("".join(cur))
+            cur = []
+    if cur:
+        words.append("".join(cur))
+    return words
+
+
 def _logaddexp(a: float, b: float) -> float:
     if a <= _NEG_INF * 0.5:
         return b
@@ -376,6 +395,11 @@ def _is_latin_char(ch: str) -> bool:
     )
 
 
+def _is_greek_char(ch: str) -> bool:
+    code = ord(ch)
+    return (0x0370 <= code <= 0x03FF) or (0x1F00 <= code <= 0x1FFF)
+
+
 def compute_structural_penalty(
     text: str,
     *,
@@ -387,19 +411,22 @@ def compute_structural_penalty(
         return 0.0
 
     penalty = 0.0
-    for match in _WORD_RE.finditer(text):
-        word = match.group(0)
+    for word in _iter_words(text):
         cyr = 0
         lat = 0
+        grc = 0
         for ch in word:
-            if unicodedata.category(ch) == "Mn":
+            if unicodedata.category(ch) in ("Mn", "Me"):
                 continue
             if _is_cyrillic_char(ch):
                 cyr += 1
             elif _is_latin_char(ch):
                 lat += 1
-        if cyr > 0 and lat > 0:
-            penalty += mixed_script_weight * float(min(cyr, lat))
+            elif _is_greek_char(ch):
+                grc += 1
+        n_scripts = int(cyr > 0) + int(lat > 0) + int(grc > 0)
+        if n_scripts >= 2:
+            penalty += mixed_script_weight * float((cyr + lat + grc) - max(cyr, lat, grc))
 
     nfd = unicodedata.normalize("NFD", text)
     seen_marks: list[str] = []
@@ -456,6 +483,159 @@ def compute_structural_penalty(
             penalty += bad_diacritic_weight * float(excess)
 
     return float(penalty)
+
+
+def alphabet_script_count(alphabet: Sequence[str], *, blank_index: int = 0) -> int:
+    """Return how many of Cyrillic/Latin/Greek have at least 3 distinct base letters in ``alphabet``."""
+    cyr: set[str] = set()
+    lat: set[str] = set()
+    grc: set[str] = set()
+    for idx, tok in enumerate(alphabet):
+        if idx == blank_index:
+            continue
+        norm = unicodedata.normalize("NFC", str(tok))
+        for ch in norm:
+            cat = unicodedata.category(ch)
+            if cat in ("Mn", "Me") or not cat.startswith("L"):
+                continue
+            if _is_cyrillic_char(ch):
+                cyr.add(ch)
+            elif _is_latin_char(ch):
+                lat.add(ch)
+            elif _is_greek_char(ch):
+                grc.add(ch)
+    return int(len(cyr) >= 3) + int(len(lat) >= 3) + int(len(grc) >= 3)
+
+
+_ROMAN_WORD_RE = re.compile(r"^[IVXLCDM]+$")
+
+
+def apply_word_script_logit_mask(
+    logits: np.ndarray,
+    alphabet: Sequence[str],
+    *,
+    blank_index: int = 0,
+    threshold: float = 0.68,
+) -> np.ndarray:
+    """Suppress minority-script letter logits inside confidently single-script word spans."""
+    if threshold <= 0.0:
+        return logits
+    arr_in = np.asarray(logits, dtype=np.float32)
+    if arr_in.size == 0:
+        return logits
+    if alphabet_script_count(alphabet, blank_index=blank_index) < 2:
+        return logits
+    if arr_in.ndim == 3:
+        if arr_in.shape[0] != 1:
+            return logits
+        arr = arr_in[0]
+        out_shape = arr_in.shape
+    elif arr_in.ndim == 2:
+        arr = arr_in
+        out_shape = None
+    else:
+        return logits
+    if arr.shape[0] == 0 or arr.shape[1] == 0:
+        return logits
+
+    n_classes = int(arr.shape[1])
+    cyr_idx: list[int] = []
+    lat_idx: list[int] = []
+    grc_idx: list[int] = []
+    sep_idx: list[int] = []
+    for idx, tok in enumerate(alphabet):
+        if idx == blank_index or idx >= n_classes:
+            continue
+        norm = unicodedata.normalize("NFC", str(tok))
+        if not norm:
+            continue
+        ch = norm[0]
+        cat = unicodedata.category(ch)
+        if cat in ("Mn", "Me"):
+            continue
+        if cat.startswith("L"):
+            if _is_cyrillic_char(ch):
+                cyr_idx.append(idx)
+            elif _is_latin_char(ch):
+                lat_idx.append(idx)
+            elif _is_greek_char(ch):
+                grc_idx.append(idx)
+            continue
+        if ch.isspace() or ch.isdigit() or cat.startswith(("P", "S", "Z")):
+            sep_idx.append(idx)
+
+    letter_idx = cyr_idx + lat_idx + grc_idx
+    if not letter_idx:
+        return logits
+    letter_set = set(letter_idx)
+    sep_set = set(sep_idx)
+
+    probs = _softmax(arr)
+    argmax = np.argmax(probs, axis=-1)
+    t_len = int(arr.shape[0])
+    out = arr.copy()
+
+    spans: list[tuple[int, int]] = []
+    span_start = 0
+    for t in range(t_len):
+        if int(argmax[t]) in sep_set:
+            if t > span_start:
+                spans.append((span_start, t))
+            span_start = t + 1
+    if span_start < t_len:
+        spans.append((span_start, t_len))
+
+    for t0, t1 in spans:
+        runs: list[int] = []
+        t = t0
+        while t < t1:
+            cls = int(argmax[t])
+            if cls not in letter_set:
+                t += 1
+                continue
+            runs.append(cls)
+            t += 1
+            while t < t1 and int(argmax[t]) == cls:
+                t += 1
+        if len(runs) < 2:
+            continue
+        word_chars: list[str] = []
+        for cls in runs:
+            tok = unicodedata.normalize("NFC", str(alphabet[cls]))
+            if tok:
+                word_chars.append(tok[0])
+        word_str = "".join(word_chars)
+        if _ROMAN_WORD_RE.match(word_str):
+            continue
+
+        letter_frames = [ft for ft in range(t0, t1) if int(argmax[ft]) in letter_set]
+        if not letter_frames:
+            continue
+        frame_arr = np.asarray(letter_frames, dtype=np.int64)
+        frame_probs = probs[frame_arr]
+        s_cyr = float(frame_probs[:, cyr_idx].sum()) if cyr_idx else 0.0
+        s_lat = float(frame_probs[:, lat_idx].sum()) if lat_idx else 0.0
+        s_grc = float(frame_probs[:, grc_idx].sum()) if grc_idx else 0.0
+        s_tot = s_cyr + s_lat + s_grc
+        if s_tot <= 0.0:
+            continue
+        scores = (s_cyr, s_lat, s_grc)
+        s_max = max(scores)
+        if (s_max / s_tot) < threshold:
+            continue
+        dom = scores.index(s_max)
+        script_lists = (cyr_idx, lat_idx, grc_idx)
+        other_idx: list[int] = []
+        for s_i, idxs in enumerate(script_lists):
+            if s_i != dom:
+                other_idx.extend(idxs)
+        if not other_idx:
+            continue
+        out[t0:t1, other_idx] = -1e9
+
+    if out_shape is not None:
+        return out.reshape(out_shape).astype(np.float32, copy=False)
+    return out.astype(np.float32, copy=False)
 
 
 _CHAR_LM_CACHE_MAX = 16
@@ -997,6 +1177,7 @@ def selective_ctc_decode_detailed(
     mixed_script_weight: float = 2.0,
     bad_diacritic_weight: float = 1.8,
     temperature: float = 1.0,
+    word_script_mask_threshold: float | None = None,
     force_beam_for_uncertain: bool = False,
     uncertain_char_conf: float = 0.82,
 ) -> DecodeResult:
@@ -1006,6 +1187,15 @@ def selective_ctc_decode_detailed(
         arr = arr[0]
     if arr.ndim != 2 or arr.shape[0] == 0:
         return DecodeResult("", 0.0, 0.0, [], [], "", 0.0, (), 0.0)
+    eff_mask_thresh = (
+        float(word_script_mask_threshold)
+        if word_script_mask_threshold is not None
+        else (0.68 if alphabet_script_count(alphabet, blank_index=blank_index) >= 3 else 0.0)
+    )
+    if eff_mask_thresh > 0.0:
+        arr = apply_word_script_logit_mask(
+            arr, alphabet, blank_index=blank_index, threshold=eff_mask_thresh
+        )
     probs, log_probs = _to_probs_and_log_probs(arr, temperature=temperature)
     greedy_text, mean_conf, min_char_conf, char_confs, char_margins, max_blank_amb = _greedy_from_probs_full(
         probs, alphabet, blank_index, normalize_unicode
@@ -1130,6 +1320,7 @@ def selective_ctc_decode(
     mixed_script_weight: float = 2.0,
     bad_diacritic_weight: float = 1.8,
     temperature: float = 1.0,
+    word_script_mask_threshold: float | None = None,
 ) -> tuple[str, float, float]:
     """Decode CTC logits via greedy fast-path plus selective prefix beam search + structural priors."""
     res = selective_ctc_decode_detailed(
@@ -1146,5 +1337,6 @@ def selective_ctc_decode(
         mixed_script_weight=mixed_script_weight,
         bad_diacritic_weight=bad_diacritic_weight,
         temperature=temperature,
+        word_script_mask_threshold=word_script_mask_threshold,
     )
     return (res.text, res.mean_conf, res.min_char_conf)
