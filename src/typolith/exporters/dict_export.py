@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from typolith.proofread.dictionary import parse_project_dictionary
+from typolith.proofread.dictionary_xrefs import build_xref_lookup, resolve_dictionary_xrefs
 
 if TYPE_CHECKING:
     from typolith.storage.project import TypolithProject
@@ -39,9 +40,29 @@ def export_dictionary_json(
         exclude_apparatus=exclude_apparatus,
     )
     entries = parsed["entries"]
+    xref_graph = resolve_dictionary_xrefs(entries)
+    xref_lookup = build_xref_lookup(xref_graph)
+    xref_summary = xref_graph["summary"]
     senses_count = sum(len(e["senses"]) for e in entries)
     citations_count = sum(len(s["citations"]) for e in entries for s in e["senses"])
     cross_refs_count = sum(len(e["cross_refs"]) for e in entries)
+
+    exported_entries: list[dict[str, Any]] = []
+    for e in entries:
+        entry_id = str(e["id"])
+        enriched_xrefs: list[dict[str, Any]] = []
+        for xr in e["cross_refs"]:
+            marker = str(xr.get("marker") or "").strip()
+            target = str(xr.get("target") or "").strip()
+            info = xref_lookup.get((entry_id, marker, target))
+            enriched_xrefs.append(
+                {
+                    **xr,
+                    "target_entry_id": info["target_entry_id"] if info else None,
+                    "match_kind": info["match_kind"] if info else None,
+                }
+            )
+        exported_entries.append({**e, "cross_refs": enriched_xrefs})
 
     payload: dict[str, Any] = {
         "format": "typolith-dictionary-json",
@@ -62,8 +83,10 @@ def export_dictionary_json(
             "senses_count": senses_count,
             "citations_count": citations_count,
             "cross_refs_count": cross_refs_count,
+            "resolved_cross_refs": int(xref_summary["resolved_count"]),
+            "broken_cross_refs": int(xref_summary["broken_count"]),
         },
-        "entries": entries,
+        "entries": exported_entries,
     }
 
     out = Path(out_path)
@@ -87,6 +110,8 @@ def export_dictionary_json(
         "senses": senses_count,
         "citations": citations_count,
         "cross_refs": cross_refs_count,
+        "resolved_cross_refs": int(xref_summary["resolved_count"]),
+        "broken_cross_refs": int(xref_summary["broken_count"]),
     }
 
 
@@ -114,6 +139,9 @@ def export_dictionary_sqlite(
         exclude_apparatus=exclude_apparatus,
     )
     entries = parsed["entries"]
+    xref_graph = resolve_dictionary_xrefs(entries)
+    xref_lookup = build_xref_lookup(xref_graph)
+    xref_summary = xref_graph["summary"]
     senses_count = 0
     citations_count = 0
     cross_refs_count = 0
@@ -177,9 +205,12 @@ def export_dictionary_sqlite(
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     entry_id TEXT NOT NULL,
                     marker TEXT NOT NULL,
-                    target TEXT NOT NULL
+                    target TEXT NOT NULL,
+                    target_entry_id TEXT,
+                    match_kind TEXT
                 );
                 CREATE INDEX idx_cross_refs_entry ON cross_refs (entry_id);
+                CREATE INDEX idx_cross_refs_target ON cross_refs (target_entry_id);
 
                 CREATE VIRTUAL TABLE entries_fts USING fts5 (
                     entry_id UNINDEXED,
@@ -202,6 +233,8 @@ def export_dictionary_sqlite(
                 ("dehyphenated", "1" if dehyphenate else "0"),
                 ("pages_count", str(parsed["pages_scanned"])),
                 ("total_entries", str(parsed["total_entries"])),
+                ("resolved_cross_refs", str(xref_summary["resolved_count"])),
+                ("broken_cross_refs", str(xref_summary["broken_count"])),
             ]
             conn.executemany("INSERT INTO meta (key, value) VALUES (?, ?)", meta_rows)
 
@@ -252,9 +285,18 @@ def export_dictionary_sqlite(
 
                 for xr in e["cross_refs"]:
                     cross_refs_count += 1
+                    marker_val = str(xr["marker"])
+                    target_val = str(xr["target"])
+                    info = xref_lookup.get((str(e["id"]), marker_val.strip(), target_val.strip()))
                     conn.execute(
-                        "INSERT INTO cross_refs (entry_id, marker, target) VALUES (?, ?, ?)",
-                        (e["id"], str(xr["marker"]), str(xr["target"])),
+                        "INSERT INTO cross_refs (entry_id, marker, target, target_entry_id, match_kind) VALUES (?, ?, ?, ?, ?)",
+                        (
+                            e["id"],
+                            marker_val,
+                            target_val,
+                            info["target_entry_id"] if info else None,
+                            info["match_kind"] if info else None,
+                        ),
                     )
 
                 conn.execute(
@@ -289,4 +331,6 @@ def export_dictionary_sqlite(
         "senses": senses_count,
         "citations": citations_count,
         "cross_refs": cross_refs_count,
+        "resolved_cross_refs": int(xref_summary["resolved_count"]),
+        "broken_cross_refs": int(xref_summary["broken_count"]),
     }

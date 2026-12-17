@@ -2404,6 +2404,27 @@ def create_app(
     ) -> dict:
         proj = _project()
         try:
+            from typolith.proofread.dictionary_overrides import resolve_effective_dictionary_options
+            from typolith.storage.dictionary_cache import compute_dictionary_cache_key
+
+            opts = resolve_effective_dictionary_options(
+                proj,
+                alphabet_profile=alphabet,
+                layout_mode=layout_mode,
+                exclude_apparatus=exclude_apparatus,
+            )
+            state_db = getattr(proj, "state_db", None)
+            if state_db is not None and hasattr(state_db, "search_dictionary_cache"):
+                cache_key = compute_dictionary_cache_key(
+                    proj,
+                    list(proj.manifest.pages),
+                    opts,
+                    dehyphenate=dehyphenate,
+                )
+                cached = state_db.search_dictionary_cache(cache_key, query=q, limit=limit)
+                if cached is not None:
+                    return cached
+
             parsed = parse_project_dictionary(
                 proj,
                 alphabet_profile=alphabet,
@@ -2411,6 +2432,16 @@ def create_app(
                 layout_mode=layout_mode,
                 exclude_apparatus=exclude_apparatus,
             )
+            if state_db is not None and hasattr(state_db, "search_dictionary_cache"):
+                cache_key = compute_dictionary_cache_key(
+                    proj,
+                    list(proj.manifest.pages),
+                    opts,
+                    dehyphenate=dehyphenate,
+                )
+                cached = state_db.search_dictionary_cache(cache_key, query=q, limit=limit)
+                if cached is not None:
+                    return cached
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
 

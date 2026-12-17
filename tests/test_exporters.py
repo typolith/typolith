@@ -20,6 +20,7 @@ from typolith.exporters.alto import ALTO_NS
 from typolith.exporters.pdf import find_unicode_font, find_unicode_fonts
 from typolith.exporters.tei import TEI_NS
 from typolith.ir.models import ColorSpan, TextLine, TextRegion
+from typolith.proofread import make_stable_entry_id
 from typolith.storage.project import TypolithProject
 
 
@@ -344,7 +345,7 @@ def test_tei_overlapping_dehyphen_lex0_and_html_reader(tmp_path: Path) -> None:
     assert len(root_lex0.xpath(".//t:facsimile/t:surface/t:zone", namespaces=ns)) == 4
     entries = root_lex0.xpath(".//t:entry", namespaces=ns)
     assert len(entries) == 2
-    assert entries[0].attrib["{http://www.w3.org/XML/1998/namespace}id"] == "entry_0001"
+    assert entries[0].attrib["{http://www.w3.org/XML/1998/namespace}id"] == make_stable_entry_id("p0001", "p0001_l1")
     orths = ["".join(el.itertext()).strip() for el in root_lex0.xpath(".//t:entry/t:form/t:orth", namespaces=ns)]
     assert orths == ["БОГ", "БОЯРИН"]
     assert len(root_lex0.xpath(".//t:entry/t:sense", namespaces=ns)) == 2

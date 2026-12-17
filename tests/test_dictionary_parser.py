@@ -15,7 +15,12 @@ from typolith.api.app import create_app
 from typolith.cli import main as cli_main
 from typolith.exporters import export_project
 from typolith.ir.models import ColorSpan, Page, TextLine, TextRegion
-from typolith.proofread import parse_dictionary_entries, parse_project_dictionary
+from typolith.proofread import (
+    make_stable_entry_id,
+    parse_dictionary_entries,
+    parse_project_dictionary,
+    update_dictionary_overrides,
+)
 from typolith.storage.project import TypolithProject
 
 
@@ -238,10 +243,13 @@ def test_dictionary_json_sqlite_fts_and_enriched_tei_lex0(tmp_path: Path) -> Non
         assert {"meta", "entries", "senses", "citations", "cross_refs", "entries_fts"}.issubset(
             tables
         )
+        expected_second_id = payload["entries"][1]["id"]
+        assert expected_second_id == make_stable_entry_id("p001", "l2")
+        assert expected_second_id.startswith("e_")
         fts_hits = conn.execute(
             "SELECT entry_id, headword FROM entries_fts WHERE entries_fts MATCH 'кротость'"
         ).fetchall()
-        assert fts_hits == [("entry_0002", "БЛАГОСТЬ")]
+        assert fts_hits == [(expected_second_id, "БЛАГОСТЬ")]
         cit_rows = conn.execute("SELECT quote, source FROM citations ORDER BY id").fetchall()
         assert ("свыше", "Іоан. 1, 17") in cit_rows
     finally:
@@ -405,4 +413,77 @@ def test_dictionary_roman_numerals_include_v_and_x(tmp_path: Path) -> None:
     proj.save_page(page)
     parsed = parse_project_dictionary(proj)
     assert [s["index"] for s in parsed["entries"][0]["senses"]] == ["I", "IV", "V", "VI", "IX", "X"]
+
+
+def test_stable_entry_ids_survive_upstream_split_merge(tmp_path: Path) -> None:
+    proj = TypolithProject.create_project(tmp_path / "stable_ids_proj", name="StableIDs", script_profile="pre-1918")
+    _make_blank_image(proj.pages_dir / "p001.png")
+    _make_blank_image(proj.pages_dir / "p002.png")
+    p1 = Page(
+        id="p001",
+        index=0,
+        image_filename="p001.png",
+        width=1200,
+        height=1600,
+        regions=[
+            TextRegion(
+                id="r1",
+                reading_order=0,
+                region_type="paragraph",
+                lines=[
+                    TextLine(
+                        id="l1",
+                        reading_order=0,
+                        text="АЗЪ, мест. Первый.",
+                        styles=[ColorSpan(offset=0, length=4, color="#111111", kind="bold")],
+                    ),
+                    TextLine(
+                        id="l2",
+                        reading_order=1,
+                        text="первый день и продолжение текста.",
+                    ),
+                ],
+            )
+        ],
+        status="ocr",
+    )
+    p2 = Page(
+        id="p002",
+        index=1,
+        image_filename="p002.png",
+        width=1200,
+        height=1600,
+        regions=[
+            TextRegion(
+                id="r1",
+                reading_order=0,
+                region_type="paragraph",
+                lines=[
+                    TextLine(
+                        id="l1",
+                        reading_order=0,
+                        text="ВѢДИ, ж. Третья буква.",
+                        styles=[ColorSpan(offset=0, length=4, color="#111111", kind="bold")],
+                    ),
+                ],
+            )
+        ],
+        status="ocr",
+    )
+    proj.manifest.pages.extend(["p001", "p002"])
+    proj._write_manifest(proj.manifest)
+    proj.save_page(p1)
+    proj.save_page(p2)
+
+    before = parse_project_dictionary(proj)
+    assert [e["seq"] for e in before["entries"]] == [1, 2]
+    p2_entry_before = before["entries"][-1]
+    assert p2_entry_before["id"] == make_stable_entry_id("p002", "l1")
+
+    # Split p001/l2 into its own headword: p002 entry keeps identical ID while seq shifts 2 -> 3
+    update_dictionary_overrides(proj, action="force", page_id="p001", line_id="l2")
+    after = parse_project_dictionary(proj)
+    assert [e["seq"] for e in after["entries"]] == [1, 2, 3]
+    p2_entry_after = after["entries"][-1]
+    assert p2_entry_after["id"] == p2_entry_before["id"]
 

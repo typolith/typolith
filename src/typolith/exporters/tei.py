@@ -18,6 +18,7 @@ from typolith.proofread.dictionary_engine import (
     detect_dictionary_headwords_advanced,
 )
 from typolith.proofread.dictionary_overrides import resolve_effective_dictionary_options
+from typolith.proofread.dictionary_xrefs import build_xref_lookup, resolve_dictionary_xrefs
 
 from ._complex_layout import (
     build_dropcap_stitches,
@@ -624,6 +625,8 @@ def export_tei_lex0(
     total_lines = 0
     last_pb_container: etree._Element | None = None
     last_pb_page_id: str | None = None
+    xml_id_by_parsed_id: dict[str, str] = {}
+    pending_xref_els: list[tuple[etree._Element, str, str, str]] = []
 
     def _ensure_front() -> etree._Element:
         nonlocal front_div
@@ -731,7 +734,11 @@ def export_tei_lex0(
                     pending = []
 
                 entry_count += 1
-                entry_id = _safe_xml_id("entry", f"{entry_count:04d}", used_xml_ids)
+                parsed_entry = parsed_by_line.get((page.id, ln.id))
+                if parsed_entry and str(parsed_entry.get("id") or "").startswith("e_"):
+                    entry_id = _safe_xml_id("e", str(parsed_entry["id"])[2:], used_xml_ids)
+                else:
+                    entry_id = _safe_xml_id("entry", f"{entry_count:04d}", used_xml_ids)
                 nfc_line, norm_styles = normalize_text_and_spans(
                     ln.text,
                     filter_spans_for_profile(ln.styles, script_profile),
@@ -764,8 +771,8 @@ def export_tei_lex0(
                     script_profile=script_profile,
                 )
 
-                parsed_entry = parsed_by_line.get((page.id, ln.id))
                 if parsed_entry:
+                    xml_id_by_parsed_id[str(parsed_entry["id"])] = entry_id
                     for var_text in parsed_entry["variants"]:
                         var_form = etree.SubElement(entry_el, _tei("form"), type="variant")
                         var_orth = etree.SubElement(var_form, _tei("orth"))
@@ -820,17 +827,41 @@ def export_tei_lex0(
                         pending.append(rest_line)
 
                 if parsed_entry:
+                    parsed_entry_id = str(parsed_entry["id"])
                     for xr_item in parsed_entry["cross_refs"]:
                         xr_el = etree.SubElement(entry_el, _tei("xr"), type="related")
                         lbl_el = etree.SubElement(xr_el, _tei("lbl"))
                         lbl_el.text = _xs(xr_item["marker"])
                         ref_el = etree.SubElement(xr_el, _tei("ref"))
                         ref_el.text = _xs(xr_item["target"])
+                        pending_xref_els.append(
+                            (
+                                ref_el,
+                                parsed_entry_id,
+                                str(xr_item["marker"]).strip(),
+                                str(xr_item["target"]).strip(),
+                            )
+                        )
 
             if pending:
                 if not skip_sense_flush:
                     target = cur_sense if cur_sense is not None else _ensure_front()
                     _flush_lines_slice(target, page.id, reg.id, reg.region_type, pending)
 
+    xref_graph = resolve_dictionary_xrefs(parsed_dict["entries"])
+    xref_lookup = build_xref_lookup(xref_graph)
+    for ref_el, src_id, marker_val, target_val in pending_xref_els:
+        info = xref_lookup.get((src_id, marker_val, target_val))
+        if info and info.get("match_kind") != "self":
+            target_xml_id = xml_id_by_parsed_id.get(str(info["target_entry_id"]))
+            if target_xml_id:
+                ref_el.set("target", f"#{target_xml_id}")
+
     _atomic_write_xml(root, out_path)
-    return {"pages": len(pages), "lines": total_lines, "entries": entry_count}
+    return {
+        "pages": len(pages),
+        "lines": total_lines,
+        "entries": entry_count,
+        "resolved_cross_refs": int(xref_graph["summary"]["resolved_count"]),
+        "broken_cross_refs": int(xref_graph["summary"]["broken_count"]),
+    }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import unicodedata
 from collections.abc import Mapping
@@ -617,6 +618,32 @@ def _join_entry_lines(
     return text
 
 
+def make_stable_entry_id(
+    page_id: str,
+    line_id: str,
+    *,
+    used: set[str] | None = None,
+    fallback_seq: int = 1,
+) -> str:
+    """Build a deterministic XML-safe entry ID from anchor ``(page_id, line_id)``."""
+    pid = str(page_id or "").strip()
+    lid = str(line_id or "").strip()
+    if pid and lid:
+        digest = hashlib.sha1(f"{pid}\x00{lid}".encode("utf-8")).hexdigest()[:10]
+        base = f"e_{digest}"
+    else:
+        base = f"entry_{int(fallback_seq):04d}"
+    if used is None:
+        return base
+    cand = base
+    suffix = 2
+    while cand in used:
+        cand = f"{base}_{suffix}"
+        suffix += 1
+    used.add(cand)
+    return cand
+
+
 def _build_parsed_entry(
     seq: int,
     headword_info: dict[str, Any],
@@ -627,6 +654,7 @@ def _build_parsed_entry(
     book_words: Mapping[str, int] | None,
     book_hyphenated: Mapping[str, int] | None,
     include_styles: bool = False,
+    used_entry_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     first_page_id, first_reg_id, first_line = line_records[0]
     end_page_id = line_records[-1][0]
@@ -681,8 +709,14 @@ def _build_parsed_entry(
 
     entry_pages = list(dict.fromkeys(pid for pid, _rid, _ln in line_records))
     spans_multiple = len(entry_pages) > 1
+    stable_id = make_stable_entry_id(
+        first_page_id,
+        first_line.id,
+        used=used_entry_ids,
+        fallback_seq=seq,
+    )
     entry_dict: dict[str, Any] = {
-        "id": f"entry_{seq:04d}",
+        "id": stable_id,
         "seq": seq,
         "headword": headword,
         "normalized_headword": norm_hw,
@@ -801,6 +835,7 @@ def parse_dictionary_entries(
     apparatus_keys = detect_apparatus_line_ids(ordered_pages) if exclude_apparatus else set()
 
     parsed_entries: list[dict[str, Any]] = []
+    used_entry_ids: set[str] = set()
     cur_hw: dict[str, Any] | None = None
     cur_lines: list[tuple[str, str, TextLine]] = []
 
@@ -820,6 +855,7 @@ def parse_dictionary_entries(
                 book_words=bw,
                 book_hyphenated=bh,
                 include_styles=include_styles,
+                used_entry_ids=used_entry_ids,
             )
         )
         cur_hw = None
@@ -876,6 +912,7 @@ def parse_project_dictionary(
     dehyphenate: bool = True,
     layout_mode: str | None = None,
     exclude_apparatus: bool | None = None,
+    use_cache: bool = True,
 ) -> dict[str, Any]:
     """Parse dictionary entries across all or selected pages of a TypolithProject."""
     opts = resolve_effective_dictionary_options(
@@ -885,12 +922,27 @@ def parse_project_dictionary(
         exclude_apparatus=exclude_apparatus,
     )
     targets = page_ids if page_ids is not None else list(project.manifest.pages)
+    state_db = getattr(project, "state_db", None)
+    cache_key: str | None = None
+    if use_cache and state_db is not None and hasattr(state_db, "load_dictionary_cache"):
+        from typolith.storage.dictionary_cache import compute_dictionary_cache_key
+
+        cache_key = compute_dictionary_cache_key(
+            project,
+            targets,
+            opts,
+            dehyphenate=dehyphenate,
+        )
+        cached = state_db.load_dictionary_cache(cache_key)
+        if cached is not None:
+            return cached
+
     pages = [project.get_page(pid) for pid in targets]
     if dehyphenate:
         bw, bh = build_book_vocabulary(project)
     else:
         bw, bh = None, None
-    return parse_dictionary_entries(
+    parsed = parse_dictionary_entries(
         pages,
         alphabet_profile=str(opts["alphabet_profile"]),
         script_profile=project.manifest.script_profile,
@@ -902,3 +954,15 @@ def parse_project_dictionary(
         force_headwords=opts["force_headwords"],
         suppress_headwords=opts["suppress_headwords"],
     )
+    if (
+        use_cache
+        and cache_key is not None
+        and state_db is not None
+        and hasattr(state_db, "save_dictionary_cache")
+    ):
+        state_db.save_dictionary_cache(
+            cache_key,
+            options={**opts, "dehyphenate": dehyphenate, "page_ids": targets},
+            parsed=parsed,
+        )
+    return parsed

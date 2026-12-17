@@ -10,9 +10,16 @@ import sqlite3
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 from typolith.ir.models import Page, TextLine
+from typolith.storage.dictionary_cache import (
+    init_dictionary_cache_schema,
+    invalidate_dictionary_cache as _invalidate_dict_cache,
+    load_dictionary_cache as _load_dict_cache,
+    save_dictionary_cache as _save_dict_cache,
+    search_dictionary_cache as _search_dict_cache,
+)
 
 
 class StalePageRevisionError(RuntimeError):
@@ -283,6 +290,7 @@ class ProjectStateDB:
                 );
                 """
             )
+            init_dictionary_cache_schema(conn)
         finally:
             conn.close()
 
@@ -323,7 +331,86 @@ class ProjectStateDB:
             ).fetchone()
         finally:
             conn.close()
-        return int(row["revision"]) if row else 0
+        return {
+            pid: (int(row["revision"]), str(row["page_sha256"]))
+            for row in rows
+            for pid in (str(row["page_id"]),)
+        }
+
+    def get_page_snapshot_fingerprints(
+        self, page_ids: Sequence[str] | None = None
+    ) -> dict[str, tuple[int, str]]:
+        conn = self._connect()
+        try:
+            if page_ids is None:
+                rows = conn.execute(
+                    "SELECT page_id, revision, page_sha256 FROM page_snapshots"
+                ).fetchall()
+            else:
+                targets = [str(pid) for pid in page_ids]
+                if not targets:
+                    return {}
+                placeholders = ",".join("?" for _ in targets)
+                rows = conn.execute(
+                    f"SELECT page_id, revision, page_sha256 FROM page_snapshots "
+                    f"WHERE page_id IN ({placeholders})",
+                    targets,
+                ).fetchall()
+        finally:
+            conn.close()
+        return {
+            str(row["page_id"]): (int(row["revision"]), str(row["page_sha256"]))
+            for row in rows
+        }
+
+    def load_dictionary_cache(self, cache_key: str) -> dict[str, Any] | None:
+        conn = self._connect()
+        try:
+            return _load_dict_cache(conn, cache_key)
+        finally:
+            conn.close()
+
+    def search_dictionary_cache(
+        self, cache_key: str, *, query: str = "", limit: int = 200
+    ) -> dict[str, Any] | None:
+        conn = self._connect()
+        try:
+            return _search_dict_cache(conn, cache_key, query=query, limit=limit)
+        finally:
+            conn.close()
+
+    def save_dictionary_cache(
+        self,
+        cache_key: str,
+        *,
+        options: Mapping[str, Any],
+        parsed: Mapping[str, Any],
+        max_cached_keys: int = 3,
+    ) -> None:
+        conn = self._connect()
+        try:
+            _save_dict_cache(
+                conn,
+                cache_key,
+                options=options,
+                parsed=parsed,
+                max_cached_keys=max_cached_keys,
+            )
+        finally:
+            conn.close()
+
+    def invalidate_dictionary_cache(self) -> None:
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            _invalidate_dict_cache(conn)
+            conn.execute("COMMIT;")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
+        finally:
+            conn.close()
 
     def save_page_snapshot(
         self,
@@ -394,6 +481,7 @@ class ProjectStateDB:
                         page.id,
                     ),
                 )
+            _invalidate_dict_cache(conn)
             conn.execute("COMMIT;")
         except BaseException:
             if conn.in_transaction:
@@ -471,6 +559,7 @@ class ProjectStateDB:
                 "DELETE FROM page_snapshots WHERE page_id = ?",
                 [(str(pid),) for pid in page_ids],
             )
+            _invalidate_dict_cache(conn)
             conn.execute("COMMIT;")
         except BaseException:
             if conn.in_transaction:

@@ -63,12 +63,14 @@ from typolith.proofread import (
     format_autopilot_markdown,
     format_table_markdown,
     format_volume_passport_markdown,
+    format_xref_report_markdown,
     get_book_adapter_status,
     get_book_lm_status,
     learn_book_lexicon,
     link_book_notes,
     parse_project_dictionary,
     rescore_volume_candidates,
+    resolve_dictionary_xrefs,
     run_book_self_adaptation,
     run_dictionary_autopilot,
     set_book_adapter_enabled,
@@ -1121,6 +1123,29 @@ def _cmd_dict_autopilot(args: argparse.Namespace) -> int:
         print(md_text, end="")
     else:
         print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_dict_xrefs(args: argparse.Namespace) -> int:
+    proj = TypolithProject.open_project(Path(args.project))
+    graph = resolve_dictionary_xrefs(
+        proj,
+        alphabet_profile=args.alphabet,
+        layout_mode=args.layout_mode,
+        exclude_apparatus=not args.include_apparatus,
+        max_broken=args.max_broken,
+    )
+    rendered = (
+        format_xref_report_markdown(graph)
+        if args.format == "md"
+        else json.dumps(graph, ensure_ascii=False, indent=2)
+    )
+    if args.output:
+        out_path = Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(rendered if rendered.endswith("\n") else rendered + "\n", encoding="utf-8")
+    else:
+        print(rendered, end="" if rendered.endswith("\n") else "\n")
     return 0
 
 
@@ -2371,6 +2396,43 @@ def build_parser() -> argparse.ArgumentParser:
         help="Include bottom critical apparatus / footnotes instead of excluding them",
     )
     p_da.set_defaults(func=_cmd_dict_audit)
+
+    p_dx = sub.add_parser(
+        "dict-xrefs",
+        help="Resolve dictionary cross-references and detect broken links or OCR headword typos",
+    )
+    p_dx.add_argument("project", help="Existing Typolith project directory")
+    p_dx.add_argument(
+        "--alphabet",
+        choices=list(VALID_ALPHABET_PROFILES),
+        default="auto",
+        help="Historical alphabet profile (default: auto)",
+    )
+    p_dx.add_argument(
+        "--layout-mode",
+        choices=list(VALID_LAYOUT_MODES),
+        default="auto",
+        help="Headword layout detection mode (default: auto)",
+    )
+    p_dx.add_argument(
+        "--include-apparatus",
+        action="store_true",
+        help="Include bottom critical apparatus / footnotes instead of excluding them",
+    )
+    p_dx.add_argument(
+        "--max-broken",
+        type=int,
+        default=200,
+        help="Maximum broken references to include in report (default: 200)",
+    )
+    p_dx.add_argument(
+        "--format",
+        choices=["json", "md"],
+        default="json",
+        help="Output format (default: json)",
+    )
+    p_dx.add_argument("--output", default=None, help="Optional output file path")
+    p_dx.set_defaults(func=_cmd_dict_xrefs)
 
     p_dap = sub.add_parser(
         "dict-autopilot",
