@@ -56,6 +56,11 @@ from typolith.proofread.dictionary import (
     parse_dictionary_entries,
     parse_project_dictionary,
 )
+from typolith.proofread.dictionary_autopilot import (
+    audit_article_structure,
+    format_autopilot_markdown,
+    run_dictionary_autopilot,
+)
 from typolith.proofread.dictionary_engine import (
     VALID_LAYOUT_MODES,
     VALID_NUMBERING_MODES,
@@ -157,6 +162,7 @@ __all__ = [
     "apply_word_cluster_batch",
     "apply_word_cluster_fix",
     "attach_typography_profile",
+    "audit_article_structure",
     "audit_dictionary_order",
     "audit_dictionary_quality",
     "audit_numbering_continuity",
@@ -192,6 +198,7 @@ __all__ = [
     "extract_witness_from_text",
     "find_book_anomalies",
     "fit_column_margin_offsets",
+    "format_autopilot_markdown",
     "format_table_csv",
     "format_table_markdown",
     "get_book_adapter_status",
@@ -218,6 +225,7 @@ __all__ = [
     "resolve_quick_review_item",
     "rollback_live_book_recalc",
     "run_book_self_adaptation",
+    "run_dictionary_autopilot",
     "run_factory_batch",
     "save_dictionary_overrides",
     "save_pass1_cache",

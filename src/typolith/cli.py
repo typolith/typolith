@@ -58,6 +58,7 @@ from typolith.proofread import (
     extract_book_tables,
     extract_witness_from_path,
     extract_witness_from_project,
+    format_autopilot_markdown,
     format_table_markdown,
     get_book_adapter_status,
     get_book_lm_status,
@@ -65,6 +66,7 @@ from typolith.proofread import (
     link_book_notes,
     parse_project_dictionary,
     run_book_self_adaptation,
+    run_dictionary_autopilot,
     set_book_adapter_enabled,
     set_book_lm_enabled,
     train_book_char_lm,
@@ -1047,6 +1049,34 @@ def _cmd_dict_audit(args: argparse.Namespace) -> int:
             proj, alphabet_profile=args.alphabet, limit_entries=args.limit
         )
     print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_dict_autopilot(args: argparse.Namespace) -> int:
+    proj = TypolithProject.open_project(Path(args.project))
+    report = run_dictionary_autopilot(
+        proj,
+        alphabet_profile=args.alphabet,
+        layout_mode=args.layout_mode,
+        numbering_mode=args.numbering,
+        allow_multi_alphabet=not args.no_multi_alphabet,
+        exclude_apparatus=not args.keep_apparatus,
+        include_missed_text=args.include_missed,
+        max_priority_pages=args.max_pages,
+    )
+    if args.out_json:
+        out_json = Path(args.out_json)
+        out_json.parent.mkdir(parents=True, exist_ok=True)
+        out_json.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    md_text = format_autopilot_markdown(report) if (args.out_md or args.md) else None
+    if args.out_md and md_text is not None:
+        out_md = Path(args.out_md)
+        out_md.parent.mkdir(parents=True, exist_ok=True)
+        out_md.write_text(md_text, encoding="utf-8")
+    if args.md and md_text is not None:
+        print(md_text, end="")
+    else:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -2207,6 +2237,55 @@ def build_parser() -> argparse.ArgumentParser:
         help="Include bottom critical apparatus / footnotes instead of excluding them",
     )
     p_da.set_defaults(func=_cmd_dict_audit)
+
+    p_dap = sub.add_parser(
+        "dict-autopilot",
+        help="Run unified dictionary QA, article structure checks, and priority page ranking",
+    )
+    p_dap.add_argument("project", help="Existing Typolith project directory")
+    p_dap.add_argument(
+        "--alphabet",
+        choices=list(VALID_ALPHABET_PROFILES),
+        default="auto",
+        help="Historical alphabet profile (default: auto)",
+    )
+    p_dap.add_argument(
+        "--layout-mode",
+        choices=list(VALID_LAYOUT_MODES),
+        default="auto",
+        help="Headword layout detection mode (default: auto)",
+    )
+    p_dap.add_argument(
+        "--numbering",
+        choices=list(VALID_NUMBERING_MODES),
+        default="auto",
+        help="Continuous page or column numbering mode (default: auto)",
+    )
+    p_dap.add_argument(
+        "--no-multi-alphabet",
+        action="store_true",
+        help="Disable automatic splitting into main and supplement alphabet blocks",
+    )
+    p_dap.add_argument(
+        "--keep-apparatus",
+        action="store_true",
+        help="Include bottom critical apparatus / footnotes instead of excluding them",
+    )
+    p_dap.add_argument(
+        "--include-missed",
+        action="store_true",
+        help="Include project-wide missed-text diagnostics in priority scoring",
+    )
+    p_dap.add_argument(
+        "--max-pages",
+        type=int,
+        default=30,
+        help="Maximum priority pages to include in the ranked report (default: 30)",
+    )
+    p_dap.add_argument("--out-json", default=None, help="Write JSON autopilot report to file")
+    p_dap.add_argument("--out-md", default=None, help="Write Markdown autopilot report to file")
+    p_dap.add_argument("--md", action="store_true", help="Print Markdown report to stdout instead of JSON")
+    p_dap.set_defaults(func=_cmd_dict_autopilot)
 
     p_dp = sub.add_parser(
         "dictionary",
