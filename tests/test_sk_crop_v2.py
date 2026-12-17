@@ -104,10 +104,29 @@ def test_add_vertical_paper_padding_tone_and_dimensions():
     assert np.all(top == top[0])
     assert np.all(bot == bot[0])
     tr, tg, tb = int(top[0, 0]), int(top[0, 1]), int(top[0, 2])
-    assert 100 < tr < 250 and 100 < tg < 250 and 100 < tb < 250
-    assert abs(tr - paper[0]) < 40
+    assert tr > 100 and abs(tr - paper[0]) < 40
     assert abs(tg - paper[1]) < 40
     assert abs(tb - paper[2]) < 40
+
+
+def test_add_vertical_paper_padding_bitonal_white_scan():
+    """Verify pure white bitonal scans pad with white paper rather than black ink."""
+    img = Image.new("RGB", (200, 50), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([20, 15, 180, 35], fill=(0, 0, 0))
+
+    out = add_vertical_paper_padding(
+        img,
+        pad_top_ratio=0.07,
+        min_pad_top=5,
+        pad_bot_ratio=0.04,
+        min_pad_bot=3,
+    )
+    arr = np.asarray(out)
+    top = arr[:5].reshape(-1, 3)
+    bot = arr[-3:].reshape(-1, 3)
+    assert np.all(top == 255)
+    assert np.all(bot == 255)
 
 
 def test_build_neighbor_aware_crops_non_mutating_and_only_line_ids():

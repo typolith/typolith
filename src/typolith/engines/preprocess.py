@@ -40,20 +40,33 @@ def _estimate_mask_bg_rgb(crop_np: np.ndarray, mask_np: np.ndarray | None = None
         return (255, 255, 255)
     step = max(1, (n_tot + 2047) // 2048) if n_tot > 2048 else 1
     sub = flat[::step]
+
+    def _p80(arr: np.ndarray) -> tuple[int, int, int]:
+        if arr.shape[0] == 0:
+            return (255, 255, 255)
+        k = int(round(0.80 * max(0, arr.shape[0] - 1)))
+        return (
+            int(np.partition(arr[:, 0], k)[k]),
+            int(np.partition(arr[:, 1], k)[k]),
+            int(np.partition(arr[:, 2], k)[k]),
+        )
+
     if mask_np is not None:
         m_sub = mask_np.ravel()[::step]
         sample = sub[m_sub] if np.any(m_sub) else sub
-    else:
-        fg = ~((sub[:, 0] >= 254) & (sub[:, 1] >= 254) & (sub[:, 2] >= 254))
-        sample = sub[fg] if np.any(fg) else sub
-    if sample.shape[0] == 0:
-        return (255, 255, 255)
-    k = int(round(0.80 * max(0, sample.shape[0] - 1)))
-    return (
-        int(np.partition(sample[:, 0], k)[k]),
-        int(np.partition(sample[:, 1], k)[k]),
-        int(np.partition(sample[:, 2], k)[k]),
-    )
+        return _p80(sample)
+
+    fg = ~((sub[:, 0] >= 254) & (sub[:, 1] >= 254) & (sub[:, 2] >= 254))
+    white_frac = 1.0 - float(np.mean(fg))
+    if not np.any(fg) or white_frac >= 0.35:
+        return _p80(sub)
+
+    bg_fg = _p80(sub[fg])
+    if min(bg_fg) < 150:
+        bg_all = _p80(sub)
+        if min(bg_all) > min(bg_fg):
+            return bg_all
+    return bg_fg
 
 
 def compute_adaptive_pad_x(
