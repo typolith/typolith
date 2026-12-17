@@ -1,7 +1,7 @@
 ; Inno Setup installer script for Typolith (Windows x64)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.4.10"
+  #define MyAppVersion "0.4.11"
 #endif
 
 #define MyAppName "Typolith"
