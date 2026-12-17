@@ -134,6 +134,15 @@ from typolith.proofread.tables import (
     format_table_markdown,
     reconstruct_table_region,
 )
+from typolith.proofread.volume_lexicon import (
+    extract_volume_lexicon,
+    is_orthography_safe_replacement,
+    rescore_volume_candidates,
+)
+from typolith.proofread.volume_passport import (
+    build_volume_passport,
+    format_volume_passport_markdown,
+)
 
 __all__ = [
     "BOOK_ADAPTER_FILENAME",
@@ -172,6 +181,7 @@ __all__ = [
     "build_dehyphenated_book",
     "build_dehyphenated_page",
     "build_quick_review_queue",
+    "build_volume_passport",
     "check_book_against_canonical",
     "clear_typography_profile",
     "collate_witnesses",
@@ -193,6 +203,7 @@ __all__ = [
     "extract_book_correction_signals",
     "extract_book_tables",
     "extract_page_tables",
+    "extract_volume_lexicon",
     "extract_witness_from_path",
     "extract_witness_from_project",
     "extract_witness_from_text",
@@ -201,9 +212,11 @@ __all__ = [
     "format_autopilot_markdown",
     "format_table_csv",
     "format_table_markdown",
+    "format_volume_passport_markdown",
     "get_book_adapter_status",
     "get_book_lm_status",
     "get_live_intelligence_status",
+    "is_orthography_safe_replacement",
     "join_region_lines_dehyphenated",
     "learn_book_lexicon",
     "learn_book_style_grammar",
@@ -220,6 +233,7 @@ __all__ = [
     "preview_live_book_recalc",
     "reconstruct_table_region",
     "render_quality_audit_html",
+    "rescore_volume_candidates",
     "resolve_alphabet_profile",
     "resolve_effective_dictionary_options",
     "resolve_quick_review_item",

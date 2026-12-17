@@ -48,6 +48,7 @@ from typolith.proofread import (
     apply_word_cluster_batch,
     audit_dictionary_order,
     audit_dictionary_quality,
+    build_volume_passport,
     collate_witnesses,
     delete_book_char_lm,
     delete_book_optical_adapter,
@@ -56,15 +57,18 @@ from typolith.proofread import (
     export_collation_json,
     export_collation_tei_app,
     extract_book_tables,
+    extract_volume_lexicon,
     extract_witness_from_path,
     extract_witness_from_project,
     format_autopilot_markdown,
     format_table_markdown,
+    format_volume_passport_markdown,
     get_book_adapter_status,
     get_book_lm_status,
     learn_book_lexicon,
     link_book_notes,
     parse_project_dictionary,
+    rescore_volume_candidates,
     run_book_self_adaptation,
     run_dictionary_autopilot,
     set_book_adapter_enabled,
@@ -889,6 +893,10 @@ def _cmd_batch(args: argparse.Namespace) -> int:
             )
             styles_updated_lines += int(rep.get("applied", 0))
 
+    volume_lexicon_rescore: dict[str, object] | None = None
+    if getattr(args, "apply_volume_lexicon", False):
+        volume_lexicon_rescore = rescore_volume_candidates(proj, apply=True)
+
     exports: dict[str, object] = {}
     if args.export_pdf:
         exports["pdf"] = export_project(proj, "pdf", Path(args.export_pdf), dpi=args.dpi)
@@ -945,6 +953,38 @@ def _cmd_batch(args: argparse.Namespace) -> int:
     if field_gate_report is not None:
         summary_payload["field_gate"] = field_gate_report
         summary_payload["field_gate_high_count"] = field_gate_high_count
+    if volume_lexicon_rescore is not None:
+        summary_payload["volume_lexicon_rescore"] = {
+            "total_proposals": volume_lexicon_rescore.get("total_proposals", 0),
+            "applied_lines": volume_lexicon_rescore.get("applied_lines", 0),
+            "applied_pages": volume_lexicon_rescore.get("applied_pages", 0),
+        }
+
+    want_passport = bool(
+        getattr(args, "passport_json", None)
+        or getattr(args, "passport_md", None)
+        or getattr(args, "dict_autopilot", False)
+        or getattr(args, "volume_lexicon", False)
+        or getattr(args, "apply_volume_lexicon", False)
+    )
+    if want_passport:
+        passport = build_volume_passport(
+            proj,
+            include_dict_autopilot=bool(getattr(args, "dict_autopilot", False)),
+            dict_alphabet=str(getattr(args, "dict_alphabet", "auto") or "auto"),
+            include_missed=bool(getattr(args, "include_missed", False)),
+            include_volume_lexicon=bool(
+                getattr(args, "volume_lexicon", False)
+                or getattr(args, "apply_volume_lexicon", False)
+            ),
+        )
+        if getattr(args, "passport_json", None):
+            _write_json_atomic(Path(args.passport_json), passport)
+            summary_payload["passport_json"] = str(args.passport_json)
+        if getattr(args, "passport_md", None):
+            _write_text_atomic(Path(args.passport_md), format_volume_passport_markdown(passport))
+            summary_payload["passport_md"] = str(args.passport_md)
+        summary_payload["passport_summary"] = passport.get("summary", {})
 
     if getattr(args, "summary_json", None):
         _write_json_atomic(Path(args.summary_json), summary_payload)
@@ -953,10 +993,9 @@ def _cmd_batch(args: argparse.Namespace) -> int:
     return 0
 
 
-def _write_json_atomic(out_path: Path, payload: object) -> None:
+def _write_text_atomic(out_path: Path, text: str) -> None:
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
     with tempfile.NamedTemporaryFile(
         dir=out_path.parent,
         prefix=f".{out_path.name}.",
@@ -971,6 +1010,11 @@ def _write_json_atomic(out_path: Path, payload: object) -> None:
         if tmp_path.exists():
             tmp_path.unlink()
         raise
+
+
+def _write_json_atomic(out_path: Path, payload: object) -> None:
+    text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    _write_text_atomic(out_path, text)
 
 
 def _cmd_field_gate(args: argparse.Namespace) -> int:
@@ -1077,6 +1121,60 @@ def _cmd_dict_autopilot(args: argparse.Namespace) -> int:
         print(md_text, end="")
     else:
         print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_volume_lexicon(args: argparse.Namespace) -> int:
+    proj = TypolithProject.open_project(Path(args.project))
+    lexicon = extract_volume_lexicon(
+        proj,
+        min_pages=int(args.min_pages),
+        min_count=int(args.min_count),
+        min_conf=float(args.min_conf),
+    )
+    payload: dict[str, object] = {"lexicon": lexicon}
+    if getattr(args, "rescore", False) or getattr(args, "apply", False):
+        payload["rescore"] = rescore_volume_candidates(
+            proj,
+            lexicon=lexicon,
+            min_pages=int(args.min_pages),
+            min_count=int(args.min_count),
+            min_conf=float(args.min_conf),
+            max_proposals=int(args.max_proposals),
+            apply=bool(getattr(args, "apply", False)),
+        )
+    if getattr(args, "out_json", None):
+        _write_json_atomic(Path(args.out_json), payload)
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_passport(args: argparse.Namespace) -> int:
+    proj = TypolithProject.open_project(Path(args.project))
+    passport = build_volume_passport(
+        proj,
+        worst_lines_limit=int(args.worst_lines),
+        max_problem_pages=int(args.max_pages),
+        include_dict_autopilot=bool(args.dict_autopilot),
+        dict_alphabet=args.dict_alphabet,
+        dict_layout_mode=args.layout_mode,
+        dict_numbering=args.numbering,
+        include_missed=bool(args.include_missed),
+        include_volume_lexicon=bool(args.volume_lexicon),
+    )
+    if getattr(args, "out_json", None):
+        _write_json_atomic(Path(args.out_json), passport)
+    md_text = (
+        format_volume_passport_markdown(passport)
+        if (getattr(args, "out_md", None) or getattr(args, "md", False))
+        else None
+    )
+    if getattr(args, "out_md", None) and md_text is not None:
+        _write_text_atomic(Path(args.out_md), md_text)
+    if getattr(args, "md", False) and md_text is not None:
+        print(md_text, end="")
+    else:
+        print(json.dumps(passport, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -2162,6 +2260,42 @@ def build_parser() -> argparse.ArgumentParser:
         help="Suppress summary JSON output on stdout",
     )
     p_bat.add_argument(
+        "--volume-lexicon",
+        action="store_true",
+        help="Harvest confirmed volume abbreviations and forms into the volume passport",
+    )
+    p_bat.add_argument(
+        "--apply-volume-lexicon",
+        action="store_true",
+        help="Conservatively rescore unverified lines using confirmed volume abbreviations/forms before export",
+    )
+    p_bat.add_argument(
+        "--dict-autopilot",
+        action="store_true",
+        help="Include dictionary autopilot audit in the volume passport",
+    )
+    p_bat.add_argument(
+        "--dict-alphabet",
+        choices=list(VALID_ALPHABET_PROFILES),
+        default="auto",
+        help="Historical alphabet profile for dictionary autopilot (default: auto)",
+    )
+    p_bat.add_argument(
+        "--include-missed",
+        action="store_true",
+        help="Include missed-text diagnostics in batch volume passport",
+    )
+    p_bat.add_argument(
+        "--passport-json",
+        default=None,
+        help="Optional path to atomically write unified volume quality passport JSON",
+    )
+    p_bat.add_argument(
+        "--passport-md",
+        default=None,
+        help="Optional path to atomically write unified volume quality passport Markdown",
+    )
+    p_bat.add_argument(
         "--summary-json",
         default=None,
         help="Optional path to atomically write batch JSON summary",
@@ -2286,6 +2420,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_dap.add_argument("--out-md", default=None, help="Write Markdown autopilot report to file")
     p_dap.add_argument("--md", action="store_true", help="Print Markdown report to stdout instead of JSON")
     p_dap.set_defaults(func=_cmd_dict_autopilot)
+
+    p_vl = sub.add_parser(
+        "volume-lexicon",
+        help="Extract confirmed volume abbreviations/forms and optionally rescore unverified lines",
+    )
+    p_vl.add_argument("project", help="Existing Typolith project directory")
+    p_vl.add_argument("--min-pages", type=int, default=3, help="Minimum distinct pages (default: 3)")
+    p_vl.add_argument("--min-count", type=int, default=3, help="Minimum total occurrences (default: 3)")
+    p_vl.add_argument("--min-conf", type=float, default=0.90, help="Minimum confidence for unverified source lines (default: 0.90)")
+    p_vl.add_argument("--rescore", action="store_true", help="Preview conservative volume lexicon rescoring proposals")
+    p_vl.add_argument("--apply", action="store_true", help="Apply conservative volume lexicon proposals to unverified lines")
+    p_vl.add_argument("--max-proposals", type=int, default=200, help="Max proposals to include (default: 200)")
+    p_vl.add_argument("--out-json", default=None, help="Write JSON output to file")
+    p_vl.set_defaults(func=_cmd_volume_lexicon)
+
+    p_pp = sub.add_parser(
+        "passport",
+        help="Build unified volume quality passport (traffic-light zones, optional dictionary autopilot and volume lexicon)",
+    )
+    p_pp.add_argument("project", help="Existing Typolith project directory")
+    p_pp.add_argument("--dict-autopilot", action="store_true", help="Include dictionary autopilot diagnostics")
+    p_pp.add_argument("--dict-alphabet", choices=list(VALID_ALPHABET_PROFILES), default="auto", help="Historical alphabet profile (default: auto)")
+    p_pp.add_argument("--layout-mode", choices=list(VALID_LAYOUT_MODES), default="auto", help="Headword layout mode (default: auto)")
+    p_pp.add_argument("--numbering", choices=list(VALID_NUMBERING_MODES), default="auto", help="Continuous numbering mode (default: auto)")
+    p_pp.add_argument("--include-missed", action="store_true", help="Include missed-text diagnostics")
+    p_pp.add_argument("--volume-lexicon", action="store_true", help="Include adaptive volume lexicon summary")
+    p_pp.add_argument("--max-pages", type=int, default=50, help="Max problem pages in report (default: 50)")
+    p_pp.add_argument("--worst-lines", type=int, default=30, help="Max worst lines in report (default: 30)")
+    p_pp.add_argument("--out-json", default=None, help="Write JSON passport to file")
+    p_pp.add_argument("--out-md", default=None, help="Write Markdown passport to file")
+    p_pp.add_argument("--md", action="store_true", help="Print Markdown passport to stdout instead of JSON")
+    p_pp.set_defaults(func=_cmd_passport)
 
     p_dp = sub.add_parser(
         "dictionary",
