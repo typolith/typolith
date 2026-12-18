@@ -331,11 +331,7 @@ class ProjectStateDB:
             ).fetchone()
         finally:
             conn.close()
-        return {
-            pid: (int(row["revision"]), str(row["page_sha256"]))
-            for row in rows
-            for pid in (str(row["page_id"]),)
-        }
+        return int(row["revision"]) if row is not None else 0
 
     def get_page_snapshot_fingerprints(
         self, page_ids: Sequence[str] | None = None

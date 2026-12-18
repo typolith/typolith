@@ -45,7 +45,7 @@ if TYPE_CHECKING:
 from typolith.storage.alto_import import is_alto_xml, read_alto_xml
 from typolith.storage.iiif import fetch_iiif_image_rgb, load_iiif_manifest
 from typolith.storage.index import ProjectIndex
-from typolith.storage.pagexml import read_page_xml, write_page_xml
+from typolith.storage.pagexml import _sync_hypotheses, read_page_xml, write_page_xml
 from typolith.storage.state_db import (
     ProjectStateDB,
     merge_ocr_preserving_verified,
@@ -2188,6 +2188,9 @@ class TypolithProject:
             manifest.pages.append(page.id)
             self._write_manifest(manifest)
         page.index = manifest.pages.index(page.id)
+        for region in page.regions:
+            for line in region.lines:
+                line.hypotheses = _sync_hypotheses(line)
         xml_path = self.page_xml_dir / f"{page.id}.xml"
         prev_snap = self.state_db.load_page_snapshot(page.id)
         self.state_db.save_page_snapshot(page, xml_synced=False)

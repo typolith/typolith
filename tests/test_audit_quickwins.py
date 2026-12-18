@@ -7,6 +7,7 @@ import os
 import sys
 import types
 import unicodedata
+from collections import OrderedDict
 from pathlib import Path
 
 import pytest
@@ -68,7 +69,7 @@ def test_session_cache_reloads_on_in_place_model_replace(
     fname: str,
 ) -> None:
     _install_fake_ort(monkeypatch)
-    monkeypatch.setattr(module, "_SESSION_CACHE", {})
+    monkeypatch.setattr(module, "_SESSION_CACHE", OrderedDict())
     _FakeSession.created = 0
     model = tmp_path / fname
     model.write_bytes(b"aaaa")

@@ -402,9 +402,9 @@ def test_bundled_restore_model_available_by_default(
 
     resolved = resolve_default_restore_model_path()
     assert resolved is not None and resolved.is_file()
-    assert resolved.name == "typolith_restore_v1.onnx"
+    assert resolved.name == "typolith_restore_v2.onnx"
 
-    bundled = Path(__file__).resolve().parents[1] / "src" / "typolith" / "assets" / "models" / "typolith_restore_v1.onnx"
+    bundled = Path(__file__).resolve().parents[1] / "src" / "typolith" / "assets" / "models" / "typolith_restore_v2.onnx"
     assert bundled.is_file()
 
     proj = _create_style_project(tmp_path, "BundledRestoreProj")

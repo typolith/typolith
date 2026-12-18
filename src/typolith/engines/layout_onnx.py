@@ -1633,7 +1633,7 @@ class OnnxLayoutEngine:
         )
         with _SESSION_CACHE_LOCK:
             cached = _SESSION_CACHE.get(cache_key)
-            if cached is not None:
+            if cached is not None and isinstance(_SESSION_CACHE, OrderedDict):
                 _SESSION_CACHE.move_to_end(cache_key)
         if cached is not None:
             self.session, self.meta = cached
@@ -1659,12 +1659,16 @@ class OnnxLayoutEngine:
             with _SESSION_CACHE_LOCK:
                 existing = _SESSION_CACHE.get(cache_key)
                 if existing is not None:
-                    _SESSION_CACHE.move_to_end(cache_key)
+                    if isinstance(_SESSION_CACHE, OrderedDict):
+                        _SESSION_CACHE.move_to_end(cache_key)
                     self.session, self.meta = existing
                 else:
                     _SESSION_CACHE[cache_key] = (session, meta)
                     while len(_SESSION_CACHE) > _MAX_SESSION_CACHE:
-                        _SESSION_CACHE.popitem(last=False)
+                        if isinstance(_SESSION_CACHE, OrderedDict):
+                            _SESSION_CACHE.popitem(last=False)
+                        else:
+                            _SESSION_CACHE.pop(next(iter(_SESSION_CACHE)))
                     self.session, self.meta = session, meta
 
         self.input_name = self.session.get_inputs()[0].name
