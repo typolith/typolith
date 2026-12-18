@@ -18,6 +18,7 @@ from pathlib import Path
 import uvicorn
 
 from typolith.api.app import create_app
+from typolith.api.missed_text_service import run_missed_text_cli
 from typolith.engines.base import OpenAIVLMConfig
 from typolith.engines.export_onnx import (
     export_kraken_to_onnx,
@@ -1775,6 +1776,20 @@ def _cmd_quire_merge(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_missed_text(args: argparse.Namespace) -> int:
+    rc, output = run_missed_text_cli(
+        Path(args.project),
+        page_id=args.page,
+        is_dictionary=True if args.dictionary else None,
+        refresh=bool(args.refresh),
+        json_out=Path(args.json_out) if args.json_out else None,
+        md_out=Path(args.md_out) if args.md_out else None,
+        as_json=bool(args.json),
+    )
+    print(output)
+    return rc
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
     project_path = Path(args.project).resolve()
     if not (project_path / "project.typolith.json").is_file():
@@ -2950,6 +2965,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_qm.add_argument("--prefer-incoming", action="store_true", help="Take the quire's text on conflict")
     p_qm.add_argument("--json", action="store_true", help="Accepted for symmetry; output is always JSON")
     p_qm.set_defaults(func=_cmd_quire_merge)
+
+    p_mt = sub.add_parser("missed-text", help="Scan a project for missed text and compute volume completeness")
+    p_mt.add_argument("project", help="Existing Typolith project directory")
+    p_mt.add_argument("--page", default=None, help="Restrict scan to a single page id")
+    p_mt.add_argument("--dictionary", action="store_true", help="Enable dictionary continuity checks")
+    p_mt.add_argument("--refresh", action="store_true", help="Bypass cached report and rescan images")
+    p_mt.add_argument("--json", action="store_true", help="Print JSON report to stdout")
+    p_mt.add_argument("--json-out", default=None, help="Write JSON report to path")
+    p_mt.add_argument("--md-out", default=None, help="Write Markdown handover report to path")
+    p_mt.set_defaults(func=_cmd_missed_text)
 
     return ap
 

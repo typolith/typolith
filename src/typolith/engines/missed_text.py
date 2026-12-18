@@ -18,6 +18,21 @@ from typolith.ir.models import Page, TextLine, TextRegion
 _CYRILLIC_ORDER = "абвгдеёжзийклмнопрстуфхцчшщъыьэюя"
 _DECOR_TYPES = {"ornament", "separator"}
 _BODY_EXCLUDE = {"header", "page-number", "marginalia", "ornament", "separator", "footnote"}
+_HEADWORD_RE = re.compile(
+    r"[А-Яа-яЁёІіѢѣѲѳѴѵЅѕѮѯѰѱѠѡѦѧѪѫ][А-Яа-яЁёІіѢѣѲѳѴѵЅѕѮѯѰѱѠѡѦѧѪѫ\-]{0,40}"
+)
+_PREREFORM_HEADWORD_MAP = {
+    "і": "и",
+    "ѣ": "е",
+    "ѳ": "ф",
+    "ѵ": "и",
+    "ѕ": "з",
+    "ѯ": "к",
+    "ѱ": "п",
+    "ѡ": "о",
+    "ѧ": "я",
+    "ѫ": "у",
+}
 
 
 def _card_id(page_id: str, kind: str, bbox: list[int]) -> str:
@@ -44,6 +59,7 @@ def _make_card(
     repeat_group_id: str | None = None,
     repeat_pages_count: int = 1,
     status: str = "open",
+    note: str = "",
 ) -> dict[str, Any]:
     x0, y0, x1, y1 = [int(v) for v in bbox]
     if x1 < x0:
@@ -65,6 +81,7 @@ def _make_card(
         "repeat_group_id": repeat_group_id,
         "repeat_pages_count": int(repeat_pages_count),
         "status": status,
+        "note": str(note),
     }
 
 
@@ -238,13 +255,14 @@ def _body_lines(page: Page) -> list[tuple[TextLine, str]]:
 
 def _base_word(word: str) -> str:
     norm = unicodedata.normalize("NFD", word)
-    return "".join(ch for ch in norm if not unicodedata.combining(ch)).lower()
+    stripped = "".join(ch for ch in norm if not unicodedata.combining(ch)).lower()
+    return "".join(_PREREFORM_HEADWORD_MAP.get(ch, ch) for ch in stripped)
 
 
 def _first_headword(page: Page) -> tuple[str, TextLine] | None:
     fallback: tuple[str, TextLine] | None = None
     for ln, _ in _body_lines(page):
-        words = list(re.finditer(r"[А-Яа-яЁё][А-Яа-яЁё\-]{0,40}", ln.text))
+        words = list(_HEADWORD_RE.finditer(ln.text))
         for m in words:
             word = m.group(0)
             if fallback is None:
@@ -253,6 +271,15 @@ def _first_headword(page: Page) -> tuple[str, TextLine] | None:
             if word[:1].isupper() or bold:
                 return word, ln
     return fallback
+
+
+def _last_bold_headword(page: Page) -> tuple[str, TextLine] | None:
+    for ln, _ in reversed(_body_lines(page)):
+        for m in reversed(list(_HEADWORD_RE.finditer(ln.text))):
+            bold = any(sp.kind == "bold" and sp.offset <= m.start() < sp.offset + sp.length for sp in ln.styles)
+            if bold:
+                return m.group(0), ln
+    return None
 
 
 def _terminal_punct(text: str) -> bool:
@@ -432,6 +459,10 @@ def detect_page_missed_text(
             status = decision.get("status") if isinstance(decision, dict) else decision
             if status:
                 card["status"] = str(status)
+            if isinstance(decision, dict) and decision.get("note"):
+                card["note"] = str(decision.get("note") or "")
+            else:
+                card.setdefault("note", "")
 
     # Populate nearest neighbor line for optional "expand" action on disconnected components.
     all_lines_boxes = [
@@ -538,7 +569,7 @@ def detect_project_missed_text(
                             )
                         )
             if auto_dict:
-                prev_word = _first_headword(prev)
+                prev_word = _last_bold_headword(prev) or _first_headword(prev)
                 cur_word = _first_headword(cur)
                 if prev_word and cur_word:
                     pch, cch = _base_word(prev_word[0])[:1], _base_word(cur_word[0])[:1]
@@ -594,6 +625,10 @@ def detect_project_missed_text(
             status = decision.get("status") if isinstance(decision, dict) else decision
             if status:
                 card["status"] = str(status)
+            if isinstance(decision, dict) and decision.get("note"):
+                card["note"] = str(decision.get("note") or "")
+            else:
+                card.setdefault("note", "")
 
     pages_count = len(pages)
     total_lines = sum(len(r.lines) for p in pages for r in p.regions)
@@ -652,6 +687,7 @@ def apply_missed_text_action(
     apply_to_group: bool = False,
     all_cards: list[dict] | None = None,
     ocr_fn: Callable | None = None,
+    note: str = "",
 ) -> dict[str, Any]:
     """Apply a UI action to a missed-text card and persist the decision."""
     status = _resolve_status(action)
@@ -680,12 +716,15 @@ def apply_missed_text_action(
                 ocr_fn(page_id, target_id)
 
     decisions = load_decisions(project)
+    note_text = str(note).strip()
     for target in targets:
         target["status"] = status
+        target["note"] = note_text
         decisions[str(target["card_id"])] = {
             "status": status,
             "action": action,
             "page_id": target["page_id"],
+            "note": note_text,
         }
     save_decisions(project, decisions)
     return {
@@ -712,6 +751,24 @@ def compute_volume_completeness(
     completeness_pct = round(
         100.0 * lines_total / max(1, lines_total + open_missed_count + unclear_count), 2
     )
+    verified_coverage_pct = round(
+        100.0 * int(verified_lines) / max(1, lines_total + open_missed_count + unclear_count), 2
+    )
+    exclusions = [
+        {
+            "card_id": c.get("card_id"),
+            "page_id": c.get("page_id"),
+            "kind": c.get("kind"),
+            "status": c.get("status"),
+            "bbox": list(c.get("bbox") or []),
+            "reason": str(c.get("reason") or ""),
+            "note": str(c.get("note") or ""),
+        }
+        for c in sorted(
+            (c for c in cards if c.get("status") in {"excluded", "graphics", "unclear"}),
+            key=lambda c: (str(c.get("page_id") or ""), str(c.get("card_id") or "")),
+        )
+    ]
     return {
         "pages_total": int(pages_count),
         "lines_total": lines_total,
@@ -722,6 +779,8 @@ def compute_volume_completeness(
         "graphics_count": graphics_count,
         "excluded_count": excluded_count,
         "completeness_pct": completeness_pct,
+        "verified_coverage_pct": verified_coverage_pct,
+        "exclusions": exclusions,
         "ready_for_handover": open_missed_count == 0 and unclear_count == 0,
     }
 

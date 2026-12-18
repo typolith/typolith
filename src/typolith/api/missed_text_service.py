@@ -311,6 +311,7 @@ def apply_missed_text_decision(
     model_path: str | None = None,
     device: str = "auto",
     power_mode: str = "normal",
+    note: str = "",
 ) -> dict[str, Any]:
     """Apply a decision to a card (optionally OCR-ing new lines) and refresh completeness."""
     report = scan_project_missed_text(project, page_id=None, force=False)
@@ -342,6 +343,7 @@ def apply_missed_text_decision(
         apply_to_group=apply_to_group,
         all_cards=all_cards,
         ocr_fn=ocr_fn,
+        note=note,
     )
 
     new_status = _ACTION_STATUS.get(action)
@@ -351,6 +353,7 @@ def apply_missed_text_decision(
     for c in all_cards:
         if new_status and c.get("card_id") in affected_set:
             c["status"] = new_status
+            c["note"] = str(note).strip()
             pid = str(c.get("page_id") or "")
             if pid and pid not in affected_pages:
                 affected_pages.append(pid)
@@ -426,3 +429,113 @@ def get_project_completeness(project: TypolithProject, *, include_scan: bool = T
         "decisions_count": len(decisions),
         "ready_for_handover": None,
     }
+
+
+def format_missed_text_markdown(report: dict[str, Any], *, project_name: str = "") -> str:
+    """Render a missed-text report and completeness metrics as Markdown."""
+    title = "# Missed Text & Completeness Report"
+    if project_name:
+        title += f" — {project_name}"
+    comp = report.get("completeness") or {}
+    lines: list[str] = [title, ""]
+    lines.append("## Summary")
+    lines.append("")
+    for key in (
+        "pages_total",
+        "lines_total",
+        "verified_lines",
+        "completeness_pct",
+        "verified_coverage_pct",
+        "open_missed_count",
+        "unclear_count",
+        "ready_for_handover",
+    ):
+        lines.append(f"- {key}: {comp.get(key)}")
+    lines.append("")
+
+    summary = report.get("summary") or {}
+    lines.append("### By kind")
+    lines.append("")
+    by_kind = summary.get("by_kind") or {}
+    if by_kind:
+        for k in sorted(by_kind):
+            lines.append(f"- {k}: {by_kind[k]}")
+    else:
+        lines.append("- (none)")
+    lines.append("")
+    lines.append("### By status")
+    lines.append("")
+    by_status = summary.get("by_status") or {}
+    if by_status:
+        for k in sorted(by_status):
+            lines.append(f"- {k}: {by_status[k]}")
+    else:
+        lines.append("- (none)")
+    lines.append("")
+
+    cards = list(report.get("cards") or [])
+    open_cards = [c for c in cards if c.get("status") in {"open", "unclear"}]
+    lines.append("## Open & Unclear cards")
+    lines.append("")
+    for c in open_cards[:50]:
+        lines.append(
+            f"- {c.get('page_id')} | {c.get('kind')} | {c.get('severity')} | "
+            f"bbox={list(c.get('bbox') or [])} | {c.get('reason', '')}"
+        )
+    if len(open_cards) > 50:
+        lines.append(f"... and {len(open_cards) - 50} more open/unclear cards omitted")
+    lines.append("")
+
+    repeat_groups = list(report.get("repeat_groups") or [])
+    if repeat_groups:
+        lines.append("## Repeat groups")
+        lines.append("")
+        for g in repeat_groups:
+            lines.append(
+                f"- {g.get('repeat_group_id')} | pages={g.get('pages_count')} | "
+                f"cards={len(g.get('card_ids') or [])}"
+            )
+        lines.append("")
+
+    exclusions = list(comp.get("exclusions") or [])
+    lines.append("## Exclusions")
+    lines.append("")
+    if exclusions:
+        for e in exclusions:
+            lines.append(
+                f"- {e.get('page_id')} | {e.get('kind')} | {e.get('status')} | "
+                f"bbox={list(e.get('bbox') or [])} | {e.get('reason', '')} | note={e.get('note', '')}"
+            )
+    else:
+        lines.append("- (none)")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def run_missed_text_cli(
+    project_path: Path | str,
+    *,
+    page_id: str | None = None,
+    is_dictionary: bool | None = None,
+    refresh: bool = False,
+    json_out: Path | str | None = None,
+    md_out: Path | str | None = None,
+    as_json: bool = False,
+) -> tuple[int, str]:
+    """Run a missed-text scan and optionally write JSON and Markdown reports."""
+    proj = TypolithProject.open_project(Path(project_path))
+    report = scan_project_missed_text(
+        proj, page_id=page_id, force=refresh, is_dictionary=is_dictionary
+    )
+    pname = getattr(proj.manifest, "name", "") or proj.root.name
+    md_text = format_missed_text_markdown(report, project_name=pname)
+    json_text = json.dumps(report, ensure_ascii=False, indent=2, default=str)
+    if json_out is not None:
+        jp = Path(json_out)
+        jp.parent.mkdir(parents=True, exist_ok=True)
+        jp.write_text(json_text, encoding="utf-8")
+    if md_out is not None:
+        mp = Path(md_out)
+        mp.parent.mkdir(parents=True, exist_ok=True)
+        mp.write_text(md_text, encoding="utf-8")
+    return (0, json_text) if as_json else (0, md_text)

@@ -2,19 +2,27 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageDraw
 
 from typolith.engines.missed_text import (
+    _base_word,
     apply_missed_text_action,
     compute_volume_completeness,
     detect_page_missed_text,
     detect_project_missed_text,
     load_decisions,
 )
+from typolith.api.missed_text_service import (
+    apply_missed_text_decision,
+    run_missed_text_cli,
+    scan_project_missed_text,
+)
 from typolith.ir.models import ColorSpan, Page, TextLine, TextRegion
+from typolith.storage.project import TypolithProject
 
 
 def _page(pid: str, links: list[tuple[str, str, list[list[int]], str]] | None = None, w: int = 500, h: int = 400) -> Page:
@@ -228,3 +236,296 @@ def test_dictionary_continuity_actions_and_completeness(tmp_path: Path) -> None:
     assert comp["resolved_count"] == 1
     assert comp["ready_for_handover"] is False
     assert comp["completeness_pct"] == round(100.0 * 100 / 102, 2)
+
+
+def _bold_page(pid: str, words: list[str]) -> Page:
+    lines: list[TextLine] = []
+    y = 40
+    for i, word in enumerate(words):
+        poly = [(50, y), (250, y), (250, y + 16), (50, y + 16)]
+        lines.append(
+            TextLine(
+                id=f"{pid}_l{i}",
+                text=word,
+                polygon=[tuple(p) for p in poly],
+                baseline=[(50, y + 16), (250, y + 16)],
+                styles=[ColorSpan(offset=0, length=len(word), kind="bold")],
+            )
+        )
+        y += 60
+    return Page(
+        id=pid,
+        image_filename=f"{pid}.png",
+        width=400,
+        height=400,
+        regions=[
+            TextRegion(
+                id=f"{pid}_r",
+                region_type="paragraph",
+                polygon=[(1, 1), (399, 1), (399, 399), (1, 399)],
+                lines=lines,
+            )
+        ],
+    )
+
+
+def test_prereform_headwords_and_end_of_page_chain_break() -> None:
+    assert _base_word("Ѣсть") == "есть"
+    assert _base_word("Іудея") == "иудея"
+    assert _base_word("Ѳеодоръ") == "феодоръ"
+
+    p1 = _bold_page("p1", ["Азъ", "Вѣдѣ"])
+    p2 = _bold_page("p2", ["Буки"])
+    report = detect_project_missed_text([(p1, None), (p2, None)], is_dictionary=True)
+    breaks = [c for c in report["cards"] if c["kind"] == "dict_chain_break"]
+    assert breaks
+    assert any("Вѣдѣ -> Буки" in c["reason"] for c in breaks)
+
+
+def _make_two_page_project(tmp_path: Path) -> tuple[TypolithProject, list[str]]:
+    project = TypolithProject.create_project(tmp_path / "proj", name="DictTest")
+    for i in (1, 2):
+        img_path = tmp_path / f"p{i}.png"
+        img = Image.new("RGB", (500, 300), (255, 255, 255))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle((50, 40, 250, 52), fill=(20, 20, 20))
+        draw.rectangle((80, 120, 260, 132), fill=(15, 15, 15))
+        img.save(img_path)
+        project.import_source(img_path)
+    pids = list(project.manifest.pages)
+    for pid in pids:
+        page = project.get_page(pid)
+        poly = [[50, 40], [250, 40], [250, 52], [50, 52]]
+        line = TextLine(
+            id=f"{pid}_l",
+            text="текст",
+            polygon=[tuple(p) for p in poly],
+            baseline=[(50, 52), (250, 52)],
+            status="verified",
+        )
+        page.regions = [
+            TextRegion(
+                id=f"{pid}_r",
+                region_type="paragraph",
+                polygon=[
+                    (1, 1),
+                    (page.width - 2, 1),
+                    (page.width - 2, page.height - 2),
+                    (1, page.height - 2),
+                ],
+                lines=[line],
+            )
+        ]
+        project.save_page(page)
+    return project, pids
+
+
+def test_exclusion_note_persistence_and_verified_coverage(tmp_path: Path) -> None:
+    project, _ = _make_two_page_project(tmp_path)
+    report = scan_project_missed_text(project)
+    cards = [c for c in report["cards"] if c["status"] == "open"]
+    assert cards
+    target = cards[0]
+
+    res = apply_missed_text_decision(
+        project, card_id=target["card_id"], action="exclude", note="stamp in margin"
+    )
+    comp = res["completeness"]
+    assert "verified_coverage_pct" in comp
+    exclusions = comp["exclusions"]
+    assert exclusions
+    assert any(e["note"] == "stamp in margin" for e in exclusions)
+
+    fresh = scan_project_missed_text(project, force=True)
+    fresh_card = next(c for c in fresh["cards"] if c["card_id"] == target["card_id"])
+    assert fresh_card["note"] == "stamp in margin"
+    assert fresh_card["status"] == "excluded"
+    assert any(
+        e["note"] == "stamp in margin" for e in fresh["completeness"].get("exclusions", [])
+    )
+
+
+def test_format_markdown_and_run_missed_text_cli(tmp_path: Path) -> None:
+    project, _ = _make_two_page_project(tmp_path)
+    report = scan_project_missed_text(project)
+    cards = [c for c in report["cards"] if c["status"] == "open"]
+    assert cards
+    apply_missed_text_decision(
+        project, card_id=cards[0]["card_id"], action="exclude", note="stamp in margin"
+    )
+
+    json_out = tmp_path / "out" / "report.json"
+    md_out = tmp_path / "out" / "report.md"
+    rc, md_text = run_missed_text_cli(
+        project.root,
+        is_dictionary=True,
+        json_out=json_out,
+        md_out=md_out,
+        as_json=False,
+    )
+    assert rc == 0
+    assert json_out.exists()
+    assert md_out.exists()
+    assert "Exclusions" in md_text
+    assert "completeness_pct" in md_text
+    assert md_out.read_text(encoding="utf-8") == md_text
+
+    rc2, json_text = run_missed_text_cli(
+        project.root, is_dictionary=True, refresh=False, as_json=True
+    )
+    assert rc2 == 0
+    parsed = json.loads(json_text)
+    assert parsed["cached"] is True
+
+    from typolith.cli import main as cli_main
+
+    cli_json = tmp_path / "cli_out" / "report.json"
+    cli_md = tmp_path / "cli_out" / "report.md"
+    assert (
+        cli_main(
+            [
+                "missed-text",
+                str(project.root),
+                "--dictionary",
+                "--json-out",
+                str(cli_json),
+                "--md-out",
+                str(cli_md),
+            ]
+        )
+        == 0
+    )
+    assert cli_json.exists()
+    assert cli_md.exists()
+
+
+def _dict_stress_page(
+    pid: str,
+    *,
+    top_bar: bool = False,
+    margin_note: bool = False,
+    clean_region: bool = False,
+    dropped: list[tuple[int, int, str]] | None = None,
+) -> tuple[Page, Image.Image, list[tuple[int, int, int, int]]]:
+    w, h = 640, 820
+    img = Image.new("RGB", (w, h), (246, 242, 232))
+    draw = ImageDraw.Draw(img)
+    rows = [90, 150, 210, 270, 330, 390, 450]
+    lines: list[TextLine] = []
+    for col, x in (("L", 70), ("R", 350)):
+        for ri, y in enumerate(rows):
+            box = (x, y, x + 220, y + 12)
+            draw.rectangle(box, fill=(24, 24, 24))
+            poly = [[box[0], box[1]], [box[2], box[1]], [box[2], box[3]], [box[0], box[3]]]
+            lines.append(
+                TextLine(
+                    id=f"{pid}_{col}{ri}",
+                    text="слово",
+                    polygon=[tuple(p) for p in poly],
+                    baseline=[(box[0], box[3]), (box[2], box[3])],
+                    status="verified",
+                )
+            )
+    regions = [
+        TextRegion(
+            id=f"{pid}_r",
+            region_type="paragraph",
+            polygon=[(1, 1), (w - 2, 1), (w - 2, h - 2), (1, h - 2)],
+            lines=lines,
+        )
+    ]
+    if top_bar:
+        draw.rectangle((40, 18, 590, 30), fill=(30, 30, 30))
+    if margin_note:
+        draw.rectangle((12, 340, 38, 410), fill=(20, 20, 20))
+    if clean_region:
+        regions.append(
+            TextRegion(
+                id=f"{pid}_clean",
+                region_type="paragraph",
+                polygon=[(80, 700), (300, 700), (300, 760), (80, 760)],
+                lines=[],
+            )
+        )
+    truth: list[tuple[int, int, int, int]] = []
+    for x, y, kind in dropped or []:
+        box = (x, y, x + 200, y + 12)
+        fill = (156, 74, 58) if kind == "cinnabar" else (18, 18, 18)
+        draw.rectangle(box, fill=fill)
+        truth.append(box)
+    page = Page(id=pid, image_filename=f"{pid}.png", width=w, height=h, regions=regions)
+    return page, img, truth
+
+
+def test_five_page_dictionary_stress_recall_and_fp() -> None:
+    specs = [
+        (
+            "p0",
+            [("L", 550, "dark", 80, 550), ("R", 550, "cinnabar", 360, 550),
+             ("L", 620, "dark", 80, 620), ("R", 620, "dark", 360, 620)],
+            True, False, False,
+        ),
+        (
+            "p1",
+            [("L", 550, "dark", 80, 550), ("R", 550, "dark", 360, 550),
+             ("L", 620, "dark", 80, 620)],
+            True, False, False,
+        ),
+        (
+            "p2",
+            [("L", 550, "dark", 80, 550), ("R", 550, "dark", 360, 550),
+             ("R", 620, "cinnabar", 360, 620)],
+            True, False, False,
+        ),
+        ("p3", [], False, False, True),
+        ("p4", [], False, True, True),
+    ]
+    pairs: list[tuple[Page, Image.Image]] = []
+    truths: list[tuple[str, tuple[int, int, int, int]]] = []
+    for pid, dropped, top_bar, margin_note, clean in specs:
+        page, img, truth = _dict_stress_page(
+            pid,
+            top_bar=top_bar,
+            margin_note=margin_note,
+            clean_region=clean,
+            dropped=[(x, y, kind) for _, _, kind, x, y in dropped],
+        )
+        pairs.append((page, img))
+        truths.extend((pid, box) for box in truth)
+
+    report = detect_project_missed_text(pairs, is_dictionary=True)
+    cards = report["cards"]
+    assert len(truths) == 10
+
+    def _matches(card: dict, box: tuple[int, int, int, int]) -> bool:
+        b = card["bbox"]
+        return b[0] <= box[0] and b[1] <= box[1] and b[2] >= box[2] and b[3] >= box[3]
+
+    hit = 0
+    for pid, box in truths:
+        if any(c["page_id"] == pid and _matches(c, box) for c in cards):
+            hit += 1
+    assert hit / len(truths) >= 0.90
+
+    margin_box = (12, 340, 38, 410)
+    margin_cards = [
+        c for c in cards if c["page_id"] == "p4" and c["kind"] == "marginalia" and _matches(c, margin_box)
+    ]
+    assert margin_cards
+    assert margin_cards[0]["repeat_group_id"] is None
+
+    all_truth = truths + [("p4", margin_box)]
+    fp = 0
+    for c in cards:
+        if c.get("repeat_group_id"):
+            continue
+        if any(c["page_id"] == pid and _matches(c, box) for pid, box in all_truth):
+            continue
+        fp += 1
+    assert fp / 5 <= 0.50
+
+    top_cards = [c for c in cards if c["page_id"] in {"p0", "p1", "p2"} and c["kind"] == "missed_line" and c["bbox"][1] <= 35]
+    assert len(top_cards) >= 3
+    rgids = {c["repeat_group_id"] for c in top_cards if c.get("repeat_group_id")}
+    assert rgids
+    assert len({c["page_id"] for c in top_cards if c.get("repeat_group_id") in rgids}) >= 3
