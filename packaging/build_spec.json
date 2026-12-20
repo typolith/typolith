@@ -1,7 +1,7 @@
 {
   "app_name": "Typolith",
   "package_name": "typolith",
-  "version": "0.4.12",
+  "version": "0.4.13",
   "entry_script": "src/typolith/desktop.py",
   "spec_file": "packaging/typolith.spec",
   "bundled_dirs": [
@@ -11,7 +11,7 @@
   ],
   "offline_install": true,
   "macos": {
-    "artifact": "Typolith-0.4.12-macos.dmg",
+    "artifact": "Typolith-0.4.13-macos.dmg",
     "bundle_id": "org.slovesitsa.typolith",
     "min_macos": "12.0",
     "arch": ["arm64", "x86_64"],
@@ -19,7 +19,7 @@
     "notary_profile_env": "APPLE_NOTARY_PROFILE"
   },
   "windows": {
-    "artifact": "Typolith-0.4.12-win64-setup.exe",
+    "artifact": "Typolith-0.4.13-win64-setup.exe",
     "min_windows": "10",
     "arch": "x86_64",
     "target_ram_gb": 8,
