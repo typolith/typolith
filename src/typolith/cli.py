@@ -37,7 +37,7 @@ from typolith.eval import (
     evaluate_against_reference,
     evaluate_verified_lines,
 )
-from typolith.exporters import export_project
+from typolith.exporters import export_merged_dictionary, export_project
 from typolith.fonts.registry import verify_bundled_fonts
 from typolith.proofread import (
     VALID_ALPHABET_PROFILES,
@@ -669,10 +669,20 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_sigla_map(path_str: str | None) -> dict[str, object] | None:
+    if not path_str:
+        return None
+    raw = json.loads(Path(path_str).read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Expected JSON object in --sigla-json file: {path_str}")
+    return raw
+
+
 def _cmd_export(args: argparse.Namespace) -> int:
     proj = TypolithProject.open_project(Path(args.project))
     targets = _resolve_target_pages(proj, args.pages) if args.pages else None
     font_p = Path(args.font) if args.font else None
+    sigla_map = _load_sigla_map(getattr(args, "sigla_json", None))
     summary = export_project(
         proj,
         fmt=args.format,
@@ -684,6 +694,12 @@ def _cmd_export(args: argparse.Namespace) -> int:
         paper=args.paper,
         include_ornaments=not args.no_ornaments,
         dehyphenate=args.dehyphenate,
+        include_polygons=bool(getattr(args, "include_polygons", False)),
+        dict_id=getattr(args, "dict_id", None),
+        volume=getattr(args, "volume", None),
+        source_url_template=getattr(args, "source_url_template", None),
+        source_iiif_url_template=getattr(args, "source_iiif_url_template", None),
+        sigla_map=sigla_map,
     )
     print(json.dumps({"format": args.format, **summary}, ensure_ascii=False, indent=2))
     return 0
@@ -1147,6 +1163,21 @@ def _cmd_dict_xrefs(args: argparse.Namespace) -> int:
         out_path.write_text(rendered if rendered.endswith("\n") else rendered + "\n", encoding="utf-8")
     else:
         print(rendered, end="" if rendered.endswith("\n") else "\n")
+    return 0
+
+
+def _cmd_dict_merge(args: argparse.Namespace) -> int:
+    if not args.out_json and not args.out_sqlite:
+        raise ValueError("Specify at least one of --out-json or --out-sqlite")
+    sigla_map = _load_sigla_map(args.sigla_json)
+    summary = export_merged_dictionary(
+        [Path(p) for p in args.inputs],
+        out_json=Path(args.out_json) if args.out_json else None,
+        out_sqlite=Path(args.out_sqlite) if args.out_sqlite else None,
+        dict_id=args.dict_id,
+        sigla_map=sigla_map,
+    )
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -2181,6 +2212,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Join end-of-line broken words in Markdown, DOCX, TEI, TEI Lex-0, and HTML Reader exports",
     )
+    p_ex.add_argument(
+        "--include-polygons",
+        action="store_true",
+        help="Include full line polygons and baselines in dict-json / dict-sqlite v2 exports",
+    )
+    p_ex.add_argument("--dict-id", default=None, help="Stable dictionary identifier for canonical_id (dict-json / dict-sqlite)")
+    p_ex.add_argument("--volume", default=None, help="Volume label for canonical_id and multi-volume merge")
+    p_ex.add_argument("--source-url-template", default=None, help="Source page URL template ({page_id}, {image_filename}, {index})")
+    p_ex.add_argument("--source-iiif-url-template", default=None, help="IIIF URL template ({page_id}, {image_filename}, {index})")
+    p_ex.add_argument("--sigla-json", default=None, help="Path to sigla dictionary JSON file for citation resolution")
     p_ex.set_defaults(func=_cmd_export)
 
     p_ev = sub.add_parser("eval", help="Compute honest CER with and without combining diacritics")
@@ -2448,6 +2489,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_dx.add_argument("--output", default=None, help="Optional output file path")
     p_dx.set_defaults(func=_cmd_dict_xrefs)
+
+    p_dm = sub.add_parser(
+        "dict-merge",
+        help="Merge multiple dictionary v2 JSON volumes with cross-volume reference resolution",
+    )
+    p_dm.add_argument("inputs", nargs="+", help="Input dictionary JSON volume files")
+    p_dm.add_argument("--out-json", default=None, help="Merged dictionary JSON output path")
+    p_dm.add_argument("--out-sqlite", default=None, help="Merged dictionary SQLite FTS5 output path")
+    p_dm.add_argument("--dict-id", default=None, help="Stable dictionary identifier for canonical_id")
+    p_dm.add_argument("--sigla-json", default=None, help="Optional sigla JSON file for citation resolution")
+    p_dm.set_defaults(func=_cmd_dict_merge)
 
     p_dap = sub.add_parser(
         "dict-autopilot",

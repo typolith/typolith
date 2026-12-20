@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import os
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .alto import build_alto_tree, export_alto
-from .dict_export import export_dictionary_json, export_dictionary_sqlite
+from .dict_export import (
+    export_dictionary_json,
+    export_dictionary_sqlite,
+    export_merged_dictionary,
+)
 from .docx_export import export_docx
 from .epub3 import export_epub3
 from .html_reader import export_html_reader
@@ -36,6 +41,12 @@ def export_project(
     include_ornaments: bool = True,
     dehyphenate: bool = False,
     dictionary_mode: bool = False,
+    include_polygons: bool = False,
+    dict_id: str | None = None,
+    volume: str | None = None,
+    source_url_template: str | None = None,
+    source_iiif_url_template: str | None = None,
+    sigla_map: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Dispatch export across supported archival, publishing, and training formats."""
     key = fmt.strip().lower()
@@ -65,11 +76,29 @@ def export_project(
         return export_tei_lex0(project, out_path=out_path, page_ids=page_ids, dehyphenate=dehyphenate)
     if key in {"dict-json", "dictionary-json"}:
         return export_dictionary_json(
-            project, out_path=out_path, page_ids=page_ids, dehyphenate=dehyphenate
+            project,
+            out_path=out_path,
+            page_ids=page_ids,
+            dehyphenate=dehyphenate,
+            include_polygons=include_polygons,
+            dict_id=dict_id,
+            volume=volume,
+            source_url_template=source_url_template,
+            source_iiif_url_template=source_iiif_url_template,
+            sigla_map=sigla_map,
         )
     if key in {"dict-sqlite", "dictionary-sqlite", "sqlite"}:
         return export_dictionary_sqlite(
-            project, out_path=out_path, page_ids=page_ids, dehyphenate=dehyphenate
+            project,
+            out_path=out_path,
+            page_ids=page_ids,
+            dehyphenate=dehyphenate,
+            include_polygons=include_polygons,
+            dict_id=dict_id,
+            volume=volume,
+            source_url_template=source_url_template,
+            source_iiif_url_template=source_iiif_url_template,
+            sigla_map=sigla_map,
         )
     if key in {"html-reader", "html", "reader"}:
         return export_html_reader(project, out_path=out_path, page_ids=page_ids, dehyphenate=dehyphenate)
@@ -182,6 +211,7 @@ __all__ = [
     "export_alto",
     "export_dictionary_json",
     "export_dictionary_sqlite",
+    "export_merged_dictionary",
     "export_docx",
     "export_dual_layer",
     "export_epub3",
