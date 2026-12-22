@@ -1125,3 +1125,49 @@ def build_neighbor_aware_crops(
             min_pad_bot=min_pad_bot,
         )
     return result
+
+
+def apply_normalized_crop_box(
+    image: Image.Image,
+    crop_box: Sequence[float],
+) -> tuple[Image.Image, tuple[int, int, int, int]]:
+    """Crop an image using normalized (x0, y0, x1, y1) bounds in [0.0, 1.0]."""
+    if len(crop_box) != 4:
+        raise ValueError(f"crop_box must contain exactly 4 values, got {len(crop_box)}")
+    try:
+        x0, y0, x1, y1 = (float(v) for v in crop_box)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("crop_box values must be finite numbers") from exc
+    if not all(math.isfinite(v) for v in (x0, y0, x1, y1)):
+        raise ValueError("crop_box values must be finite numbers")
+    if not (0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0):
+        raise ValueError(
+            f"crop_box must satisfy 0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1, got {(x0, y0, x1, y1)}"
+        )
+
+    w, h = image.size
+    if w < 1 or h < 1:
+        raise ValueError(f"image dimensions must be positive, got {(w, h)}")
+
+    px0 = max(0, min(w - 1, int(round(x0 * w))))
+    py0 = max(0, min(h - 1, int(round(y0 * h))))
+    px1 = max(px0 + 1, min(w, int(round(x1 * w))))
+    py1 = max(py0 + 1, min(h, int(round(y1 * h))))
+    crop_px = (px0, py0, px1, py1)
+    return image.crop(crop_px), crop_px
+
+
+def remap_bbox_from_crop(
+    bbox: Sequence[float],
+    crop_px: tuple[int, int, int, int],
+) -> tuple[float, float, float, float]:
+    """Map a bbox in cropped-image pixel coordinates back to full-page coordinates."""
+    if len(bbox) != 4:
+        raise ValueError(f"bbox must contain exactly 4 values, got {len(bbox)}")
+    px0, py0, _px1, _py1 = crop_px
+    return (
+        float(bbox[0]) + px0,
+        float(bbox[1]) + py0,
+        float(bbox[2]) + px0,
+        float(bbox[3]) + py0,
+    )

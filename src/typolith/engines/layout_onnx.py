@@ -1792,8 +1792,12 @@ class OnnxLayoutEngine:
         auto_raise_top: bool = True,
         *,
         page_image: Image.Image | None = None,
+        filter_noise: bool = False,
     ) -> list[TextRegion]:
+        loaded_rgb: Image.Image | None = None
         if page_image is not None:
+            if filter_noise:
+                loaded_rgb = page_image.convert("RGB")
             page_gray = np.asarray(page_image.convert("L"), dtype=np.uint8)
             tensor, scale_x, scale_y, resized_w, resized_h, orig_w, orig_h = preprocess_page_for_layout(
                 page_image,
@@ -1802,6 +1806,8 @@ class OnnxLayoutEngine:
             )
         else:
             with Image.open(image_path) as im:
+                if filter_noise:
+                    loaded_rgb = im.convert("RGB")
                 page_gray = np.asarray(im.convert("L"), dtype=np.uint8)
                 tensor, scale_x, scale_y, resized_w, resized_h, orig_w, orig_h = preprocess_page_for_layout(
                     im,
@@ -1913,5 +1919,10 @@ class OnnxLayoutEngine:
                 )
             )
             next_reg += 1
+
+        if filter_noise and loaded_rgb is not None:
+            from typolith.engines.noise_filter import filter_noise_regions
+
+            regions, _ = filter_noise_regions(regions, loaded_rgb)
 
         return regions

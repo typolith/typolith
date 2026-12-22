@@ -9,6 +9,16 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .alto import build_alto_tree, export_alto
+from .book_assembler import (
+    assemble_book,
+    classify_page_lines,
+    clean_ocr_line,
+    collect_running_headers,
+    fix_cyrillic_homoglyphs,
+    is_running_header,
+    join_book_lines,
+    normalize_header_key,
+)
 from .dict_export import (
     export_dictionary_json,
     export_dictionary_sqlite,
@@ -205,8 +215,12 @@ def export_dual_layer(
 __all__ = [
     "ExportPlugin",
     "SUPPORTED_PREVIEW_FORMATS",
+    "assemble_book",
     "build_alto_tree",
     "build_page_preview",
+    "classify_page_lines",
+    "clean_ocr_line",
+    "collect_running_headers",
     "discover_export_plugins",
     "export_alto",
     "export_dictionary_json",
@@ -225,8 +239,12 @@ __all__ = [
     "export_tei_lex0",
     "export_tei_xml",
     "find_unicode_font",
+    "fix_cyrillic_homoglyphs",
     "format_line_markdown",
     "get_export_plugin",
     "invoke_export_plugin",
+    "is_running_header",
+    "join_book_lines",
+    "normalize_header_key",
     "subset_font_for_text",
 ]
