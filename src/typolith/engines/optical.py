@@ -623,6 +623,27 @@ def _compute_tensor_content_span(
     return (float(pad_x) / total_w, float(pad_x + target_w) / total_w)
 
 
+def _u8_percentile_linear(arr_u8: np.ndarray, q: float) -> float:
+    """Compute exact linear-interpolated percentile over a uint8 array via histogram."""
+    flat = arr_u8.ravel()
+    n = int(flat.size)
+    if n == 0:
+        return 0.0
+    if n == 1:
+        return float(flat[0])
+    counts = np.bincount(flat, minlength=256)
+    cdf = np.cumsum(counts)
+    pos = (q / 100.0) * float(n - 1)
+    lo_rank = int(math.floor(pos))
+    hi_rank = lo_rank + 1 if lo_rank + 1 < n else lo_rank
+    frac = pos - float(lo_rank)
+    lo_val = int(np.searchsorted(cdf, lo_rank, side="right"))
+    if hi_rank == lo_rank or frac == 0.0:
+        return float(lo_val)
+    hi_val = int(np.searchsorted(cdf, hi_rank, side="right"))
+    return float(lo_val) + frac * float(hi_val - lo_val)
+
+
 def prepare_onnx_line_tensor(
     crop: Image.Image,
     meta: OnnxModelMeta,
@@ -640,16 +661,19 @@ def prepare_onnx_line_tensor(
     if normalize_dark:
         work_crop, _ = normalize_dark_crop(work_crop)
     mode = "L" if meta.channels == 1 else "RGB"
-    converted = work_crop.convert(mode)
+    converted = work_crop if work_crop.mode == mode else work_crop.convert(mode)
     cw, ch = converted.size
     target_h = meta.input_height
     scale = float(target_h) / float(max(1, ch))
     target_w = max(8, min(meta.max_width, int(round(cw * scale))))
     resized = converted.resize((target_w, target_h), Image.Resampling.BILINEAR)
-    arr = np.asarray(resized, dtype=np.float32) / 255.0
+    u8 = np.asarray(resized, dtype=np.uint8)
+    arr = u8.astype(np.float32) / np.float32(255.0)
     if meta.invert:
-        arr = 1.0 - arr
-    arr = (arr - float(meta.mean)) / float(meta.std)
+        arr = np.float32(1.0) - arr
+    mean_f = float(meta.mean)
+    std_f = float(meta.std)
+    arr = (arr - mean_f) / std_f
     pad_x = int(meta.pad_x)
     pad_y = int(meta.pad_y)
     right_extra = 0
@@ -661,15 +685,24 @@ def prepare_onnx_line_tensor(
     if pad_x > 0 or pad_y > 0 or right_extra > 0:
         pad_mode = getattr(meta, "pad_mode", "constant")
         if pad_mode == "edge_bg" and arr.size > 0:
-            q = 20.0 if meta.invert else 80.0
             if meta.channels == 1:
-                fill_val = float(np.percentile(arr, q))
+                v = _u8_percentile_linear(u8, 80.0) / 255.0
+                if meta.invert:
+                    v = 1.0 - v
+                fill_val = float((v - mean_f) / std_f)
                 arr = np.pad(arr, ((pad_y, pad_y), (pad_x, pad_x + right_extra)), mode="constant", constant_values=fill_val)
             else:
-                bg_vec = np.percentile(arr.reshape(-1, arr.shape[2]), q, axis=0).astype(np.float32)
+                n_ch = arr.shape[2]
+                bg_vals = []
+                for c in range(n_ch):
+                    vc = _u8_percentile_linear(u8[:, :, c], 80.0) / 255.0
+                    if meta.invert:
+                        vc = 1.0 - vc
+                    bg_vals.append((vc - mean_f) / std_f)
+                bg_vec = np.asarray(bg_vals, dtype=np.float32)
                 out_h = arr.shape[0] + 2 * pad_y
                 out_w = arr.shape[1] + 2 * pad_x + right_extra
-                padded = np.empty((out_h, out_w, arr.shape[2]), dtype=np.float32)
+                padded = np.empty((out_h, out_w, n_ch), dtype=np.float32)
                 padded[:, :, :] = bg_vec[None, None, :]
                 padded[pad_y : pad_y + arr.shape[0], pad_x : pad_x + arr.shape[1], :] = arr
                 arr = padded
@@ -1181,6 +1214,7 @@ class OnnxCtcOpticalEngine:
         power_mode: PowerMode = "normal",
         device: str = "auto",
         _allow_student: bool = True,
+        cascade_mode: str | None = None,
     ) -> None:
         try:
             import onnxruntime as ort
@@ -1395,7 +1429,11 @@ class OnnxCtcOpticalEngine:
             if (self.has_enc_feat_output and book_adapt_env in {"1", "true", "on", "yes"})
             else None
         )
-        cascade_env = os.environ.get("TYPOLITH_CASCADE_MODE", "").strip().lower()
+        cascade_env = (
+            str(cascade_mode)
+            if cascade_mode is not None
+            else os.environ.get("TYPOLITH_CASCADE_MODE", "")
+        ).strip().lower()
         if _allow_student and cascade_env not in {"off", "0", "false"}:
             stu_path = resolve_companion_student_path(resolved_model, self.meta)
             if stu_path is not None and stu_path.resolve() != resolved_model:
@@ -5407,6 +5445,7 @@ def load_optical_engine(
     kraken_bin: str | None = None,
     power_mode: PowerMode = "normal",
     device: str = "auto",
+    cascade_mode: str | None = None,
 ) -> OpticalEngine:
     """Instantiate an OpticalEngine from an ONNX or Kraken checkpoint path."""
     path = Path(model_path)
@@ -5417,6 +5456,7 @@ def load_optical_engine(
             meta_path=meta_path,
             power_mode=power_mode,
             device=device,
+            cascade_mode=cascade_mode,
         )
     if backend == "kraken" or (backend == "auto" and suffix in {".safetensors", ".mlmodel"}):
         return KrakenOpticalEngine(weights_path=path, kraken_bin=kraken_bin, device=device)

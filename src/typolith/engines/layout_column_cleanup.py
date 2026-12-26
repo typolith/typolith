@@ -1,10 +1,74 @@
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
 from PIL import Image
+
+
+def _uint8_lt_threshold(arr: np.ndarray, thr: float) -> np.ndarray:
+    """Exact equivalent of ``arr < thr`` without promoting uint8 arrays to float64."""
+    if arr.dtype != np.uint8:
+        return arr < thr
+    i_thr = int(math.ceil(thr))
+    if i_thr <= 0:
+        return np.zeros(arr.shape, dtype=bool)
+    if i_thr >= 256:
+        return np.ones(arr.shape, dtype=bool)
+    return arr < np.uint8(i_thr)
+
+
+def _fast_uint8_percentile(arr: np.ndarray, q: float) -> float:
+    """Exact linear-interpolated percentile for uint8 arrays via 256-bin histogram."""
+    if arr.dtype != np.uint8 or arr.size == 0:
+        return float(np.percentile(arr, q))
+    n = int(arr.size)
+    if n == 1:
+        return float(arr.flat[0])
+    if arr.ndim == 2 and arr.flags.c_contiguous:
+        counts: Sequence[int] = Image.fromarray(arr, mode="L").histogram()
+    elif arr.ndim == 2:
+        counts = Image.fromarray(np.ascontiguousarray(arr), mode="L").histogram()
+    else:
+        counts = np.bincount(np.ravel(arr), minlength=256).tolist()
+    pos = (float(q) / 100.0) * float(n - 1)
+    lo = int(np.floor(pos))
+    hi = int(np.ceil(pos))
+    target_lo = lo + 1
+    target_hi = hi + 1
+    acc = 0
+    v_lo = 255
+    v_hi = 255
+    found_lo = False
+    for val, c in enumerate(counts):
+        acc += c
+        if not found_lo and acc >= target_lo:
+            v_lo = val
+            found_lo = True
+            if lo == hi:
+                return float(v_lo)
+        if acc >= target_hi:
+            v_hi = val
+            break
+    if v_lo == v_hi:
+        return float(v_lo)
+    return float(v_lo) + (pos - float(lo)) * float(v_hi - v_lo)
+
+
+def _longest_true_run(ok: np.ndarray) -> tuple[int, int]:
+    """Return (start, end) of longest contiguous True run; earliest tie wins."""
+    if not ok.any():
+        return (0, 0)
+    padded = np.empty(ok.size + 2, dtype=np.bool_)
+    padded[0] = False
+    padded[1:-1] = ok
+    padded[-1] = False
+    starts = np.flatnonzero(~padded[:-1] & padded[1:])
+    ends = np.flatnonzero(padded[:-1] & ~padded[1:])
+    best_i = int(np.argmax(ends - starts))
+    return (int(starts[best_i]), int(ends[best_i]))
 
 
 def _bbox_from_points(pts: Any) -> tuple[int, int, int, int] | None:
@@ -22,6 +86,7 @@ def detect_virtual_column_gutters(
     scale_y: float,
     out_stride: int,
     existing_vert_seps_grid: Sequence[tuple[int, int, int, int]],
+    paper_p88: float | None = None,
 ) -> tuple[np.ndarray, list[tuple[int, int, int, int]], list[dict[str, float]]]:
     empty = (np.zeros_like(p_base, dtype=bool), [], [])
     if page_gray.ndim != 2:
@@ -59,8 +124,9 @@ def detect_virtual_column_gutters(
     if gx1 - gx0 < 8 or gy1 - gy0 < 8:
         return empty
     gray_block = gray[gy0:gy1, gx0:gx1]
-    block_bg = max(float(np.percentile(gray_block, 92.0)), float(np.percentile(page_gray, 88.0)))
-    dark = gray_block < min(205.0, block_bg * 0.80)
+    p88 = _fast_uint8_percentile(page_gray, 88.0) if paper_p88 is None else float(paper_p88)
+    block_bg = max(_fast_uint8_percentile(gray_block, 92.0), p88)
+    dark = _uint8_lt_threshold(gray_block, min(205.0, block_bg * 0.80))
 
     block_w = float(gx1 - gx0)
     block_h = float(gy1 - gy0)
@@ -74,63 +140,100 @@ def detect_virtual_column_gutters(
     y_mid = 0.5 * (gy0 + gy1)
     rows = np.arange(gy0, gy1)
     n_rows = rows.size
-    if n_rows < 8:
+    if n_rows < 8 or cxs.size == 0:
         return empty
     rel_y = (rows - y_mid) / max(1.0, block_h)
-    row_idx = np.arange(n_rows)[:, None]
-    offsets = np.arange(-hw, hw + 1)[None, :]
     k = min(15, n_rows)
     kernel = np.ones(k, dtype=np.float64) / float(k)
 
     candidates: list[tuple[float, float, float, float, float, int, int]] = []
-    max_x_local = dark.shape[1] - 1
-    for cx in cxs:
-        for dx in dxs:
-            xc = cx + dx * rel_y
-            xi_local = np.rint(xc).astype(np.int64) - gx0
-            strip_x = np.clip(xi_local[:, None] + offsets, 0, max_x_local)
-            frac = dark[row_idx, strip_x].mean(axis=1)
-            if float((frac < 0.02).mean()) < 0.60:
+    dark_w = dark.shape[1]
+    max_x_local = dark_w - 1
+    strip_w = 2 * hw + 1
+    frac_lut = np.arange(strip_w + 1, dtype=np.float64) / float(strip_w)
+    clean_idxs = np.flatnonzero(frac_lut < 0.02)
+    max_clean_count = int(clean_idxs[-1]) if clean_idxs.size > 0 else -1
+    flank_outer = max(4 * w_strip, int(round(0.14 * block_w)))
+    min_span_rows = 0.50 * block_h
+
+    rel_abs_max = float(np.abs(rel_y).max())
+    dx_abs_max = float(np.abs(dxs).max())
+    min_xi = int(np.floor(float(cxs.min()) - dx_abs_max * rel_abs_max)) - 1 - gx0
+    max_xi = int(np.ceil(float(cxs.max()) + dx_abs_max * rel_abs_max)) + 1 - gx0
+    j_min = min_xi - hw
+    j_max = max_xi + hw
+    pad_l = max(0, -j_min)
+    pad_r = max(0, j_max - max_x_local)
+    if pad_l or pad_r:
+        padded_dark = np.pad(dark, ((0, 0), (pad_l, pad_r)), mode="edge")
+    else:
+        padded_dark = dark
+    p_cs = np.empty((n_rows, padded_dark.shape[1] + 1), dtype=np.int32)
+    p_cs[:, 0] = 0
+    np.cumsum(padded_dark, axis=1, dtype=np.int32, out=p_cs[:, 1:])
+
+    span_x = max_xi - min_xi + 1
+    a0 = j_min + pad_l
+    strip_counts = p_cs[:, a0 + strip_w : a0 + strip_w + span_x] - p_cs[:, a0 : a0 + span_x]
+    if strip_w <= 255:
+        strip_counts = strip_counts.astype(np.uint8, copy=False)
+    raw_cs = p_cs[:, pad_l : pad_l + dark_w + 1] - p_cs[:, pad_l : pad_l + 1]
+    row_idx_1d = np.arange(n_rows)
+    cx_round_i = np.rint(cxs).astype(np.int64) - gx0
+    lh_bs = np.maximum(0, cx_round_i - w_strip)
+    rh_as = np.minimum(dark_w, cx_round_i + w_strip)
+    cxs_off = cxs - float(gx0 + min_xi)
+    row_flat_col = (row_idx_1d * span_x)[:, None]
+    strip_flat = strip_counts.ravel()
+    min_clean_rows = 0.60 * float(n_rows)
+
+    for dx in dxs:
+        dx_f = float(dx)
+        xi_off = np.rint(cxs_off + (dx_f * rel_y)[:, None]).astype(np.int64)
+        sc_mat = strip_flat[row_flat_col + xi_off]
+        if max_clean_count < 0:
+            continue
+        if max_clean_count == 0:
+            clean_counts = (sc_mat == 0).sum(axis=0, dtype=np.int32)
+        else:
+            clean_counts = (sc_mat <= max_clean_count).sum(axis=0, dtype=np.int32)
+        valid_js = np.flatnonzero(clean_counts >= min_clean_rows)
+        if valid_js.size == 0:
+            continue
+        for j_np in valid_js:
+            j = int(j_np)
+            cx = float(cxs[j])
+            lh_b = int(lh_bs[j])
+            rh_a = int(rh_as[j])
+            if lh_b <= 0 or rh_a >= dark_w:
                 continue
+            frac = frac_lut[sc_mat[:, j]]
             sm = np.convolve(frac, kernel, mode="same")
-            ok = sm < 0.04
-            best_span = (0, 0)
-            start = -1
-            for i in range(n_rows):
-                if ok[i]:
-                    if start < 0:
-                        start = i
-                elif start >= 0:
-                    if i - start > best_span[1] - best_span[0]:
-                        best_span = (start, i)
-                    start = -1
-            if start >= 0 and n_rows - start > best_span[1] - best_span[0]:
-                best_span = (start, n_rows)
-            s0, s1 = best_span
-            if s1 - s0 < 0.50 * block_h:
+            s0, s1 = _longest_true_run(sm < 0.04)
+            span_n = s1 - s0
+            if span_n < min_span_rows:
                 continue
-            s_rows = np.arange(s0, s1)[:, None]
-            s_xi = xi_local[s0:s1, None]
-            flank_outer = max(4 * w_strip, int(round(0.14 * block_w)))
-            left_band = dark[s_rows, np.clip(s_xi + np.arange(-flank_outer, -w_strip)[None, :], 0, max_x_local)]
-            right_band = dark[s_rows, np.clip(s_xi + np.arange(w_strip, flank_outer)[None, :], 0, max_x_local)]
-            span_n = max(1, s1 - s0)
-            if float(left_band.any(axis=1).sum()) / span_n < 0.25 or float(right_band.any(axis=1).sum()) / span_n < 0.25:
+            s_rows = row_idx_1d[s0:s1]
+            s_xi = xi_off[s0:s1, j] + min_xi
+            l_lo = np.clip(s_xi - flank_outer, 0, max_x_local)
+            l_hi = np.clip(s_xi - w_strip - 1, 0, max_x_local) + 1
+            if float((raw_cs[s_rows, l_hi] - raw_cs[s_rows, l_lo] > 0).sum()) / span_n < 0.25:
                 continue
-            lh_a, lh_b = 0, max(0, int(round(cx)) - w_strip - gx0)
-            rh_a, rh_b = min(dark.shape[1], int(round(cx)) + w_strip - gx0), dark.shape[1]
-            if lh_b <= lh_a or rh_b <= rh_a:
+            r_lo = np.clip(s_xi + w_strip, 0, max_x_local)
+            r_hi = np.clip(s_xi + flank_outer - 1, 0, max_x_local) + 1
+            if float((raw_cs[s_rows, r_hi] - raw_cs[s_rows, r_lo] > 0).sum()) / span_n < 0.25:
                 continue
-            lh = float(dark[s0:s1, lh_a:lh_b].any(axis=1).mean())
-            rh = float(dark[s0:s1, rh_a:rh_b].any(axis=1).mean())
+            lh = float((raw_cs[s0:s1, lh_b] > 0).mean())
+            rh = float((raw_cs[s0:s1, dark_w] - raw_cs[s0:s1, rh_a] > 0).mean())
             if lh < 0.28 or rh < 0.28:
                 continue
-            span_frac = float(s1 - s0) / max(1.0, block_h)
-            clean_full = float((frac < 0.02).mean())
+            span_frac = float(span_n) / max(1.0, block_h)
+            clean_full = float(clean_counts[j]) / float(n_rows)
             mean_frac = float(frac[s0:s1].mean())
-            candidates.append((span_frac, clean_full, mean_frac, float(cx), float(dx), int(s0), int(s1)))
+            candidates.append((span_frac, clean_full, mean_frac, cx, dx_f, int(s0), int(s1)))
     if not candidates:
         return empty
+    candidates.sort(key=lambda c: (c[3], c[4]))
 
     best_span = max(c[0] for c in candidates)
     span_tier = [c for c in candidates if c[0] >= best_span - 0.04]
@@ -222,6 +325,7 @@ def detect_ink_vertical_rule_barrier(
     scale_x: float,
     scale_y: float,
     out_stride: int,
+    paper_p88: float | None = None,
 ) -> tuple[np.ndarray, list[tuple[int, int, int, int]], list[dict[str, float]]]:
     empty = (np.zeros_like(p_base, dtype=bool), [], [])
     if page_gray.ndim != 2:
@@ -254,8 +358,9 @@ def detect_ink_vertical_rule_barrier(
     if gx1 - gx0 < 8 or gy1 - gy0 < 8:
         return empty
     gray_block = gray[gy0:gy1, gx0:gx1]
-    block_bg = max(float(np.percentile(gray_block, 92.0)), float(np.percentile(page_gray, 88.0)))
-    dark = gray_block < min(200.0, block_bg * 0.78)
+    p88 = _fast_uint8_percentile(page_gray, 88.0) if paper_p88 is None else float(paper_p88)
+    block_bg = max(_fast_uint8_percentile(gray_block, 92.0), p88)
+    dark = _uint8_lt_threshold(gray_block, min(200.0, block_bg * 0.78))
 
     block_w = float(gx1 - gx0)
     block_h = float(gy1 - gy0)
@@ -303,19 +408,7 @@ def detect_ink_vertical_rule_barrier(
     k = min(15, n_rows)
     kernel = np.ones(k, dtype=np.float64) / float(k)
     sm = np.convolve(rule_act, kernel, mode="same")
-    ok = sm >= 0.30
-    s0 = s1 = 0
-    start = -1
-    for i in range(n_rows):
-        if ok[i]:
-            if start < 0:
-                start = i
-        elif start >= 0:
-            if i - start > s1 - s0:
-                s0, s1 = start, i
-            start = -1
-    if start >= 0 and n_rows - start > s1 - s0:
-        s0, s1 = start, n_rows
+    s0, s1 = _longest_true_run(sm >= 0.30)
     if s1 - s0 < 0.45 * block_h:
         return empty
 
@@ -378,9 +471,11 @@ def split_pre_lines_at_virtual_gutters(
     gutters_orig: Sequence[dict[str, float]],
     page_gray: np.ndarray,
     orig_w: int,
+    paper_p88: float | None = None,
 ) -> list[dict[str, Any]]:
     if not gutters_orig or not pre_lines or page_gray.ndim != 2:
         return pre_lines
+    cached_p88: float | None = float(paper_p88) if paper_p88 is not None else None
     next_idx = max(int(pl["idx"]) for pl in pre_lines) + 1
     out: list[dict[str, Any]] = []
     for pl in pre_lines:
@@ -420,7 +515,9 @@ def split_pre_lines_at_virtual_gutters(
                 out.append(pl)
                 continue
             band = page_gray[y_lo:y_hi, sx0 : sx1 + 1]
-            bg = float(np.percentile(page_gray, 88.0))
+            if cached_p88 is None:
+                cached_p88 = _fast_uint8_percentile(page_gray, 88.0)
+            bg = cached_p88
             weights = np.maximum(0.0, bg - band.astype(np.float64)).sum(axis=0)
             if not np.any(weights > 0):
                 weights = (band < bg * 0.80).sum(axis=0).astype(np.float64)
@@ -498,7 +595,11 @@ def split_pre_lines_at_virtual_gutters(
     return out
 
 
-def detect_ink_vertical_rules(rgb_image: Image.Image, lines: Sequence[Any]) -> list[tuple[int, int, int, int]]:
+def detect_ink_vertical_rules(
+    rgb_image: Image.Image,
+    lines: Sequence[Any],
+    paper_p88: float | None = None,
+) -> list[tuple[int, int, int, int]]:
     gray = np.asarray(rgb_image.convert("L"), dtype=np.uint8)
     if gray.ndim != 2:
         return []
@@ -535,10 +636,9 @@ def detect_ink_vertical_rules(rgb_image: Image.Image, lines: Sequence[Any]) -> l
     y_bot = int(min(orig_h, ys1[sel].max()))
     if y_bot - y_top < 0.25 * orig_h:
         return []
-    bg = float(np.percentile(gray, 88.0))
+    bg = _fast_uint8_percentile(gray, 88.0) if paper_p88 is None else float(paper_p88)
     ink_thr = min(200.0, bg * 0.78)
-    dark = gray[y_top:y_bot, :] < ink_thr
-    n_rows = dark.shape[0]
+    n_rows = y_bot - y_top
     if n_rows < 8:
         return []
     wx0 = max(12, int(best_split - 0.06 * orig_w))
@@ -546,51 +646,123 @@ def detect_ink_vertical_rules(rgb_image: Image.Image, lines: Sequence[Any]) -> l
     if wx1 <= wx0:
         return []
     rows = np.arange(y_top, y_bot)
+    row_idx = np.arange(n_rows)
     y_mid = 0.5 * (y_top + y_bot)
     span = max(1.0, float(y_bot - y_top))
-    best_peak = -1.0
+    rel_y = (rows - y_mid) / span
+    dxs = np.linspace(-0.015 * orig_w, 0.015 * orig_w, 11)
+    max_shift_pad = int(math.ceil(0.015 * orig_w * float(np.abs(rel_y).max()))) + 2
+    scan_x0 = max(0, wx0 - max_shift_pad)
+    scan_x1 = min(orig_w, wx1 + max_shift_pad + 1)
+    dark_scan = np.ascontiguousarray(_uint8_lt_threshold(gray[y_top:y_bot, scan_x0:scan_x1], ink_thr))
+    scan_w = scan_x1 - scan_x0
+    dark_cs = np.empty((n_rows + 1, scan_w), dtype=np.int32)
+    dark_cs[0] = 0
+    np.cumsum(dark_scan, axis=0, dtype=np.int32, out=dark_cs[1:])
+    cols = np.arange(wx0, wx1 + 1, dtype=np.int64)
+    n_cols = cols.size
+    best_count = -1
     best_dx = 0.0
     best_x = 0
-    for dx in np.linspace(-0.015 * orig_w, 0.015 * orig_w, 11):
-        for x in range(wx0, wx1 + 1):
-            xc = x + dx * ((rows - y_mid) / span)
-            xi = np.clip(np.round(xc).astype(int), 0, orig_w - 1)
-            frac = float(dark[np.arange(n_rows), xi].mean())
-            if frac > best_peak:
-                best_peak = frac
-                best_dx = float(dx)
-                best_x = x
+    for dx in dxs:
+        dx_f = float(dx)
+        f = dx_f * rel_y
+        shift = np.round(f).astype(np.int64)
+        half_rows = np.flatnonzero(np.mod(f, 1.0) == 0.5)
+        col_sums = np.zeros(n_cols, dtype=np.int32)
+        if half_rows.size == 0:
+            if n_rows == 1:
+                xi = np.clip(cols + int(shift[0]), 0, orig_w - 1) - scan_x0
+                col_sums += dark_scan[0, xi]
+            else:
+                chg = np.flatnonzero(shift[1:] != shift[:-1]) + 1
+                bounds = np.empty(chg.size + 2, dtype=np.int64)
+                bounds[0] = 0
+                bounds[1:-1] = chg
+                bounds[-1] = n_rows
+                for bi in range(bounds.size - 1):
+                    r0 = int(bounds[bi])
+                    r1 = int(bounds[bi + 1])
+                    s = int(shift[r0])
+                    c0 = wx0 + s - scan_x0
+                    c1 = wx1 + s + 1 - scan_x0
+                    if c0 >= 0 and c1 <= scan_w:
+                        col_sums += dark_cs[r1, c0:c1] - dark_cs[r0, c0:c1]
+                    else:
+                        xi = np.clip(cols + s, 0, orig_w - 1) - scan_x0
+                        col_sums += dark_cs[r1, xi] - dark_cs[r0, xi]
+        else:
+            half_mask = np.zeros(n_rows, dtype=np.bool_)
+            half_mask[half_rows] = True
+            non_half = ~half_mask
+            if non_half.any():
+                nh_rows = row_idx[non_half]
+                nh_shift = shift[non_half]
+                for s_val in np.unique(nh_shift):
+                    s = int(s_val)
+                    sub_r = nh_rows[nh_shift == s_val]
+                    c0 = wx0 + s - scan_x0
+                    c1 = wx1 + s + 1 - scan_x0
+                    if c0 >= 0 and c1 <= scan_w:
+                        col_sums += dark_scan[sub_r, c0:c1].sum(axis=0, dtype=np.int32)
+                    else:
+                        xi = np.clip(cols + s, 0, orig_w - 1) - scan_x0
+                        col_sums += dark_scan[sub_r[:, None], xi[None, :]].sum(axis=0, dtype=np.int32)
+            for hr in half_rows.tolist():
+                xi = np.clip(np.round(cols + f[hr]).astype(np.int64), 0, orig_w - 1) - scan_x0
+                col_sums += dark_scan[hr, xi]
+        idx = int(np.argmax(col_sums))
+        cnt = int(col_sums[idx])
+        if cnt > best_count:
+            best_count = cnt
+            best_dx = dx_f
+            best_x = int(cols[idx])
+    best_peak = float(best_count) / float(n_rows)
     if best_peak < 0.55:
         return []
-    xc = best_x + best_dx * ((rows - y_mid) / span)
-    xi = np.clip(np.round(xc).astype(int), 0, orig_w - 1)
-    col_frac = dark[np.arange(n_rows), xi]
+    max_rule_w = max(12, int(0.008 * orig_w))
+    rx_pad = max_rule_w + max_shift_pad + 12
+    rx_lo_win = max(0, best_x - rx_pad)
+    rx_hi_win = min(orig_w, best_x + rx_pad + 1)
+    dark_local = _uint8_lt_threshold(gray[y_top:y_bot, rx_lo_win:rx_hi_win], ink_thr)
     rx0 = rx1 = best_x
     while rx0 - 1 >= 0:
-        xq = rx0 - 1 + best_dx * ((rows - y_mid) / span)
+        xq = rx0 - 1 + best_dx * rel_y
         xqi = np.clip(np.round(xq).astype(int), 0, orig_w - 1)
-        if float(dark[np.arange(n_rows), xqi].mean()) >= 0.35:
+        if int(xqi.min()) < rx_lo_win or int(xqi.max()) >= rx_hi_win:
+            break
+        if float(dark_local[row_idx, xqi - rx_lo_win].mean()) >= 0.35:
             rx0 -= 1
+            if rx1 - rx0 + 1 > max_rule_w:
+                return []
         else:
             break
     while rx1 + 1 < orig_w:
-        xq = rx1 + 1 + best_dx * ((rows - y_mid) / span)
+        xq = rx1 + 1 + best_dx * rel_y
         xqi = np.clip(np.round(xq).astype(int), 0, orig_w - 1)
-        if float(dark[np.arange(n_rows), xqi].mean()) >= 0.35:
+        if int(xqi.min()) < rx_lo_win or int(xqi.max()) >= rx_hi_win:
+            break
+        if float(dark_local[row_idx, xqi - rx_lo_win].mean()) >= 0.35:
             rx1 += 1
+            if rx1 - rx0 + 1 > max_rule_w:
+                return []
         else:
             break
     rule_w = rx1 - rx0 + 1
-    if rule_w < 1 or rule_w > max(12, int(0.008 * orig_w)):
+    if rule_w < 1 or rule_w > max_rule_w:
         return []
     for a, b in ((max(0, rx0 - 10), max(0, rx0 - 2)), (min(orig_w, rx1 + 2), min(orig_w, rx1 + 10))):
         if b <= a:
             continue
-        cols = np.arange(a, b)
-        xq = cols[None, :] + best_dx * ((rows[:, None] - y_mid) / span)
+        f_cols = np.arange(a, b)
+        xq = f_cols[None, :] + best_dx * rel_y[:, None]
         xqi = np.clip(np.round(xq).astype(int), 0, orig_w - 1)
-        if float(dark[np.arange(n_rows)[:, None], xqi].mean()) > 0.18:
-            return []
+        if int(xqi.min()) >= rx_lo_win and int(xqi.max()) < rx_hi_win:
+            if float(dark_local[row_idx[:, None], xqi - rx_lo_win].mean()) > 0.18:
+                return []
+        else:
+            if float(_uint8_lt_threshold(gray[y_top:y_bot, :][row_idx[:, None], xqi], ink_thr).mean()) > 0.18:
+                return []
     min_rx0 = int(min(rx0, rx0 + best_dx * ((y_top - y_mid) / span), rx0 + best_dx * ((y_bot - y_mid) / span)))
     max_rx1 = int(max(rx1, rx1 + best_dx * ((y_top - y_mid) / span), rx1 + best_dx * ((y_bot - y_mid) / span)))
     return [(max(0, min_rx0), y_top, min(orig_w, max_rx1), y_bot)]
@@ -703,8 +875,9 @@ def filter_bleedthrough_ghost_lines(
         if x1 <= x0 or y1 <= y0:
             contrasts.append(None)
             continue
-        patch = page_gray[y0:y1, x0:x1].astype(np.float64)
-        local_bg = float(np.percentile(patch, 85.0))
+        raw_patch = page_gray[y0:y1, x0:x1]
+        local_bg = _fast_uint8_percentile(raw_patch, 85.0)
+        patch = raw_patch.astype(np.float64)
         contrasts.append(float(np.percentile(np.maximum(0.0, local_bg - patch), 97.5)))
     valid = [c for c in contrasts if c is not None]
     if not valid:

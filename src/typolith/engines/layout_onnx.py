@@ -15,8 +15,14 @@ from typing import Any, Sequence
 import numpy as np
 from PIL import Image
 
+try:
+    import cv2 as _cv2
+except ImportError:
+    _cv2 = None
+
 from typolith.engines.geometry import raise_polygon_top
 from typolith.engines.layout_column_cleanup import (
+    _fast_uint8_percentile,
     detect_ink_vertical_rule_barrier,
     detect_virtual_column_gutters,
     filter_bleedthrough_ghost_lines,
@@ -245,8 +251,8 @@ def preprocess_page_for_layout(
     return tensor, scale_x, scale_y, resized_w, resized_h, orig_w, orig_h
 
 
-def connected_components_2d(mask: np.ndarray) -> tuple[np.ndarray, int]:
-    """Fast pure-NumPy 8-connected components via scanline run-length union-find."""
+def _connected_components_2d_python(mask: np.ndarray) -> tuple[np.ndarray, int]:
+    """Pure-NumPy 8-connected components via scanline run-length union-find."""
     h, w = mask.shape
     if not np.any(mask):
         return np.zeros((h, w), dtype=np.int32), 0
@@ -314,6 +320,21 @@ def connected_components_2d(mask: np.ndarray) -> tuple[np.ndarray, int]:
                 next_lbl += 1
             labels[y, s : e + 1] = lbl
     return labels, next_lbl - 1
+
+
+def connected_components_2d(mask: np.ndarray) -> tuple[np.ndarray, int]:
+    """8-connected components via OpenCV when available, pure-NumPy fallback otherwise."""
+    h, w = mask.shape
+    if mask.size == 0 or not np.any(mask):
+        return np.zeros((h, w), dtype=np.int32), 0
+    if _cv2 is not None:
+        if mask.dtype == np.bool_ or mask.dtype == np.uint8:
+            u8 = np.ascontiguousarray(mask, dtype=np.uint8)
+        else:
+            u8 = np.ascontiguousarray(mask != 0, dtype=np.uint8)
+        num_labels, labels = _cv2.connectedComponents(u8, connectivity=8, ltype=_cv2.CV_32S)
+        return labels, int(num_labels - 1)
+    return _connected_components_2d_python(mask)
 
 
 def _point_line_dist(pt: tuple[float, float], a: tuple[float, float], b: tuple[float, float]) -> float:
@@ -976,12 +997,13 @@ def _snap_line_endpoints_to_ink(
     vert_seps_orig: list[tuple[int, int, int, int]],
     orig_w: int,
     orig_h: int,
+    paper_p88: float | None = None,
 ) -> None:
     """Snap clipped left/right line endpoints onto adjacent glyph ink without crossing column rules."""
     if not built_lines or page_gray.ndim != 2 or page_gray.shape != (orig_h, orig_w):
         return
 
-    global_bg = float(np.percentile(page_gray, 88.0))
+    global_bg = _fast_uint8_percentile(page_gray, 88.0) if paper_p88 is None else float(paper_p88)
     n_lines = len(built_lines)
 
     for i in range(n_lines):
@@ -1002,7 +1024,7 @@ def _snap_line_endpoints_to_ink(
         by0 = max(0, int(round(ly_med - r_avg)))
         by1 = min(orig_h, int(round(ly_med + max(4.0, float(ln["desc_avg"])))))
         if by1 > by0 and lx_body1 > lx_body0:
-            local_bg = float(np.percentile(page_gray[by0:by1, lx_body0:lx_body1], 85.0))
+            local_bg = _fast_uint8_percentile(page_gray[by0:by1, lx_body0:lx_body1], 85.0)
         else:
             local_bg = global_bg
         ink_thr = max(40.0, min(205.0, min(global_bg, local_bg) * 0.78))
@@ -1216,10 +1238,13 @@ def vectorize_layout(
     ]
     ink_vert_seps_orig = list(vert_seps_orig)
     v_gutters_orig: list[dict[str, float]] = []
+    paper_p88: float | None = None
     if page_gray is not None:
+        if page_gray.ndim == 2 and page_gray.size > 0:
+            paper_p88 = _fast_uint8_percentile(page_gray, 88.0)
         eff_vert_seps_grid = list(vert_seps_grid)
         r_barrier, r_seps_grid, r_gutters_orig = detect_ink_vertical_rule_barrier(
-            page_gray, p_base, scale_x, scale_y, out_stride
+            page_gray, p_base, scale_x, scale_y, out_stride, paper_p88=paper_p88
         )
         if r_seps_grid:
             barrier = barrier | r_barrier
@@ -1237,7 +1262,7 @@ def vectorize_layout(
             eff_vert_seps_grid.extend(r_seps_grid)
             v_gutters_orig.extend(r_gutters_orig)
         v_barrier, v_seps_grid, vg_orig = detect_virtual_column_gutters(
-            page_gray, p_base, scale_x, scale_y, out_stride, eff_vert_seps_grid
+            page_gray, p_base, scale_x, scale_y, out_stride, eff_vert_seps_grid, paper_p88=paper_p88
         )
         if v_seps_grid:
             barrier = barrier | v_barrier
@@ -1383,7 +1408,9 @@ def vectorize_layout(
         )
 
     if page_gray is not None and v_gutters_orig:
-        pre_lines = split_pre_lines_at_virtual_gutters(pre_lines, v_gutters_orig, page_gray, orig_w)
+        pre_lines = split_pre_lines_at_virtual_gutters(
+            pre_lines, v_gutters_orig, page_gray, orig_w, paper_p88=paper_p88
+        )
 
     pre_lines = _deduplicate_overlapping_baselines(pre_lines)
 
@@ -1434,6 +1461,7 @@ def vectorize_layout(
             vert_seps_orig=vert_seps_orig,
             orig_w=orig_w,
             orig_h=orig_h,
+            paper_p88=paper_p88,
         )
         built_lines = filter_bleedthrough_ghost_lines(built_lines, page_gray)
 

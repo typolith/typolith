@@ -146,6 +146,27 @@ def _load_style_meta(model_path: Path) -> dict[str, Any]:
     return {}
 
 
+def _u8_percentile_linear(arr_u8: np.ndarray, q: float) -> float:
+    """Compute exact linear-interpolated percentile over a uint8 array via histogram."""
+    flat = arr_u8.ravel()
+    n = int(flat.size)
+    if n == 0:
+        return 0.0
+    if n == 1:
+        return float(flat[0])
+    counts = np.bincount(flat, minlength=256)
+    cdf = np.cumsum(counts)
+    pos = (q / 100.0) * float(n - 1)
+    lo_rank = int(math.floor(pos))
+    hi_rank = lo_rank + 1 if lo_rank + 1 < n else lo_rank
+    frac = pos - float(lo_rank)
+    lo_val = int(np.searchsorted(cdf, lo_rank, side="right"))
+    if hi_rank == lo_rank or frac == 0.0:
+        return float(lo_val)
+    hi_val = int(np.searchsorted(cdf, hi_rank, side="right"))
+    return float(lo_val) + frac * float(hi_val - lo_val)
+
+
 def preprocess_line_strip(
     crop: Image.Image,
     *,
@@ -158,7 +179,7 @@ def preprocess_line_strip(
 
     Returns ``(tensor_nchw, new_w, padded_w, ink_left, ink_right)``.
     """
-    rgb_img = crop.convert("RGB")
+    rgb_img = crop if crop.mode == "RGB" else crop.convert("RGB")
     orig_w, orig_h = rgb_img.size
     if orig_w <= 0 or orig_h <= 0:
         raise ValueError(f"Invalid line crop dimensions: {orig_w}x{orig_h}")
@@ -169,20 +190,25 @@ def preprocess_line_strip(
     arr = np.asarray(resized, dtype=np.uint8)
 
     bg_sample = arr[::2, ::2] if (arr.shape[0] * arr.shape[1] > 4096) else arr
-    bg_rgb = np.percentile(bg_sample.reshape(-1, 3), 82.0, axis=0)
-    bg_u8 = np.clip(np.rint(bg_rgb), 0, 255).astype(np.uint8)
+    bg_r = _u8_percentile_linear(bg_sample[:, :, 0], 82.0)
+    bg_g = _u8_percentile_linear(bg_sample[:, :, 1], 82.0)
+    bg_b = _u8_percentile_linear(bg_sample[:, :, 2], 82.0)
+    bg_u8 = (
+        int(min(255, max(0, round(bg_r)))),
+        int(min(255, max(0, round(bg_g)))),
+        int(min(255, max(0, round(bg_b)))),
+    )
 
     padded_w = max(32, ((new_w + width_multiple - 1) // width_multiple) * width_multiple)
-    canvas = np.empty((target_height, padded_w, 3), dtype=np.uint8)
-    canvas[:, :, :] = bg_u8[None, None, :]
-    canvas[:, :new_w, :] = arr
 
-    arr_i = arr.astype(np.int16)
-    r, g, b = arr_i[:, :, 0], arr_i[:, :, 1], arr_i[:, :, 2]
-    lum = 0.299 * r + 0.587 * g + 0.114 * b
-    bg_lum = float(0.299 * bg_rgb[0] + 0.587 * bg_rgb[1] + 0.114 * bg_rgb[2])
-    red_ink = (r - np.maximum(g, b) > 28) & (r > 90)
-    dark_ink = lum < (bg_lum - 30.0)
+    arr_f = arr.astype(np.float32)
+    r_f = arr_f[:, :, 0]
+    g_f = arr_f[:, :, 1]
+    b_f = arr_f[:, :, 2]
+    lum = np.float32(0.299) * r_f + np.float32(0.587) * g_f + np.float32(0.114) * b_f
+    bg_lum = np.float32(0.299 * bg_r + 0.587 * bg_g + 0.114 * bg_b)
+    red_ink = (r_f - np.maximum(g_f, b_f) > np.float32(28.0)) & (r_f > np.float32(90.0))
+    dark_ink = lum < (bg_lum - np.float32(30.0))
     col_ink = np.any(red_ink | dark_ink, axis=0)
     ink_cols = np.flatnonzero(col_ink)
     if ink_cols.size >= 2:
@@ -192,10 +218,15 @@ def preprocess_line_strip(
         ink_left = 0
         ink_right = new_w
 
-    mean_arr = np.asarray(norm_mean, dtype=np.float32).reshape(1, 1, 3)
-    std_arr = np.asarray(norm_std, dtype=np.float32).reshape(1, 1, 3)
-    norm = (canvas.astype(np.float32) / 255.0 - mean_arr) / np.maximum(std_arr, 1e-6)
-    tensor = np.transpose(norm, (2, 0, 1))[None, :, :, :].copy()
+    inv_255 = np.float32(1.0 / 255.0)
+    tensor = np.empty((1, 3, target_height, padded_w), dtype=np.float32)
+    for c in range(3):
+        m_c = np.float32(norm_mean[c])
+        s_c = np.float32(max(float(norm_std[c]), 1e-6))
+        ch_out = tensor[0, c]
+        ch_out[:, :new_w] = (arr_f[:, :, c] / np.float32(255.0) - m_c) / s_c
+        if padded_w > new_w:
+            ch_out[:, new_w:] = np.float32((float(bg_u8[c]) * float(inv_255) - float(m_c)) / float(s_c))
     return tensor, new_w, padded_w, ink_left, ink_right
 
 

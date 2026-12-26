@@ -14,6 +14,8 @@ import tempfile
 import threading
 import unicodedata
 from collections import Counter, OrderedDict, defaultdict
+from functools import lru_cache
+from operator import itemgetter
 from pathlib import Path
 from typing import Iterable, Literal, NamedTuple, Sequence
 
@@ -485,12 +487,12 @@ def compute_structural_penalty(
     return float(penalty)
 
 
-def alphabet_script_count(alphabet: Sequence[str], *, blank_index: int = 0) -> int:
-    """Return how many of Cyrillic/Latin/Greek have at least 3 distinct base letters in ``alphabet``."""
+@lru_cache(maxsize=64)
+def _alphabet_script_count_cached(alphabet_key: tuple[str, ...], blank_index: int) -> int:
     cyr: set[str] = set()
     lat: set[str] = set()
     grc: set[str] = set()
-    for idx, tok in enumerate(alphabet):
+    for idx, tok in enumerate(alphabet_key):
         if idx == blank_index:
             continue
         norm = unicodedata.normalize("NFC", str(tok))
@@ -507,43 +509,29 @@ def alphabet_script_count(alphabet: Sequence[str], *, blank_index: int = 0) -> i
     return int(len(cyr) >= 3) + int(len(lat) >= 3) + int(len(grc) >= 3)
 
 
-_ROMAN_WORD_RE = re.compile(r"^[IVXLCDM]+$")
+def alphabet_script_count(alphabet: Sequence[str], *, blank_index: int = 0) -> int:
+    """Return how many of Cyrillic/Latin/Greek have at least 3 distinct base letters in ``alphabet``."""
+    return _alphabet_script_count_cached(tuple(alphabet), int(blank_index))
 
 
-def apply_word_script_logit_mask(
-    logits: np.ndarray,
-    alphabet: Sequence[str],
-    *,
-    blank_index: int = 0,
-    threshold: float = 0.68,
-) -> np.ndarray:
-    """Suppress minority-script letter logits inside confidently single-script word spans."""
-    if threshold <= 0.0:
-        return logits
-    arr_in = np.asarray(logits, dtype=np.float32)
-    if arr_in.size == 0:
-        return logits
-    if alphabet_script_count(alphabet, blank_index=blank_index) < 2:
-        return logits
-    if arr_in.ndim == 3:
-        if arr_in.shape[0] != 1:
-            return logits
-        arr = arr_in[0]
-        out_shape = arr_in.shape
-    elif arr_in.ndim == 2:
-        arr = arr_in
-        out_shape = None
-    else:
-        return logits
-    if arr.shape[0] == 0 or arr.shape[1] == 0:
-        return logits
-
-    n_classes = int(arr.shape[1])
+@lru_cache(maxsize=64)
+def _alphabet_script_tables_cached(
+    alphabet_key: tuple[str, ...], blank_index: int, n_classes: int
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    frozenset[int],
+    frozenset[int],
+    tuple[np.ndarray, np.ndarray, np.ndarray],
+    dict[int, str],
+]:
     cyr_idx: list[int] = []
     lat_idx: list[int] = []
     grc_idx: list[int] = []
     sep_idx: list[int] = []
-    for idx, tok in enumerate(alphabet):
+    first_char_by_cls: dict[int, str] = {}
+    for idx, tok in enumerate(alphabet_key):
         if idx == blank_index or idx >= n_classes:
             continue
         norm = unicodedata.normalize("NFC", str(tok))
@@ -554,6 +542,7 @@ def apply_word_script_logit_mask(
         if cat in ("Mn", "Me"):
             continue
         if cat.startswith("L"):
+            first_char_by_cls[idx] = ch
             if _is_cyrillic_char(ch):
                 cyr_idx.append(idx)
             elif _is_latin_char(ch):
@@ -564,78 +553,220 @@ def apply_word_script_logit_mask(
         if ch.isspace() or ch.isdigit() or cat.startswith(("P", "S", "Z")):
             sep_idx.append(idx)
 
-    letter_idx = cyr_idx + lat_idx + grc_idx
-    if not letter_idx:
-        return logits
-    letter_set = set(letter_idx)
-    sep_set = set(sep_idx)
+    cyr_arr = np.asarray(cyr_idx, dtype=np.int64)
+    lat_arr = np.asarray(lat_idx, dtype=np.int64)
+    grc_arr = np.asarray(grc_idx, dtype=np.int64)
+    other_0 = np.asarray(lat_idx + grc_idx, dtype=np.int64)
+    other_1 = np.asarray(cyr_idx + grc_idx, dtype=np.int64)
+    other_2 = np.asarray(cyr_idx + lat_idx, dtype=np.int64)
+    for a in (cyr_arr, lat_arr, grc_arr, other_0, other_1, other_2):
+        a.flags.writeable = False
+    letter_set = frozenset(cyr_idx + lat_idx + grc_idx)
+    sep_set = frozenset(sep_idx)
+    return (
+        cyr_arr,
+        lat_arr,
+        grc_arr,
+        sep_set,
+        letter_set,
+        (other_0, other_1, other_2),
+        first_char_by_cls,
+    )
 
-    probs = _softmax(arr)
-    argmax = np.argmax(probs, axis=-1)
+
+_ROMAN_WORD_RE = re.compile(r"^[IVXLCDM]+$")
+
+
+def _softmax_and_log_softmax(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    shifted = arr - np.max(arr, axis=-1, keepdims=True)
+    exps = np.exp(shifted)
+    sum_exp = np.maximum(np.sum(exps, axis=-1, keepdims=True), 1e-12)
+    probs = exps / sum_exp
+    log_probs = shifted - np.log(sum_exp)
+    return probs, log_probs
+
+
+def _apply_word_script_mask_core(
+    logits: np.ndarray,
+    alphabet: Sequence[str],
+    *,
+    blank_index: int = 0,
+    threshold: float = 0.68,
+    compute_log_probs: bool = False,
+    temperature: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
+    temp = max(1e-3, float(temperature))
+    if threshold <= 0.0:
+        if compute_log_probs:
+            p, lp = _to_probs_and_log_probs(logits, temperature=temp)
+            return logits, p, lp
+        return logits, None, None
+    arr_in = np.asarray(logits, dtype=np.float32)
+    if arr_in.size == 0:
+        if compute_log_probs:
+            p, lp = _to_probs_and_log_probs(logits, temperature=temp)
+            return logits, p, lp
+        return logits, None, None
+    alpha_key = tuple(alphabet)
+    if _alphabet_script_count_cached(alpha_key, int(blank_index)) < 2:
+        if compute_log_probs:
+            p, lp = _to_probs_and_log_probs(arr_in, temperature=temp)
+            return arr_in, p, lp
+        return logits, None, None
+    if arr_in.ndim == 3:
+        if arr_in.shape[0] != 1:
+            if compute_log_probs:
+                p, lp = _to_probs_and_log_probs(arr_in, temperature=temp)
+                return arr_in, p, lp
+            return logits, None, None
+        arr = arr_in[0]
+        out_shape = arr_in.shape
+    elif arr_in.ndim == 2:
+        arr = arr_in
+        out_shape = None
+    else:
+        if compute_log_probs:
+            p, lp = _to_probs_and_log_probs(arr_in, temperature=temp)
+            return arr_in, p, lp
+        return logits, None, None
+    if arr.shape[0] == 0 or arr.shape[1] == 0:
+        if compute_log_probs:
+            p, lp = _to_probs_and_log_probs(arr_in, temperature=temp)
+            return arr_in, p, lp
+        return logits, None, None
+
+    n_classes = int(arr.shape[1])
+    (
+        cyr_idx,
+        lat_idx,
+        grc_idx,
+        sep_set,
+        letter_set,
+        other_by_dom,
+        first_char_by_cls,
+    ) = _alphabet_script_tables_cached(alpha_key, int(blank_index), n_classes)
+    if not letter_set:
+        if compute_log_probs:
+            p, lp = _to_probs_and_log_probs(arr, temperature=temp)
+            return arr, p, lp
+        return logits, None, None
+
+    if compute_log_probs and temp == 1.0:
+        arr_min = float(arr.min())
+        arr_max = float(arr.max())
+        input_is_probs = bool(
+            arr_min >= -1e-5
+            and arr_max <= 1.0 + 1e-5
+            and np.allclose(arr.sum(axis=-1), 1.0, atol=1e-2)
+        )
+        probs, log_probs = _softmax_and_log_softmax(arr)
+    else:
+        input_is_probs = False
+        probs = _softmax(arr)
+        log_probs = None
+
+    argmax_list = np.argmax(probs, axis=-1).tolist()
     t_len = int(arr.shape[0])
-    out = arr.copy()
+    out: np.ndarray | None = None
+    modified_spans: list[tuple[int, int]] = []
 
     spans: list[tuple[int, int]] = []
     span_start = 0
     for t in range(t_len):
-        if int(argmax[t]) in sep_set:
+        if argmax_list[t] in sep_set:
             if t > span_start:
                 spans.append((span_start, t))
             span_start = t + 1
     if span_start < t_len:
         spans.append((span_start, t_len))
 
+    has_cyr = cyr_idx.size > 0
+    has_lat = lat_idx.size > 0
+    has_grc = grc_idx.size > 0
     for t0, t1 in spans:
         runs: list[int] = []
+        letter_frames: list[int] = []
         t = t0
         while t < t1:
-            cls = int(argmax[t])
+            cls = argmax_list[t]
             if cls not in letter_set:
                 t += 1
                 continue
             runs.append(cls)
+            letter_frames.append(t)
             t += 1
-            while t < t1 and int(argmax[t]) == cls:
+            while t < t1 and argmax_list[t] == cls:
+                letter_frames.append(t)
                 t += 1
         if len(runs) < 2:
             continue
-        word_chars: list[str] = []
-        for cls in runs:
-            tok = unicodedata.normalize("NFC", str(alphabet[cls]))
-            if tok:
-                word_chars.append(tok[0])
-        word_str = "".join(word_chars)
-        if _ROMAN_WORD_RE.match(word_str):
+        word_chars = [first_char_by_cls[cls] for cls in runs if cls in first_char_by_cls]
+        if _ROMAN_WORD_RE.match("".join(word_chars)):
             continue
-
-        letter_frames = [ft for ft in range(t0, t1) if int(argmax[ft]) in letter_set]
         if not letter_frames:
             continue
-        frame_arr = np.asarray(letter_frames, dtype=np.int64)
-        frame_probs = probs[frame_arr]
-        s_cyr = float(frame_probs[:, cyr_idx].sum()) if cyr_idx else 0.0
-        s_lat = float(frame_probs[:, lat_idx].sum()) if lat_idx else 0.0
-        s_grc = float(frame_probs[:, grc_idx].sum()) if grc_idx else 0.0
+        frame_probs = probs[letter_frames]
+        s_cyr = float(frame_probs[:, cyr_idx].sum()) if has_cyr else 0.0
+        s_lat = float(frame_probs[:, lat_idx].sum()) if has_lat else 0.0
+        s_grc = float(frame_probs[:, grc_idx].sum()) if has_grc else 0.0
         s_tot = s_cyr + s_lat + s_grc
         if s_tot <= 0.0:
             continue
-        scores = (s_cyr, s_lat, s_grc)
-        s_max = max(scores)
+        if s_cyr >= s_lat and s_cyr >= s_grc:
+            dom = 0
+            s_max = s_cyr
+        elif s_lat >= s_grc:
+            dom = 1
+            s_max = s_lat
+        else:
+            dom = 2
+            s_max = s_grc
         if (s_max / s_tot) < threshold:
             continue
-        dom = scores.index(s_max)
-        script_lists = (cyr_idx, lat_idx, grc_idx)
-        other_idx: list[int] = []
-        for s_i, idxs in enumerate(script_lists):
-            if s_i != dom:
-                other_idx.extend(idxs)
-        if not other_idx:
+        other_idx = other_by_dom[dom]
+        if other_idx.size == 0:
             continue
+        if out is None:
+            out = arr.copy()
         out[t0:t1, other_idx] = -1e9
+        if log_probs is not None:
+            modified_spans.append((t0, t1))
 
-    if out_shape is not None:
-        return out.reshape(out_shape).astype(np.float32, copy=False)
-    return out.astype(np.float32, copy=False)
+    final_arr = out if out is not None else arr
+    if out_shape is not None and not compute_log_probs:
+        return final_arr.reshape(out_shape).astype(np.float32, copy=False), None, None
+
+    if compute_log_probs:
+        if temp != 1.0 or input_is_probs:
+            p_out, lp_out = _to_probs_and_log_probs(final_arr, temperature=temp)
+            return final_arr.astype(np.float32, copy=False), p_out, lp_out
+        if modified_spans:
+            assert log_probs is not None
+            for t0, t1 in modified_spans:
+                p_slice, lp_slice = _softmax_and_log_softmax(final_arr[t0:t1])
+                probs[t0:t1] = p_slice
+                log_probs[t0:t1] = lp_slice
+        return final_arr.astype(np.float32, copy=False), probs, log_probs
+
+    return final_arr.astype(np.float32, copy=False), None, None
+
+
+def apply_word_script_logit_mask(
+    logits: np.ndarray,
+    alphabet: Sequence[str],
+    *,
+    blank_index: int = 0,
+    threshold: float = 0.68,
+) -> np.ndarray:
+    """Suppress minority-script letter logits inside confidently single-script word spans."""
+    out, _, _ = _apply_word_script_mask_core(
+        logits,
+        alphabet,
+        blank_index=blank_index,
+        threshold=threshold,
+        compute_log_probs=False,
+    )
+    return out
 
 
 _CHAR_LM_CACHE_MAX = 16
@@ -1064,88 +1195,268 @@ def _ctc_prefix_beam_from_probs(
     if probs.ndim != 2 or probs.shape[0] == 0:
         return []
     t_steps, num_classes = log_probs.shape
-    beam: dict[tuple[int, ...], tuple[float, float]] = {(): (0.0, _NEG_INF)}
+    neg_inf = _NEG_INF
+    half_neg = neg_inf * 0.5
+    log1p = math.log1p
+    exp = math.exp
+    bw = int(beam_width)
     top_k = max(1, min(int(top_k_per_step), max(1, num_classes - 1)))
+    part_k = min(num_classes, top_k + 1)
+    all_non_blank = num_classes - 1 <= top_k
+    non_blank_indices = [idx for idx in range(num_classes) if idx != blank_index] if all_non_blank else []
+    min_cand_lp = -14.0
+
     frame_argmax = np.argmax(probs, axis=-1)
-    frame_max = probs[np.arange(t_steps), frame_argmax]
+    frame_argmax_list = frame_argmax.tolist()
+    frame_max_arr = probs[np.arange(t_steps), frame_argmax]
+    p_blank_arr = probs[:, blank_index]
+    p_blank_list = p_blank_arr.tolist()
+    lp_blank_list = log_probs[:, blank_index].tolist()
+    frame_max_list = frame_max_arr.tolist()
+
+    # Vectorize top-k candidate extraction across all non-skip frames in one NumPy pass.
+    skip_mask = (p_blank_arr >= blank_skip_prob) & (frame_argmax == blank_index)
+    peaked_nb_mask = (frame_argmax != blank_index) & (frame_max_arr >= blank_skip_prob)
+    need_part_mask = (~skip_mask) & (~peaked_nb_mask)
+    part_map: dict[int, tuple[list[int], list[float]]] = {}
+    if not all_non_blank and bool(np.any(need_part_mask)):
+        active_rows = np.flatnonzero(need_part_mask)
+        active_lp = log_probs[active_rows]
+        top_idx_mat = np.argpartition(active_lp, -part_k, axis=-1)[:, -part_k:]
+        top_val_mat = np.take_along_axis(active_lp, top_idx_mat, axis=-1)
+        idx_rows = top_idx_mat.tolist()
+        val_rows = top_val_mat.tolist()
+        for row_t, idxs, vals in zip(active_rows.tolist(), idx_rows, val_rows):
+            part_map[row_t] = (idxs, vals)
+
+    _get0 = itemgetter(0)
+    _get1 = itemgetter(1)
+    shift = max(16, num_classes.bit_length())
+    parent_ids: list[int] = [-1]
+    node_toks: list[int] = [-1]
+    children: dict[int, int] = {}
+    children_get = children.get
+    next_cid = 1
+
+    # beam maps canonical integer prefix_id -> [p_b, p_nb]
+    beam: dict[int, list[float]] = {0: [0.0, neg_inf]}
+    blank_pending = False
+    blank_lp_acc = 0.0
 
     for t in range(t_steps):
-        p_b_step = float(probs[t, blank_index])
-        lp_row = log_probs[t]
-        lp_blank = float(lp_row[blank_index])
+        p_b_step = p_blank_list[t]
+        lp_blank = lp_blank_list[t]
+        s_top = frame_argmax_list[t]
 
-        s_top = int(frame_argmax[t])
         if p_b_step >= blank_skip_prob and s_top == blank_index:
-            next_beam: dict[tuple[int, ...], tuple[float, float]] = {}
-            for prefix, (p_b, p_nb) in beam.items():
-                next_beam[prefix] = (_logaddexp(p_b, p_nb) + lp_blank, _NEG_INF)
-            beam = next_beam
+            blank_lp_acc += lp_blank
+            blank_pending = True
             continue
 
-        # Candidate non-blank tokens: top-k by log-prob at frame t
-        if s_top != blank_index and float(frame_max[t]) >= blank_skip_prob:
-            # Peaked non-blank frame: only the dominant token can matter.
-            cand_indices = [s_top]
-        elif num_classes - 1 <= top_k:
-            cand_indices = [idx for idx in range(num_classes) if idx != blank_index]
+        if s_top != blank_index and frame_max_list[t] >= blank_skip_prob:
+            lp_s_top = float(log_probs[t, s_top])
+            cand_pairs: list[tuple[int, float]] = [(s_top, lp_s_top)] if lp_s_top >= min_cand_lp else []
+        elif all_non_blank:
+            lp_row_list = log_probs[t].tolist()
+            cand_pairs = [(idx, lp_row_list[idx]) for idx in non_blank_indices if lp_row_list[idx] >= min_cand_lp]
         else:
-            # Partial sort indices
-            top_indices = np.argpartition(lp_row, -min(num_classes, top_k + 1))[-(top_k + 1) :]
-            cand_indices = [int(i) for i in top_indices if int(i) != blank_index]
-            cand_indices.sort(key=lambda i: float(lp_row[i]), reverse=True)
-            cand_indices = cand_indices[:top_k]
+            top_idxs, top_vals = part_map[t]
+            raw_pairs = [
+                (i, v) for i, v in zip(top_idxs, top_vals) if i != blank_index and v >= min_cand_lp
+            ]
+            if len(raw_pairs) > 1:
+                raw_pairs.sort(key=_get1, reverse=True)
+            cand_pairs = raw_pairs[:top_k]
 
-        next_beam = {}
-        for prefix, (p_b, p_nb) in beam.items():
+        if not cand_pairs:
+            blank_lp_acc += lp_blank
+            blank_pending = True
+            continue
+
+        if blank_pending:
+            for pair in beam.values():
+                pb = pair[0]
+                pnb = pair[1]
+                if pb <= half_neg:
+                    pt = pnb
+                elif pnb <= half_neg:
+                    pt = pb
+                elif pb >= pnb:
+                    d = pnb - pb
+                    pt = pb + log1p(exp(d)) if d > -38.0 else pb
+                else:
+                    d = pb - pnb
+                    pt = pnb + log1p(exp(d)) if d > -38.0 else pnb
+                pair[0] = pt + blank_lp_acc
+                pair[1] = neg_inf
+            blank_pending = False
+            blank_lp_acc = 0.0
+
+        next_beam: dict[int, list[float]] = {}
+        nb_get = next_beam.get
+
+        for pid, pair in beam.items():
+            p_b = pair[0]
+            p_nb = pair[1]
+            if p_b <= half_neg:
+                p_total_prefix = p_nb
+            elif p_nb <= half_neg:
+                p_total_prefix = p_b
+            elif p_b >= p_nb:
+                d = p_nb - p_b
+                p_total_prefix = p_b + log1p(exp(d)) if d > -38.0 else p_b
+            else:
+                d = p_b - p_nb
+                p_total_prefix = p_nb + log1p(exp(d)) if d > -38.0 else p_nb
+
             # 1. Blank transition
-            nb_b, nb_nb = next_beam.get(prefix, (_NEG_INF, _NEG_INF))
-            nb_b = _logaddexp(nb_b, _logaddexp(p_b, p_nb) + lp_blank)
-            next_beam[prefix] = (nb_b, nb_nb)
+            b_add = p_total_prefix + lp_blank
+            entry = nb_get(pid)
+            if entry is None:
+                entry = [b_add, neg_inf]
+                next_beam[pid] = entry
+            else:
+                cur_b = entry[0]
+                if cur_b <= half_neg:
+                    entry[0] = b_add
+                elif b_add > half_neg:
+                    if cur_b >= b_add:
+                        d = b_add - cur_b
+                        if d > -38.0:
+                            entry[0] = cur_b + log1p(exp(d))
+                    else:
+                        d = cur_b - b_add
+                        entry[0] = b_add + log1p(exp(d)) if d > -38.0 else b_add
 
-            last_tok = prefix[-1] if prefix else -1
-            p_total_prefix = _logaddexp(p_b, p_nb)
-            for s in cand_indices:
-                lp_s = float(lp_row[s])
-                if lp_s < -14.0:
-                    continue
+            last_tok = node_toks[pid]
+            pid_shifted = pid << shift
+            for s, lp_s in cand_pairs:
                 if s == last_tok:
                     # Repeat same token without intervening blank
-                    cur_b, cur_nb = next_beam.get(prefix, (_NEG_INF, _NEG_INF))
-                    next_beam[prefix] = (cur_b, _logaddexp(cur_nb, p_nb + lp_s))
+                    rep_add = p_nb + lp_s
+                    if rep_add > half_neg:
+                        cur_nb = entry[1]
+                        if cur_nb <= half_neg:
+                            entry[1] = rep_add
+                        elif cur_nb >= rep_add:
+                            d = rep_add - cur_nb
+                            if d > -38.0:
+                                entry[1] = cur_nb + log1p(exp(d))
+                        else:
+                            d = cur_nb - rep_add
+                            entry[1] = rep_add + log1p(exp(d)) if d > -38.0 else rep_add
                     # Transition from blank to same token extends prefix
-                    n_pref = prefix + (s,)
-                    ext_b, ext_nb = next_beam.get(n_pref, (_NEG_INF, _NEG_INF))
-                    next_beam[n_pref] = (ext_b, _logaddexp(ext_nb, p_b + lp_s))
+                    ext_add = p_b + lp_s
+                    if ext_add > half_neg:
+                        ck = pid_shifted | s
+                        cid = children_get(ck)
+                        if cid is None:
+                            cid = next_cid
+                            next_cid += 1
+                            children[ck] = cid
+                            parent_ids.append(pid)
+                            node_toks.append(s)
+                            next_beam[cid] = [neg_inf, ext_add]
+                        else:
+                            ext_entry = nb_get(cid)
+                            if ext_entry is None:
+                                next_beam[cid] = [neg_inf, ext_add]
+                            else:
+                                cur_enb = ext_entry[1]
+                                if cur_enb <= half_neg:
+                                    ext_entry[1] = ext_add
+                                elif cur_enb >= ext_add:
+                                    d = ext_add - cur_enb
+                                    if d > -38.0:
+                                        ext_entry[1] = cur_enb + log1p(exp(d))
+                                else:
+                                    d = cur_enb - ext_add
+                                    ext_entry[1] = ext_add + log1p(exp(d)) if d > -38.0 else ext_add
                 else:
-                    n_pref = prefix + (s,)
-                    ext_b, ext_nb = next_beam.get(n_pref, (_NEG_INF, _NEG_INF))
-                    next_beam[n_pref] = (ext_b, _logaddexp(ext_nb, p_total_prefix + lp_s))
+                    ext_add = p_total_prefix + lp_s
+                    if ext_add > half_neg:
+                        ck = pid_shifted | s
+                        cid = children_get(ck)
+                        if cid is None:
+                            cid = next_cid
+                            next_cid += 1
+                            children[ck] = cid
+                            parent_ids.append(pid)
+                            node_toks.append(s)
+                            next_beam[cid] = [neg_inf, ext_add]
+                        else:
+                            ext_entry = nb_get(cid)
+                            if ext_entry is None:
+                                next_beam[cid] = [neg_inf, ext_add]
+                            else:
+                                cur_enb = ext_entry[1]
+                                if cur_enb <= half_neg:
+                                    ext_entry[1] = ext_add
+                                elif cur_enb >= ext_add:
+                                    d = ext_add - cur_enb
+                                    if d > -38.0:
+                                        ext_entry[1] = cur_enb + log1p(exp(d))
+                                else:
+                                    d = cur_enb - ext_add
+                                    ext_entry[1] = ext_add + log1p(exp(d)) if d > -38.0 else ext_add
 
-        if len(next_beam) > beam_width:
-            ranked = sorted(
-                next_beam.items(),
-                key=lambda kv: _logaddexp(kv[1][0], kv[1][1]),
-                reverse=True,
-            )[:beam_width]
-            beam = dict(ranked)
+        if len(next_beam) > bw:
+            scored: list[tuple[float, int, list[float]]] = []
+            scored_append = scored.append
+            for pid, pr in next_beam.items():
+                pb = pr[0]
+                pnb = pr[1]
+                if pb <= half_neg:
+                    sc = pnb
+                elif pnb <= half_neg:
+                    sc = pb
+                elif pb >= pnb:
+                    d = pnb - pb
+                    sc = pb + log1p(exp(d)) if d > -38.0 else pb
+                else:
+                    d = pb - pnb
+                    sc = pnb + log1p(exp(d)) if d > -38.0 else pnb
+                scored_append((sc, pid, pr))
+            scored.sort(key=_get0, reverse=True)
+            beam = {pid: pr for _, pid, pr in scored[:bw]}
         else:
             beam = next_beam
 
+    if blank_pending:
+        for pair in beam.values():
+            pb = pair[0]
+            pnb = pair[1]
+            if pb <= half_neg:
+                pt = pnb
+            elif pnb <= half_neg:
+                pt = pb
+            elif pb >= pnb:
+                pt = pb + log1p(exp(pnb - pb))
+            else:
+                pt = pnb + log1p(exp(pb - pnb))
+            pair[0] = pt + blank_lp_acc
+            pair[1] = neg_inf
+
+    alpha_len = len(alphabet)
     merged: dict[str, float] = {}
-    for prefix, (p_b, p_nb) in beam.items():
-        score = _logaddexp(p_b, p_nb)
-        chars: list[str] = []
-        for cls_idx in prefix:
-            if 0 <= cls_idx < len(alphabet):
+    for pid, pair in beam.items():
+        score = _logaddexp(pair[0], pair[1])
+        rev_chars: list[str] = []
+        cur = pid
+        while cur > 0:
+            cls_idx = node_toks[cur]
+            if 0 <= cls_idx < alpha_len:
                 tok = alphabet[cls_idx]
                 if tok:
-                    chars.append(tok)
-        text = unicodedata.normalize(normalize_unicode, "".join(chars))
+                    rev_chars.append(tok)
+            cur = parent_ids[cur]
+        rev_chars.reverse()
+        text = unicodedata.normalize(normalize_unicode, "".join(rev_chars))
         prev = merged.get(text)
         if prev is None or score > prev:
             merged[text] = score
 
-    return sorted(merged.items(), key=lambda item: item[1], reverse=True)
+    return sorted(merged.items(), key=_get1, reverse=True)
 
 
 class DecodeResult(NamedTuple):
@@ -1193,10 +1504,17 @@ def selective_ctc_decode_detailed(
         else (0.68 if alphabet_script_count(alphabet, blank_index=blank_index) >= 3 else 0.0)
     )
     if eff_mask_thresh > 0.0:
-        arr = apply_word_script_logit_mask(
-            arr, alphabet, blank_index=blank_index, threshold=eff_mask_thresh
+        arr, probs, log_probs = _apply_word_script_mask_core(
+            arr,
+            alphabet,
+            blank_index=blank_index,
+            threshold=eff_mask_thresh,
+            compute_log_probs=True,
+            temperature=temperature,
         )
-    probs, log_probs = _to_probs_and_log_probs(arr, temperature=temperature)
+        assert probs is not None and log_probs is not None
+    else:
+        probs, log_probs = _to_probs_and_log_probs(arr, temperature=temperature)
     greedy_text, mean_conf, min_char_conf, char_confs, char_margins, max_blank_amb = _greedy_from_probs_full(
         probs, alphabet, blank_index, normalize_unicode
     )

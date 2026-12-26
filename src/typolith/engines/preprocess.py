@@ -9,6 +9,11 @@ from typing import Any, Literal
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
+try:
+    import cv2 as _cv2  # type: ignore[import-not-found]
+except ImportError:
+    _cv2 = None
+
 from typolith.engines.enhance_guard import (
     assess_enhanced_discrepancy,
     build_cleanup_protection_mask,
@@ -199,13 +204,30 @@ def dewarp_baseline_crop(
     out_h = max(8, min(max(ch * 2, 256), max_dy - min_dy + 1))
     ref_y = float(-min_dy)
 
-    src_u8 = np.asarray(crop.convert("RGB"), dtype=np.uint8)
-    src_f = src_u8.astype(np.float32)
-    bg_rgb = np.asarray(_estimate_mask_bg_rgb(src_u8), dtype=np.float32)
+    crop_rgb = crop if crop.mode == "RGB" else crop.convert("RGB")
+    src_u8 = np.asarray(crop_rgb, dtype=np.uint8)
+    bg_tuple = _estimate_mask_bg_rgb(src_u8)
 
     y_out = np.arange(out_h, dtype=np.float32)[:, np.newaxis]
     y_src = y_base[np.newaxis, :] + (y_out - ref_y)
     valid = (y_src >= 0.0) & (y_src <= float(ch - 1))
+
+    if _cv2 is not None:
+        map_x = np.ascontiguousarray(np.broadcast_to(col_x[np.newaxis, :], (out_h, cw)), dtype=np.float32)
+        map_y = np.ascontiguousarray(y_src, dtype=np.float32)
+        out_u8 = _cv2.remap(
+            np.ascontiguousarray(src_u8),
+            map_x,
+            map_y,
+            _cv2.INTER_LINEAR,
+            borderMode=_cv2.BORDER_REPLICATE,
+        )
+        if not np.all(valid):
+            out_u8[~valid] = np.asarray(bg_tuple, dtype=np.uint8)
+        return Image.fromarray(out_u8, mode="RGB"), True
+
+    src_f = src_u8.astype(np.float32)
+    bg_rgb = np.asarray(bg_tuple, dtype=np.float32)
 
     y0_idx = np.clip(np.floor(y_src).astype(np.int32), 0, ch - 1)
     y1_idx = np.clip(y0_idx + 1, 0, ch - 1)
@@ -1085,13 +1107,19 @@ def build_neighbor_aware_crops(
     min_pad_bot: int = 3,
     separator_boxes: Sequence[tuple[int, int, int, int]] | None = None,
     erase_separators: bool = True,
+    detect_ink_rules: bool | None = None,
 ) -> dict[str, Image.Image]:
     """Crop lines using neighbor-bounded polygons while leaving the input lines untouched."""
     if not lines:
         return {}
 
     eff_seps: list[tuple[int, int, int, int]] = list(separator_boxes) if separator_boxes is not None else []
-    if erase_separators:
+    should_detect_ink = (
+        bool(erase_separators)
+        if detect_ink_rules is None
+        else (bool(erase_separators) and bool(detect_ink_rules))
+    )
+    if should_detect_ink:
         ink_rules = detect_ink_vertical_rules(rgb_image, lines)
         if ink_rules:
             eff_seps.extend(ink_rules)
